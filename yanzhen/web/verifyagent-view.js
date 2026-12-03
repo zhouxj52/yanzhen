@@ -79,13 +79,13 @@ export function describeAction(action) {
   );
 }
 
-function probeText(probe) {
+export function probeText(probe) {
   if (!probe) return "所需观测";
   const moment =
     {
       before: "执行前",
       after: "操作完成后重新读取的",
-      checkpoint: "对应操作后的",
+      checkpoint: probe.after_action_id ? `操作 ${probe.after_action_id} 后的` : "对应操作后的",
       always: "整个过程中的",
     }[probe.phase] || "";
   if (probe.source_type === "http_status") return `${probe.url} 的 HTTP 状态`;
@@ -95,7 +95,7 @@ function probeText(probe) {
   return `${moment}页面中“${subject}”${probe.source_type === "dom_visible" ? "的可见状态" : "的内容"}`;
 }
 
-function predicateText(assertion, contract) {
+export function predicateText(assertion, contract) {
   const left = contract.probes.find((p) => p.id === assertion.left);
   const right =
     assertion.right_probe &&
@@ -120,8 +120,8 @@ function predicateText(assertion, contract) {
   return `${probeText(left)}，${op} ${right ? probeText(right) : valueText(assertion.expected)}。`;
 }
 
-export function contractSummary(bundle) {
-  const questions = bundle.clarification_questions.length
+export function contractSummary(bundle, editable = false) {
+  const questions = !editable && bundle.clarification_questions.length
     ? `<div class="va-assumptions"><h4>请先补充这些信息</h4><ul>${bundle.clarification_questions.map((q) => `<li>${esc(q)}</li>`).join("")}</ul><p class="va-field-help">返回修改需求，补充清楚后重新生成清单。</p></div>`
     : "";
   return (
@@ -151,7 +151,7 @@ export function contractSummary(bundle) {
               .map((p) => p.source.explanation),
           ]),
         ];
-        return `<article class="va-contract-item"><h3>${index + 1}. ${esc(c.title)}</h3>${c.preconditions.length ? `<h4>开始前需要满足</h4><ul>${predicates(c.preconditions)}</ul>` : ""}${operations.length ? `<h4>需要实际完成的操作</h4><p class="va-field-help">${operations.map((k) => esc(actionNames[k] || k)).join(" → ")}</p>` : ""}<h4>怎样才算满足要求</h4><ol>${predicates(c.postconditions)}</ol>${c.invariants.length ? `<h4>整个过程都必须满足</h4><ul>${predicates(c.invariants)}</ul>` : ""}${c.constraints.forbidden_actions.length ? `<h4>禁止的操作</h4><p class="va-field-help">${c.constraints.forbidden_actions.map((k) => esc(actionNames[k] || k)).join("、")}</p>` : ""}${assumptions.length ? `<div class="va-assumptions"><h4>这些测试条件，需要你一起确认</h4><ul>${assumptions.map((s) => `<li>${esc(s)}</li>`).join("")}</ul></div>` : ""}</article>`;
+        return `<article class="va-contract-item"><div class="va-contract-heading"><h3>${index + 1}. ${esc(c.title)}</h3>${editable ? `<button type="button" class="text-button" data-edit-contract="${index}">${bundle.frozen ? "编辑新版本" : "编辑这项"}</button>` : ""}</div>${c.preconditions.length ? `<h4>开始前需要满足</h4><ul>${predicates(c.preconditions)}</ul>` : ""}${operations.length ? `<h4>需要实际完成的操作</h4><p class="va-field-help">${operations.map((k) => esc(actionNames[k] || k)).join(" → ")}</p>` : ""}<h4>怎样才算满足要求</h4><ol>${predicates(c.postconditions)}</ol>${c.invariants.length ? `<h4>整个过程都必须满足</h4><ul>${predicates(c.invariants)}</ul>` : ""}${c.constraints.forbidden_actions.length ? `<h4>禁止的操作</h4><p class="va-field-help">${c.constraints.forbidden_actions.map((k) => esc(actionNames[k] || k)).join("、")}</p>` : ""}${assumptions.length ? `<div class="va-assumptions"><h4>这些测试条件，需要你一起确认</h4><ul>${assumptions.map((s) => `<li>${esc(s)}</li>`).join("")}</ul></div>` : ""}</article>`;
       })
       .join("")
   );
@@ -161,11 +161,15 @@ export function resultView(run) {
   const checks = (run.coverage?.requirements || []).flatMap(r => r.checks);
   const measurement = {dom_text:'页面内容核对',dom_visible:'页面可见状态',http_status:'接口状态核对',http_json:'独立读取的数据'};
   const operators = {eq:'等于',ne:'不等于',contains:'包含',not_contains:'不包含',gte:'不小于',lte:'不大于',in:'属于',not_in:'不属于'};
+  const note = a => a.value_protected
+    ? (a.verdict === 'blocked' ? '此观测已隐藏，公开记录不足以重新计算结论，不能用占位符判定通过。' : '本次使用执行期间的完整观测进行判断；这里展示的是脱敏或截断后的内容，不能据此重新比较。')
+    : a.reason?.includes('unbound checkpoint') ? '多次同类操作触发了检查点，尚未明确哪一次操作是验收依据。请审阅新版本中的操作绑定。'
+    : a.reason === 'Predicate types are incompatible' ? '实际值或预期值的类型不适合这种比较，需要核对检查条件。' : '';
   return run.results.map(r => `<article><details ${['fail','blocked'].includes(r.verdict) ? 'open' : ''}><summary><span class="va-verdict ${esc(r.verdict)}">${esc(verdictNames[r.verdict])} · ${esc(r.verdict.toUpperCase())}</span>${esc(r.title)}</summary><div class="va-result-detail">${(r.assertions || []).map((a,index) => {
     const linked = checks.find(c=>c.contract_id===r.contract_id && c.predicate_id===a.assertion_id);
     const probe = linked?.probes.find(p=>p.id!==linked.right_probe) || linked?.probes[0];
     const title = measurement[probe?.source_type] || (a.assertion_id.startsWith('required_') ? '必要业务操作' : `检查条件 ${index+1}`);
-    return `<section class="va-assertion ${esc(a.verdict)}"><div class="va-assertion-head"><strong>${String(index+1).padStart(2,'0')} · ${esc(title)}</strong><span class="va-verdict ${esc(a.verdict)}">${esc(verdictNames[a.verdict])}</span></div>${'actual' in a ? `<div class="va-comparison"><div><span>实际观测</span><p>${esc(valueText(a.actual))}</p></div><div><span>标准要求 · ${esc(operators[a.operator] || a.operator || '')}</span><p>${esc(valueText(a.expected))}</p></div></div>` : '<p class="va-field-help">所需操作或观测尚未完成，不能判断为通过。</p>'}${a.source?.quote ? `<details class="va-assertion-source"><summary>查看这项检查的需求出处</summary><p>${esc(a.source.quote)}</p></details>` : ''}</section>`;
+    return `<section class="va-assertion ${esc(a.verdict)}"><div class="va-assertion-head"><strong>${String(index+1).padStart(2,'0')} · ${esc(title)}</strong><span class="va-verdict ${esc(a.verdict)}">${esc(verdictNames[a.verdict])}</span></div>${'actual' in a ? `<div class="va-comparison"><div><span>实际观测</span><p>${esc(valueText(a.actual))}</p></div><div><span>标准要求 · ${esc(operators[a.operator] || a.operator || '')}</span><p>${esc(valueText(a.expected))}</p></div></div>` : '<p class="va-field-help">所需操作或观测尚未完成，不能判断为通过。</p>'}${note(a) ? `<p class="va-field-help">${esc(note(a))}</p>` : ''}${a.source?.quote ? `<details class="va-assertion-source"><summary>查看这项检查的需求出处</summary><p>${esc(a.source.quote)}</p></details>` : ''}</section>`;
   }).join('')}${!r.assertions?.length ? `<p class="va-field-help">${esc(r.reason || '尚未得到完整观测，请查看执行记录。')}</p>` : ''}<details class="va-developer"><summary>查看完整结果数据</summary><pre>${esc(pretty(r))}</pre></details></div></details></article>`).join('') || '<p class="va-hint">还没有完成的检查项，不会提前显示为通过。</p>';
 }
 
@@ -184,7 +188,7 @@ export function coverageView(coverage, preview = false) {
   const comparison = {eq:'应等于',ne:'应不等于',contains:'应包含',not_contains:'应不包含',in:'应属于',not_in:'应不属于',gte:'应不小于',lte:'应不大于'};
   const measurement = {dom_text:'页面内容',dom_visible:'页面可见状态',http_status:'接口状态',http_json:'接口重新读取'};
   const card = (c) => `<details class="va-coverage-check"><summary><strong>${esc(c.title)} · ${esc(groups[c.group])}</strong> <span class="va-verdict ${esc(c.verdict)}">${esc(verdictNames[c.verdict] || '尚未执行')}</span>${c.ambiguous ? ' · 重复引用待澄清' : ''}</summary>
-    <div class="va-coverage-chain"><div><strong>1 · 冻结检查</strong><ul>${c.probes.map(p=>`<li>${esc(probeText(p))}</li>`).join('')}</ul><p>${esc(comparison[c.operator] || c.operator)} ${esc(c.right_probe ? probeText(c.probes.find(p=>p.id===c.right_probe)) : valueText(c.expected))}</p><details><summary>查看引用原文</summary><p>${esc(c.quote)}</p></details></div>
+    ${c.verification_note ? `<p class="va-field-help">${esc(c.verification_note)}</p>` : ""}<div class="va-coverage-chain"><div><strong>1 · 冻结检查</strong><ul>${c.probes.map(p=>`<li>${esc(probeText(p))}</li>`).join('')}</ul><p>${esc(comparison[c.operator] || c.operator)} ${esc(c.right_probe ? probeText(c.probes.find(p=>p.id===c.right_probe)) : valueText(c.expected))}</p><details><summary>查看引用原文</summary><p>${esc(c.quote)}</p></details></div>
     <div><strong>2 · 该检查所在流程的实际步骤</strong>${c.steps.length ? `<ol>${c.steps.map(t=>`<li>${esc(describeAction(t.action))}<span>${t.ok ? '实际完成' : '受阻或证据待核对'} ${link(t.artifact, '截图')}</span></li>`).join('')}</ol>` : '<p>尚未执行任何步骤。</p>'}${c.operation_gaps.length ? '<p>仍有冻结操作未被可信记录证明完成。</p>' : ''}</div>
     <div><strong>3 · 断言直接使用的证据</strong>${c.evidence.length ? c.evidence.map(e=>`<div><p>${esc(measurement[e.source_type] || e.source_type)}的实际值：${esc(valueText(e.value))}</p><details class="va-coverage-proof"><summary>${e.ok ? '来源与完整性已核对' : '观测或完整性受阻'} · 查看依据</summary><p>对应观测：${esc(e.probe_id)}</p><p>证据 ID：<code>${esc(e.id)}</code></p>${link(e.artifact, '查看证据截图')}</details></div>`).join('') : '<p>尚未取得可用于该断言的证据。</p>'}</div></div></details>`;
   return `<div class="va-coverage-heading"><div><h3>${preview ? '确认前，先看看有没有漏掉的要求' : '需求 → 检查 → 执行 → 证据'}</h3><p>逐条回到你的原始要求，查看检查依据与尚未覆盖的内容。</p></div>${!preview && coverage.run_id ? `<a class="text-button" href="/api/verify/runs/${encodeURIComponent(coverage.run_id)}/artifacts/requirement-coverage.json">下载关联数据</a>` : ''}</div>

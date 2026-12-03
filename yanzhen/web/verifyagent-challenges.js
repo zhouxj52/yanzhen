@@ -1,4 +1,4 @@
-import {esc, pretty, describeAction} from './verifyagent-view.js?v=atelier-10';
+import {esc, pretty, describeAction} from './verifyagent-view.js?v=repair-15';
 const $ = s => document.querySelector(s);
 const ended = report => ['completed','error','cancelled'].includes(report?.state);
 const roles = {requirements:'需求分析',challenger:'反例挑战',executor:'执行规划',evidence_auditor:'证据审查',return:'完成交接'};

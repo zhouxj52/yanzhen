@@ -1,7 +1,7 @@
 """Deterministic predicates over executor-authored evidence, independent of planning."""
 from __future__ import annotations
 
-import operator
+import math
 from typing import Callable
 
 from .schema import Evidence, GenericContract, Predicate, digest
@@ -16,18 +16,38 @@ def register(name: str, rule: Callable):
 
 
 def same(a, b):
-    # Python considers True == 1. The business oracle must not.
-    return type(a) is type(b) and a == b
+    # Python's nested container equality also treats True as 1.
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(same(value, b[key]) for key, value in a.items())
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def contains(container, item):
+    if isinstance(container, (list, tuple)):
+        return any(same(item, value) for value in container)
+    if isinstance(container, (str, dict)) and isinstance(item, str):
+        return item in container
+    raise TypeError('Membership requires compatible JSON types')
+
+
+def ordered(a, b, *, greater):
+    if type(a) not in {int, float} or type(b) not in {int, float} or any(type(x) is float and not math.isfinite(x) for x in (a,b)):
+        raise TypeError('Ordering requires finite JSON numbers, never booleans')
+    return a >= b if greater else a <= b
 
 
 register("eq", same)
 register("ne", lambda a, b: not same(a, b))
-register("contains", lambda a, b: b in a)
-register("not_contains", lambda a, b: b not in a)
-register("in", lambda a, b: a in b)
-register("not_in", lambda a, b: a not in b)
-register("gte", operator.ge)
-register("lte", operator.le)
+register("contains", contains)
+register("not_contains", lambda a, b: not contains(a, b))
+register("in", lambda a, b: contains(b, a))
+register("not_in", lambda a, b: not contains(b, a))
+register("gte", lambda a, b: ordered(a, b, greater=True))
+register("lte", lambda a, b: ordered(a, b, greater=False))
 
 
 def evaluate(assertion: Predicate, observations: dict[str, Evidence], *, prerequisite=False) -> dict:
@@ -41,14 +61,28 @@ def evaluate(assertion: Predicate, observations: dict[str, Evidence], *, prerequ
         return {**base, "verdict": "blocked", "reason": "Evidence content hash mismatch"}
     if any(not e.provenance.get("ok", False) for e in refs):
         return {**base, "verdict": "blocked", "reason": "The observation tool failed"}
-    actual = left.observed_value
-    expected = right.observed_value if right else assertion.expected
+    if any(e.provenance.get('checkpoint_ambiguous') for e in refs):
+        return {**base, 'verdict':'blocked', 'reason':'Multiple actions matched an unbound checkpoint; review a new version with an explicit action ID'}
+    protected = any(e.provenance.get('value_fidelity') == 'protected' for e in refs)
+    try:
+        actual = left.comparison_value()
+        expected = right.comparison_value() if right else assertion.expected
+    except ValueError:
+        return {**base, 'verdict':'blocked', 'value_protected':True,
+                'reason':'Private observation is unavailable; redacted or truncated exports cannot be used to recompute acceptance'}
     try:
         passed = bool(RULES[assertion.op](actual, expected))
     except (TypeError, ValueError, KeyError):
         return {**base, "verdict": "unclear", "reason": "Predicate types are incompatible"}
     verdict = "pass" if passed else "blocked" if prerequisite else "fail"
-    return {**base, "verdict": verdict, "actual": actual, "expected": expected, "operator": assertion.op}
+    result = {**base, "verdict": verdict, "actual": left.observed_value,
+              "expected": right.observed_value if right else assertion.expected, "operator": assertion.op}
+    if protected:
+        # Decisions use private executor values. Output uses display values only.
+        for evidence in refs:
+            result = evidence.redact_decision(result)
+        result.update(value_protected=True, reason='Compared private executor observations; exported display values are not independently recomputable')
+    return result
 
 
 def operation_gaps(contract: GenericContract, trace: list[dict], target=None) -> list[dict]:

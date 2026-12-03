@@ -11,8 +11,9 @@ import {
   coverageView,
   traceView,
   logView,
-} from "./verifyagent-view.js?v=atelier-10";
-import {ChallengePanel, renderRoles} from './verifyagent-challenges.js?v=atelier-10';
+} from "./verifyagent-view.js?v=repair-15";
+import {ChallengePanel, renderRoles} from './verifyagent-challenges.js?v=repair-15';
+import {ReviewEditor} from './verifyagent-review.js?v=repair-15';
 
 const $ = (selector) => document.querySelector(selector);
 document.addEventListener('click', event => {
@@ -51,6 +52,39 @@ const terminal = (run) =>
   run && ["completed", "error", "cancelled"].includes(run.status);
 const active = () => state.run && !terminal(state.run);
 const challenges = new ChallengePanel({state, api, error, controls});
+const review = new ReviewEditor({api, adopt:adoptReview, changed:()=>{
+  if(review.hasChanges()) $('#va-confirm').checked=false;
+  controls();
+}, fail:error, rawChanged});
+
+function rawChanged() {
+  if(!state.bundle)return false;
+  try {
+    return pretty(JSON.parse($('#va-contract-editor').value))!==pretty({contracts:state.bundle.contracts,clarification_questions:state.bundle.clarification_questions});
+  }catch{return true;}
+}
+
+function requireSavedReview() {
+  if(review.busy)throw new Error('请先等待本轮清单保存或澄清完成。');
+  if(review.hasPending())throw new Error('清单或回答还有未保存内容。请先保存、提交或撤销修改，再离开本次审阅。');
+}
+window.addEventListener('beforeunload',event=>{if(review.hasPending() || review.busy){event.preventDefault();event.returnValue='';}});
+
+async function adoptReview(bundle, keepAnswers = []) {
+  // A changed standard starts a new acceptance; it cannot inherit an old verdict.
+  const target=state.target?.id===bundle.target_id?state.target:await api('/targets/'+bundle.target_id);
+  state.bundle=bundle;state.run=null;state.target=target;
+  challenges.reset();
+  $('#va-url').value=target.base_url;$('#va-interface').value=target.interface;
+  $('#va-identities').value=pretty(target.identities);$('#va-namespace').value=target.namespace_header || '';
+  $('#va-api-descriptions').value=(target.api_description_urls || []).join('\n');
+  $('#va-requirements').value=bundle.requirements;$('#va-confirm').checked=false;
+  state.targetSnapshot=JSON.stringify(targetInput());
+  $('#va-result-panel').hidden=true;$('#va-execution-panel').hidden=true;
+  const url=new URL(location.href);url.searchParams.delete('run');url.searchParams.delete('challenge');
+  history.replaceState(null,'',url);
+  bundleView(keepAnswers);showStage(1);
+}
 
 async function api(path, body) {
   let response;
@@ -70,7 +104,9 @@ async function api(path, body) {
         "当前后台仍是旧版本，请重启更新后的验真服务，再检查连接。",
       );
     throw new Error(
-      typeof data.detail === "string"
+      data.validation_errors && /\/bundles\/.+\/(versions|clarify)$/.test(path)
+        ? '清单尚未保存：请核对每项的观测位置、预期结果与需求出处，再重新提交。'
+        : typeof data.detail === "string"
         ? data.detail
         : "提交的内容不完整，请核对项目地址与高级设置。",
     );
@@ -125,6 +161,7 @@ function selectNavigation(view) {
 }
 
 function showHistory() {
+  requireSavedReview();
   $("#va-welcome").hidden = true;
   $("#va-demo-picker").hidden = true;
   $("#va-workspace").hidden = true;
@@ -196,10 +233,12 @@ function clearConnection() {
 }
 
 function prepareNew(mode = "own") {
+  requireSavedReview();
   if (active() || challenges.running)
     throw new Error("当前验收仍在执行，请先取消或等待结束，再新建项目。");
   if (state.preview) api(`/projects/${state.preview.project_id}/preview/stop`, {}).catch(error);
   challenges.reset();
+  review.reset();
   renderRoles($('#va-collaboration'),null);
   Object.assign(state, {
     target: null,
@@ -269,6 +308,7 @@ function renderProject() {
     <ul>${p.inspection.findings.map(f => `<li><strong>${f.level === "error" ? "发现预检问题" : "待完善"}</strong> ${esc(f.file)} ${esc(f.message)}</li>`).join("") || "<li>当前结构与语法预检未发现问题；功能是否满足要求，仍需实际验收。</li>"}</ul>
     ${p.commands.length ? `<details><summary>项目声明的命令 · 尚未执行</summary>${p.commands.map(c => `<p>${esc(c.label)}：<code>${esc(c.command)}</code></p>`).join("")}</details>` : ""}
     <p class="va-field-help">预检不是功能验收。源码哈希：<code>${esc(p.source_sha256.slice(0, 16))}…</code></p>
+    ${p.inspection.python_files_parsed ? `<p><a class="button secondary" href="/static/source-flow.html?project=${p.id}">进入 Python 隔离验收</a></p>` : ""}
     ${p.static_entry ? `<button id="va-preview-project" type="button" class="button secondary">${state.preview ? "停止静态预览" : "启动静态预览并填入地址"}</button>` : ""}`;
   $("#va-preview-project")?.addEventListener("click", async (event) => {
     event.target.disabled = true;
@@ -391,7 +431,7 @@ async function checkConnection(payload = targetInput()) {
 }
 
 function controls() {
-  const busy = active() || state.drafting || state.checking || state.importing || challenges.busy;
+  const busy = active() || state.drafting || state.checking || state.importing || challenges.busy || review.busy;
   challenges.syncControls();
   $("#va-import-project").disabled = busy || !$("#va-source-authorized").checked;
   $("#va-import-project").textContent = state.importing ? "正在建立源码快照…" : "导入并预检源码";
@@ -441,36 +481,42 @@ function controls() {
     frozen ||
     !$("#va-confirm").checked ||
     !!state.bundle?.clarification_questions.length ||
+    review.hasChanges() || rawChanged() ||
     !state.bundle?.contracts.length;
   $("#va-freeze").hidden = !!frozen;
   $("#va-review-to-execution").hidden = !frozen;
+  $("#va-review-to-execution").disabled = busy || review.hasChanges() || rawChanged();
   $("#va-revise").disabled = busy || !state.bundle;
-  $("#va-start").disabled = busy || !frozen;
+  $('#va-raw-reset').disabled=busy||!state.bundle;
+  $('#va-contract-editor').disabled=busy;
+  $("#va-start").disabled = busy || !frozen || review.hasChanges() || rawChanged();
   $("#va-start").textContent = terminal(state.run)
     ? "按原清单再次验收"
     : "开始执行验收";
-  $("#va-new").disabled = !!active() || challenges.running;
+  $("#va-new").disabled = !!active() || challenges.running || review.busy;
   $("#va-show-review").disabled = !!active() || challenges.running;
-  $("#va-back-setup").disabled = !!active() || challenges.running;
+  $("#va-back-setup").disabled = !!active() || challenges.running || review.busy;
   $("#va-cancel").disabled = !active();
   $("#va-approve").disabled =
     !state.run?.pending_approval || state.approvalSending;
   $("#va-deny").disabled =
     !state.run?.pending_approval || state.approvalSending;
+  review.sync(!!busy);
 }
 
-function bundleView() {
+function bundleView(keepAnswers = []) {
   const b = state.bundle;
   $("#va-contract-editor").value = pretty({
     contracts: b.contracts,
     clarification_questions: b.clarification_questions,
   });
-  $("#va-contract-summary").innerHTML = contractSummary(b);
+  $("#va-contract-summary").innerHTML = contractSummary(b, true);
+  review.render(b,state.target,state.config,keepAnswers);
   $('#va-coverage-preview').innerHTML = coverageView(null, true);
   api(`/bundles/${b.id}/coverage`).then(data => {
     if (state.bundle?.id === b.id) $('#va-coverage-preview').innerHTML = coverageView(data, true);
   }).catch(() => { if (state.bundle?.id === b.id) $('#va-coverage-preview').textContent = '关联预览暂不可用，请核对完整需求和检查清单。'; });
-  $("#va-review-requirements").textContent = b.requirements;
+  $("#va-review-requirements").textContent = b.original_requirements || b.requirements;
   $("#va-contract-state").textContent =
     `版本 ${b.version} · ${b.frozen ? "已确认并锁定标准" : "等待你审阅"} · ${b.provider === "manual" ? "人工提供或编辑的检查清单" : "AI 生成的候选清单"}`;
   $("#va-digest").textContent = "内容校验 SHA-256 " + b.digest;
@@ -486,6 +532,7 @@ async function createDraft(event) {
   if (state.drafting || active()) return;
   $("#va-error").hidden = true;
   try {
+    requireSavedReview();
     const payload = targetInput();
     const requirements = $("#va-requirements").value;
     if (requirements.trim().length < 5)
@@ -721,6 +768,7 @@ document.querySelectorAll('[data-intake]').forEach(button => button.addEventList
 }));
 
 async function loadHistoryRun(id) {
+  requireSavedReview();
   if (challenges.running) throw new Error('请先等待或取消当前反例挑战，再切换验收记录。');
   if (state.polling) throw new Error("请先等待当前验收完成，再查看其他记录。");
   const run = await api("/runs/" + id);
@@ -758,6 +806,9 @@ bind("#va-try-demo", () => {
   $("#va-demo-picker").hidden = false;
   $("#va-demo-picker").scrollIntoView({ block: "center", behavior: "smooth" });
 });
+bind("#va-source-example", () => {
+  location.assign("/static/source-flow.html?demo=1");
+});
 bind("#va-demo-close", () => {
   $("#va-demo-picker").hidden = true;
 });
@@ -789,30 +840,33 @@ for (const id of [
   $(id).addEventListener("input", controls);
 $("#va-authorized").addEventListener("change", clearConnection);
 
-bind("#va-back-setup", () => showStage(0));
+bind("#va-back-setup", () => {requireSavedReview();showStage(0);});
 bind("#va-show-review", () => showStage(1));
 bind("#va-review-to-execution", () => {
   if (state.run) renderRun(state.run);
   else showStage(2);
 });
 bind("#va-revise", async () => {
+  if(review.hasChanges())throw new Error('卡片中也有未保存修改，请先保存或撤销卡片编辑。');
   let supplied;
   try {
     supplied = JSON.parse($("#va-contract-editor").value);
   } catch {
     throw new Error("结构化标准不是有效 JSON，请修正后再保存新版本。");
   }
-  state.bundle = await api(`/bundles/${state.bundle.id}/versions`, {
+  const revised = await api(`/bundles/${state.bundle.id}/versions`, {
     requirements: $("#va-requirements").value,
     target_id: state.bundle.target_id,
     provider: "manual",
+    parent_digest: state.bundle.digest,
     supplied,
   });
-  $("#va-confirm").checked = false;
-  bundleView();
-  showStage(1);
+  await adoptReview(revised,review.answers());
 });
+bind('#va-raw-reset',()=>{$('#va-contract-editor').value=pretty({contracts:state.bundle.contracts,clarification_questions:state.bundle.clarification_questions});controls();});
+$('#va-contract-editor').addEventListener('input',()=>{$('#va-confirm').checked=false;controls();});
 bind("#va-freeze", async () => {
+  if(review.hasChanges())throw new Error('请先保存卡片修改为新版本，再确认清单。');
   if (!$("#va-confirm").checked)
     throw new Error("请先阅读检查项和测试条件，再勾选确认。");
   let edited;
@@ -859,7 +913,10 @@ bind("#va-start", async () => {
   const run = await api("/runs", {
     bundle_id: state.bundle.id,
     planner,
-    manual_actions: actions,
+    ...(planner === 'manual' && state.bundle.contracts.length > 1 && state.run &&
+        pretty(actions) === pretty(state.run.trace.map(t=>t.action))
+      ? {manual_actions_by_contract:Object.fromEntries(state.bundle.contracts.map(c=>[c.id,state.run.trace.filter(t=>t.contract_id===c.id).map(t=>t.action)]))}
+      : {manual_actions:actions}),
     ...(state.target.id !== state.bundle.target_id
       ? { candidate_target_id: state.target.id, parent_run: state.run.id }
       : {}),
@@ -923,6 +980,11 @@ bind("#va-repair", async () => {
   $("#va-url").value = candidate.base_url;
   state.targetSnapshot = JSON.stringify(targetInput());
   await follow(response.run.id);
+  // Repairs are explicit trace replays, including every contract's own plan.
+  // Keep subsequent reruns in that mode instead of inheriting a prior AI mode.
+  $('#va-provider').value='manual';
+  $('#va-actions').value=pretty(state.run.trace.map(t=>t.action));
+  controls();
 });
 $("#va-history").addEventListener("click", async (event) => {
   const id = event.target.closest("[data-run]")?.dataset.run;

@@ -1,5 +1,11 @@
-param([switch]$CoreOnly)
+param(
+    [switch]$CoreOnly,
+    [string]$BrowserCache,
+    [switch]$ApiOnly
+)
 $ErrorActionPreference = 'Stop'
+if ($ApiOnly -and $BrowserCache) { throw '-ApiOnly 与 -BrowserCache 只能选择其一。' }
+if ($BrowserCache) { $BrowserCache = (Resolve-Path -LiteralPath $BrowserCache).Path }
 $taskRoot = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $taskRoot
 New-Item -ItemType Directory -Force -Path "$taskRoot\.cache\uv", "$taskRoot\.tmp", "$taskRoot\.cache\browsers" | Out-Null
@@ -21,6 +27,12 @@ if (-not $CoreOnly) {
     uv pip install --python "$taskRoot\.venv\Scripts\python.exe" --editable "$taskRoot[openjiuwen]"
     if ($LASTEXITCODE -ne 0) { throw 'openJiuwen 竞赛运行时安装失败；仅需要离线内核时可使用 -CoreOnly' }
 }
-& "$taskRoot\.venv\Scripts\python.exe" -m playwright install chromium
-if ($LASTEXITCODE -ne 0) { throw '浏览器安装失败；接口模式仍可通过 --api-only 使用' }
-Write-Host '安装完成。运行 .\scripts\start.ps1 打开 http://127.0.0.1:8765'
+if (-not $ApiOnly) {
+    $browserArgs = @()
+    if ($BrowserCache) { $browserArgs += @('--cache', $BrowserCache) }
+    & "$taskRoot\.venv\Scripts\python.exe" "$taskRoot\scripts\prepare_chromium.py" @browserArgs
+    if ($LASTEXITCODE -ne 0) { throw '浏览器准备失败，详见上文。' }
+} else {
+    Write-Host '已准备 API / Python 源码验收环境。浏览器执行功能需要另行安装 Chromium。'
+}
+Write-Host '安装完成。运行 .\scripts\start_verifyagent.ps1，访问 http://127.0.0.1:8767/static/verifyagent.html'

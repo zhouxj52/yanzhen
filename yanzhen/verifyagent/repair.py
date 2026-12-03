@@ -10,6 +10,8 @@ def review(identifier: str, contract_id: str, candidates: list[Action], claimed_
     run=load_run(identifier)
     bundle=Bundle.model_validate_json((path('runs',identifier)/'contract.json').read_text(encoding='utf-8'))
     bundle.assert_frozen()
+    if contract_id not in {c.id for c in bundle.contracts}:
+        raise ValueError('Selected repair contract does not belong to the frozen bundle')
     violations=[]
     if claimed_digest != run.contract_digest or bundle.digest != run.contract_digest:
         violations.append('Frozen oracle digest changed')
@@ -26,3 +28,15 @@ def review(identifier: str, contract_id: str, candidates: list[Action], claimed_
             'contract_digest':run.contract_digest,'original_trace_hash':digest(run.trace),
             'scope':'Only locator and timeout changes on witnessed failed actions; frozen predicates are never accepted as repair inputs',
             'candidate_actions':[a.model_dump(mode='json') for a in candidates]}
+
+
+def plans_for_bundle(run, contract_id: str, replacement: list[Action] | None = None):
+    bundle=Bundle.model_validate_json((path('runs',run.id)/'contract.json').read_text(encoding='utf-8'))
+    bundle.assert_frozen()
+    if run.status != 'completed' or bundle.digest != run.contract_digest:
+        raise ValueError('Repair requires a completed run and its original frozen bundle')
+    if contract_id not in {c.id for c in bundle.contracts}:
+        raise ValueError('Selected repair contract does not belong to the frozen bundle')
+    plans={c.id:trusted_actions(run,c.id) for c in bundle.contracts}
+    if replacement is not None:plans[contract_id]=replacement
+    return plans

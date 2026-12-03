@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest==9.1.1"]
+test = ["pytest==9.1.1", "pillow==13.0.0"]
 openjiuwen = ["openjiuwen==0.1.19.post2"]
 swarm = ["jiuwenswarm==0.2.3"]
 

@@ -33,6 +33,8 @@ def create_app() -> FastAPI:
     async def lifespan(app):
         manager.recover()
         verify_service.recover()
+        if os.getenv("YZ_SOURCE_PREWARM") == "1":
+            verify_service.source_runs.begin_warmup()
         yield
         await verify_service.close()
         await manager.shutdown()

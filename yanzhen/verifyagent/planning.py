@@ -64,6 +64,7 @@ class ModelClient:
             "NEVER cite DOM text as a requirement source. pointer uses RFC 6901, e.g. /note, not note. "
             "Invariants are properties that must hold before, during AND after actions; their left probe must be phase=always. Ordinary persistence-after-save checks are postconditions, not always invariants. "
             "Postconditions must include at least one phase=after/always business observation; a transient success message may additionally use a checkpoint probe captured after click. Checkpoints alone cannot establish acceptance. "
+            "For specification, bind business checkpoints using after_action_id when multiple actions of the triggering kind may occur. Describe the intended business action for human review. "
             "Only required BUSINESS actions belong in constraints; frozen probes run automatically, so do not require redundant assert_text/assert_json tool actions. "
             "required_operations.value is only for fill/select data, not button labels. Do not assume initial empty state unless the requirement explicitly requires it. "
             "Record inferred test data and assumptions for human approval. Ask clarification for ambiguity. "
@@ -71,6 +72,7 @@ class ModelClient:
             "For exploration: choose one next action from actual observed controls or finish; replan after tool failures. "
             "Never change frozen probes, expected values or identities to hide a defect. "
             "Choose unique action identifiers; required actions must really be executed. "
+            "If a frozen checkpoint has after_action_id, execute its intended business action using that exact ID once; never reuse it for an unrelated control. "
             "Satisfy every remaining_operation_obligation before finished=true, even if the current page already happens to be at the required URL. An automatic observation does not count as a planned navigate/http_request. "
             "Produce concise public explanations, not private chain-of-thought. Schema: " + json.dumps(schema.model_json_schema(), ensure_ascii=False)
         )
@@ -207,7 +209,7 @@ class ModelClient:
                 "cost_basis":"user-configured rates; not a provider invoice" if all(rates) else "not configured"}
 
 
-async def draft(requirements: str, target: Target, provider: str) -> Bundle:
+async def draft(requirements: str, target: Target, provider: str, *, clarification_context: dict | None = None) -> Bundle:
     if provider == "manual":
         raise ValueError("Manual mode requires explicitly supplied structured contracts")
     model = ModelClient(provider, max_calls=3)
@@ -237,6 +239,8 @@ async def draft(requirements: str, target: Target, provider: str) -> Bundle:
     finally:
         await asyncio.wait_for(explorer.close(),timeout=10)
     data={"requirements":requirements, "discovery":discovery, "target":{"name":target.name,"base_url":target.base_url,"actors":["anonymous", *target.identities]}}
+    if clarification_context is not None:
+        data['clarification_context'] = clarification_context
     if target.project_id:
         from .projects import load_project
         project = load_project(target.project_id)

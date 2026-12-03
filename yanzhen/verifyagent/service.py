@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from datetime import datetime, timezone, timedelta
 
 from ..store import write_json
@@ -16,6 +17,8 @@ class VerifyService:
         self.previews = ProjectPreviews()
         from .challenges import ChallengeService
         self.challenges = ChallengeService(self)
+        from .source_flow import SourceRuns
+        self.source_runs = SourceRuns()
         self.tasks = {}
         self.waiters = {}
         self.active = {}
@@ -35,12 +38,16 @@ class VerifyService:
             raise ValueError("Verification queue is full")
         bundle = load_bundle(request.bundle_id)
         bundle.assert_frozen()
+        if request.manual_actions_by_contract and set(request.manual_actions_by_contract) != {c.id for c in bundle.contracts}:
+            raise ValueError('Per-contract plans must match every frozen contract exactly')
         target_id = request.candidate_target_id or bundle.target_id
         target = load_target(target_id)
         TargetPolicy(target)
         if request.candidate_target_id and not request.parent_run:
             raise ValueError("A repair target must be tied to a completed original run")
         if request.parent_run:
+            if request.planner=='manual' and len(bundle.contracts)>1 and not request.manual_actions_by_contract:
+                raise ValueError('Multi-contract repair requires separate plans for every contract')
             parent = load_run(request.parent_run)
             if parent.status != "completed" or parent.bundle_id != bundle.id or parent.contract_digest != bundle.digest:
                 raise ValueError("Repair/replay must use the exact original frozen contract")
@@ -76,8 +83,10 @@ class VerifyService:
             save_run(run)
 
     async def require_approval(self, run: Run, action: Action):
-        token = digest({"run_id":run.id,"contract_digest":run.contract_digest,"target":run.target_id,"action":action.model_dump(mode="json")})
-        pending = {"digest":token,"action":action.model_dump(mode="json"),"contract_digest":run.contract_digest,"target_id":run.target_id,
+        approval_id = uuid.uuid4().hex
+        token = digest({"run_id":run.id,"contract_digest":run.contract_digest,"target":run.target_id,
+                        'approval_id':approval_id,"action":action.model_dump(mode="json")})
+        pending = {"digest":token,'approval_id':approval_id,"action":action.model_dump(mode="json"),"contract_digest":run.contract_digest,"target_id":run.target_id,
                    "expires_at":(datetime.now(timezone.utc)+timedelta(seconds=120)).isoformat()}
         signal = asyncio.Event()
         self.waiters[run.id] = {"event":signal,"accepted":False}
@@ -117,6 +126,7 @@ class VerifyService:
         self.tasks[identifier].cancel()
 
     async def close(self):
+        await self.source_runs.close()
         await self.challenges.close()
         jobs = list(self.tasks.values())
         for task in jobs:

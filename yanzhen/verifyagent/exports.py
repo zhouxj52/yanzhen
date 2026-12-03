@@ -27,9 +27,12 @@ def export(run: Run):
             payloads[name] = (directory / name).read_bytes()
     payloads["README.md"] = ("# VerifyAgent evidence\n\nContains a frozen contract, executor-authored trace, evidence graph and report.\n"
         "Model mode and actual token usage are recorded in report.json. Manual mode is not autonomous inference.\n"
-        "Screenshots mask password inputs, declared sensitive elements and known identity secrets.\n"
+        "Screenshots mask all form controls, editable areas, frames, declared sensitive elements and known identity-secret text.\n"
         "Fresh browser/API sessions do not imply a fresh backend. Backend isolation depends on the target's declared namespace protocol.\n"
         "Hashes check content integrity; they are not signatures proving who created the files.\n").encode()
+    payloads['README.md'] += ("Protected observation values are compared only inside the executor's live memory. Public JSON/text contains display values, not the private originals.\n"
+        "After redaction or truncation, these public values cannot independently reproduce the oracle decision; traceability reports this limitation as blocked.\n"
+        "Unbound checkpoints triggered by multiple same-kind actions are ambiguous, never silently replaced by the last event.\n").encode()
     manifest = {"format_version":1,"run_id":run.id,"contract_digest":run.contract_digest,
                 "files":{name:{"size":len(data),"sha256":hashlib.sha256(data).hexdigest()} for name,data in sorted(payloads.items())}}
     payloads["manifest.json"] = json.dumps(manifest,ensure_ascii=False,indent=2).encode()

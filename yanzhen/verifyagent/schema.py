@@ -5,7 +5,7 @@ import json
 import uuid
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 from ..models import now
 
 
@@ -64,6 +64,7 @@ class Probe(Strict):
     source_type: Literal["dom_text", "dom_visible", "http_status", "http_json"]
     phase: Literal["before", "after", "always", "checkpoint"] = "after"
     after_action: ActionKind | None = Field(default=None, description='Checkpoint trigger only. Other phases ignore this field: before runs once initially, after runs once when planning finishes, always runs at each boundary.')
+    after_action_id: str | None = Field(default=None, pattern=r'^[A-Za-z0-9_-]{1,60}$', description='Optional frozen checkpoint action ID. Repeated unbound action kinds are ambiguous and cannot establish acceptance.')
     actor: str = "anonymous"
     locator: Locator | None = None
     url: str | None = None
@@ -73,6 +74,8 @@ class Probe(Strict):
     def executable(self):
         if self.phase == "checkpoint" and self.after_action is None:
             raise ValueError("Checkpoint probes require a triggering action kind")
+        if self.after_action_id is not None and self.phase != 'checkpoint':
+            raise ValueError('Only checkpoint probes can bind an action ID')
         if self.source_type.startswith("dom_") and not self.locator:
             raise ValueError("DOM probe requires a locator")
         if self.source_type.startswith("http_") and not self.url:
@@ -166,6 +169,20 @@ class ContractSet(Strict):
         return self
 
 
+class ClarificationTurn(Strict):
+    parent_id: str = Field(pattern=r'^[a-f0-9]{32}$')
+    questions: list[str] = Field(min_length=1, max_length=20)
+    answers: list[str] = Field(min_length=1, max_length=20)
+    provider: Literal["qwen", "deepseek", "jiuwenswarm", "openjiuwen"]
+    created_at: str = Field(default_factory=now)
+
+    @model_validator(mode='after')
+    def complete_answers(self):
+        if len(self.questions) != len(self.answers) or any(not a.strip() or len(a) > 2000 for a in self.answers):
+            raise ValueError('Every clarification question requires a nonempty, bounded answer')
+        return self
+
+
 class Bundle(ContractSet):
     id: str = Field(default_factory=lambda: uuid.uuid4().hex)
     requirements: str = Field(min_length=5, max_length=16000)
@@ -179,9 +196,15 @@ class Bundle(ContractSet):
     reviewed_by: str | None = None
     usage: dict = Field(default_factory=dict)
     discovery: dict = Field(default_factory=dict)
+    original_requirements: str | None = Field(default=None, min_length=5, max_length=16000)
+    clarification_history: list[ClarificationTurn] = Field(default_factory=list, max_length=8)
 
     @model_validator(mode="after")
     def sources(self):
+        if self.clarification_history:
+            combined = (self.original_requirements or '') + ''.join('\n\n' + '\n'.join(turn.answers) for turn in self.clarification_history)
+            if not self.original_requirements or combined != self.requirements:
+                raise ValueError('Clarified requirements must preserve the original and the exact recorded user answers')
         if len({c.id for c in self.contracts}) != len(self.contracts):
             raise ValueError("Contract identifiers must be unique")
         for contract in self.contracts:
@@ -193,6 +216,11 @@ class Bundle(ContractSet):
     def calculate_digest(self):
         payload=self.model_dump(exclude={"frozen", "digest", "created_at", "reviewed_by", "usage"})
         if not self.discovery:payload.pop('discovery',None)  # Preserve earlier frozen v2 snapshots.
+        if not self.clarification_history:payload.pop('clarification_history',None)
+        if self.original_requirements is None:payload.pop('original_requirements',None)
+        for contract in payload['contracts']:
+            for probe in contract['probes']:
+                if probe.get('after_action_id') is None:probe.pop('after_action_id',None)
         return digest(payload)
 
     def assert_frozen(self):
@@ -230,6 +258,40 @@ class Evidence(Strict):
     provenance: dict
     artifact_reference: str | None = None
     content_hash: str = ""
+    _private_value: Any = PrivateAttr(default=None)
+    _private_hash: str | None = PrivateAttr(default=None)
+    _private_redactor: Any = PrivateAttr(default=None)
+
+    def protect_value(self, value, redactor):
+        from copy import deepcopy
+        # Bind the private value to the exact sealed public evidence. Re-sealing
+        # or copying altered display data cannot revive the private observation.
+        self._private_value = deepcopy(value)
+        self._private_hash = self.content_hash
+        self._private_redactor = redactor
+        return self
+
+    def comparison_value(self):
+        if self.provenance.get('value_fidelity') == 'protected':
+            if self._private_hash != self.content_hash:
+                raise ValueError('Private observation unavailable or evidence changed')
+            return self._private_value
+        # Older archives lack a fidelity marker. Never interpret a redaction
+        # placeholder as a literal observation supporting a new comparison.
+        def possibly_lossy(value):
+            if isinstance(value, str):return '[REDACTED]' in value or len(value) >= 16000
+            if isinstance(value, dict):return any(possibly_lossy(v) for v in value.values())
+            if isinstance(value, list):return any(possibly_lossy(v) for v in value)
+            return False
+        if not self.provenance.get('value_fidelity') and possibly_lossy(self.observed_value):
+            raise ValueError('Legacy redacted observation cannot establish acceptance')
+        return self.observed_value
+
+    def redact_decision(self, value):
+        return self._private_redactor(value) if self._private_redactor else value
+
+    def clear_private(self):
+        self._private_value = self._private_hash = self._private_redactor = None
 
     def seal(self):
         self.content_hash = digest(self.model_dump(exclude={"content_hash"}))
@@ -252,6 +314,7 @@ class RunInput(Strict):
     bundle_id: str
     planner: Literal["manual", "qwen", "deepseek", "jiuwenswarm", "openjiuwen", "openjiuwen_team"]
     manual_actions: list[Action] = Field(default_factory=list, max_length=60)
+    manual_actions_by_contract: dict[str, list[Action]] = Field(default_factory=dict, max_length=15)
     candidate_target_id: str | None = None
     parent_run: str | None = None
     max_model_calls: int = Field(default=30, ge=1, le=60)
@@ -259,8 +322,12 @@ class RunInput(Strict):
 
     @model_validator(mode="after")
     def explicit_manual(self):
-        if self.planner != "manual" and self.manual_actions:
+        if self.planner != "manual" and (self.manual_actions or self.manual_actions_by_contract):
             raise ValueError("Manual actions cannot masquerade as autonomous model planning")
+        if self.manual_actions and self.manual_actions_by_contract:
+            raise ValueError('Choose a shared manual plan or per-contract plans, never both')
+        if sum(len(actions) for actions in self.manual_actions_by_contract.values()) > 60:
+            raise ValueError('Per-contract manual plans exceed the total 60-action limit')
         return self
 
 

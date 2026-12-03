@@ -34,6 +34,7 @@ if ($Component -eq 'target') {
         $env:YZ_ENABLE_MODEL = '0'
     }
     if ($EnableModel) { $env:YZ_ENABLE_MODEL = '1' }
+    $env:YZ_SOURCE_PREWARM = '1'
     Write-Host "Workbench: http://127.0.0.1:$Port/static/verifyagent.html"
     # Foreground process; Ctrl+C closes it. No detached helpers or hot reload.
     & $taskPython -m yanzhen serve --port $Port

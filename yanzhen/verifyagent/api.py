@@ -10,6 +10,7 @@ from .planning import draft
 from .security import TargetPolicy, Redactor
 from .service import VerifyService
 from .challenges import Prepare as ChallengePrepare, Launch as ChallengeLaunch
+from .review import ClarifyInput
 
 
 class DraftInput(Strict):
@@ -17,6 +18,7 @@ class DraftInput(Strict):
     target_id: str
     provider: str
     supplied: ContractSet | None = None
+    parent_digest: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
 
 
 class Approval(Strict):
@@ -214,10 +216,13 @@ def router(service: VerifyService):
         parent = repo.load_bundle(identifier)
         if request.provider != "manual" or not request.supplied or request.target_id != parent.target_id:
             raise ValueError("An edited revision requires explicit structured input and the same target")
-        revised = Bundle(requirements=request.requirements,target_id=parent.target_id,provider="manual",version=parent.version+1,parent_id=parent.id,**request.supplied.model_dump())
-        revised.digest = revised.calculate_digest()
-        repo.save_bundle(revised)
-        return revised.model_dump(mode="json")
+        from .review import revision
+        return revision(parent, request.requirements, request.supplied, request.parent_digest).model_dump(mode="json")
+
+    @routes.post('/bundles/{identifier}/clarify')
+    async def clarify_bundle(identifier: str, request: ClarifyInput):
+        from .review import clarify
+        return (await clarify(repo.load_bundle(identifier), request)).model_dump(mode='json')
 
     @routes.post("/bundles/{identifier}/freeze")
     def freeze(identifier: str, request: dict=Body(...)):
@@ -287,24 +292,25 @@ def router(service: VerifyService):
 
     @routes.post("/runs/{identifier}/repair/{contract_id}")
     async def repair(identifier: str, contract_id: str, request: dict=Body(...)):
-        from .repair import review
-        from .replay import trusted_actions
+        from .repair import review, plans_for_bundle
         original=repo.load_run(identifier)
         if request.get("kind")=="executor":
             result=review(identifier,contract_id,[Action.model_validate(a) for a in request.get("actions",[])],str(request.get("contract_digest","")))
             if not result['accepted']:return result
-            actions=result['candidate_actions']
+            plans=plans_for_bundle(original,contract_id,[Action.model_validate(a) for a in result['candidate_actions']])
             candidate_target=original.target_id
         elif request.get("kind")=="external_target":
             if request.get("contract_digest") != original.contract_digest:
                 raise ValueError("External repair cannot modify the original oracle")
             candidate_target=str(request.get("candidate_target_id",""))
             repo.load_target(candidate_target)
-            actions=[a.model_dump(mode='json') for a in trusted_actions(original,contract_id)]
+            plans=plans_for_bundle(original,contract_id)
             result={'accepted':True,'kind':'external_target_revalidation','source_patch_applied':False,'scope':'Candidate deployment must already exist in an authorized isolated test environment'}
         else:
             raise ValueError("Choose executor or external_target; arbitrary source patches are not executed")
-        job=service.start(RunInput(bundle_id=original.bundle_id,planner='manual',manual_actions=[Action.model_validate(a) for a in actions],candidate_target_id=candidate_target,parent_run=original.id))
+        job=service.start(RunInput(bundle_id=original.bundle_id,planner='manual',manual_actions_by_contract=plans,candidate_target_id=candidate_target,parent_run=original.id))
         return {'review':result,'run':job.model_dump(mode='json')}
 
+    from .source_flow import router as source_flow_router
+    routes.include_router(source_flow_router(service.source_runs))
     return routes

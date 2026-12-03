@@ -11,13 +11,7 @@ import httpx
 from .schema import Action, Evidence, Locator, Probe, Run, Target, now, digest
 from .security import PolicyError, Redactor, TargetPolicy, secret_headers
 from .repository import path
-
-
-def json_pointer(value, pointer: str):
-    for part in pointer.split("/")[1:] if pointer else []:
-        part = part.replace("~1", "/").replace("~0", "~")
-        value = value[int(part)] if isinstance(value, list) else value[part]
-    return value
+from .pointers import json_pointer
 
 
 def locate(page, locator: Locator):
@@ -84,7 +78,7 @@ class ToolExecutor:
                 try:
                     payload = json.loads(data)
                 except (ValueError, UnicodeDecodeError):
-                    payload = {"text": data.decode("utf-8", errors="replace")[:16000]}
+                    payload = {"text": data.decode("utf-8", errors="replace")}
                 return {"status": response.status_code, "body": payload, "url": checked, "method": method}
         raise PolicyError("Redirect budget exhausted")
 
@@ -135,9 +129,16 @@ class ToolExecutor:
         return page
 
     def evidence(self, source_type: str, value, action_id: str, *, ok=True, error=None, artifact=None, contract_id=None, **provenance):
+        from .oracle import same
+        display = self.redact(value)
+        protected = not same(value, display)
         evidence = Evidence(run_id=self.run.id, contract_id=contract_id or self.current_contract, action_id=action_id, source_type=source_type,
-                            observed_value=self.redact(value), artifact_reference=artifact,
-                            provenance=self.redact({"executor":"yanzhen.verifyagent.ToolExecutor/v1", "ok":ok, "error":error, "namespace":self.namespace, **provenance})).seal()
+                            observed_value=display, artifact_reference=artifact,
+                            provenance=self.redact({"executor":"yanzhen.verifyagent.ToolExecutor/v1", "ok":ok, "error":error, "namespace":self.namespace,
+                                                    **provenance, 'value_fidelity':'protected' if protected else 'exact'})).seal()
+        if protected and source_type in {'dom_text','dom_visible','http_json','http_status','tool_result'}:
+            if len(json.dumps(value, ensure_ascii=False).encode('utf-8')) <= 131072:
+                evidence.protect_value(value, self.redact)
         self.run.evidence.append(evidence)
         return evidence
 
@@ -200,17 +201,20 @@ class ToolExecutor:
             pending, self.response_tasks = self.response_tasks, []
             await asyncio.gather(*pending, return_exceptions=True)
         page = self.pages.get(action.actor)
+        screenshot_redaction = 'not_applicable'
         if page:
             try:
                 directory = path("runs", self.run.id)
                 directory.mkdir(parents=True, exist_ok=True)
                 artifact = "screen-" + uuid.uuid4().hex + ".png"
-                masks = [page.locator("input[type=password], [data-sensitive]")]
-                masks.extend(page.get_by_text(secret, exact=False) for secret in self.redact.values if len(secret) >= 6)
-                await page.screenshot(path=str(directory / artifact), mask=masks, timeout=3000)
+                from .screenshots import capture_masked, POLICY
+                await capture_masked(page, directory / artifact, self.redact.values)
+                screenshot_redaction = POLICY
             except Exception:
                 artifact = None
-        observation = self.evidence("tool_result", value, action.id, ok=ok, error=error, artifact=artifact, action_digest=digest(action))
+                screenshot_redaction = 'unavailable'
+        observation = self.evidence("tool_result", value, action.id, ok=ok, error=error, artifact=artifact,
+                                    action_digest=digest(action), screenshot_redaction=screenshot_redaction)
         row = {"contract_id":self.current_contract, "action":self.redact(action.model_dump(mode="json")), "action_digest":digest(action), "ok":ok,
                "observed_value":observation.observed_value,
                "error":error, "evidence_id":observation.evidence_id, "duration_ms":round((time.monotonic()-started)*1000), "timestamp":now()}
@@ -218,6 +222,7 @@ class ToolExecutor:
         return row
 
     async def _act(self, a: Action):
+        from .oracle import same
         if a.kind == "http_request":
             return await self.request(a.actor, a.method, a.url, a.json_body)
         if a.kind in {"assert_status", "assert_json", "compare_state"}:
@@ -225,13 +230,13 @@ class ToolExecutor:
                 raise ValueError("Assertion tool parameters must be a JSON object")
             if a.kind == "compare_state":
                 def measured(name):
-                    return next(e.observed_value for e in reversed(self.run.evidence) if e.contract_id == self.current_contract and e.provenance.get("probe_id") == name and e.provenance.get("ok"))
+                    return next(e.comparison_value() for e in reversed(self.run.evidence) if e.contract_id == self.current_contract and e.provenance.get("probe_id") == name and e.provenance.get("ok"))
                 left, right = measured(a.value["left_probe"]), measured(a.value["right_probe"])
-                return {"left":left,"right":right,"equal":type(left) is type(right) and left == right}
+                return {"left":left,"right":right,"equal":same(left,right)}
             row = next(x for x in reversed(self.run.trace) if x["contract_id"] == self.current_contract and x["action"]["id"] == a.value["action_id"] and x["ok"])
-            observed = next(e.observed_value for e in self.run.evidence if e.evidence_id == row["evidence_id"])
+            observed = next(e.comparison_value() for e in self.run.evidence if e.evidence_id == row["evidence_id"])
             actual = observed["status"] if a.kind == "assert_status" else json_pointer(observed["body"], a.value.get("pointer", ""))
-            return {"actual":actual,"expected":a.value["expected"],"matches":type(actual) is type(a.value["expected"]) and actual == a.value["expected"]}
+            return {"actual":actual,"expected":a.value["expected"],"matches":same(actual,a.value["expected"])}
         page = await self.page(a.actor)
         if a.kind == "navigate":
             response = await page.goto(self.policy.validate(a.url), wait_until="domcontentloaded", timeout=a.timeout_ms)
@@ -252,7 +257,7 @@ class ToolExecutor:
             return {"text":await locator.inner_text(timeout=a.timeout_ms)}
         return {"action_completed":True}
 
-    async def probe(self, probe: Probe):
+    async def probe(self, probe: Probe, **context):
         try:
             if probe.source_type.startswith("http_"):
                 result = await self.request(probe.actor, "GET", probe.url)
@@ -264,11 +269,13 @@ class ToolExecutor:
                 await page.wait_for_load_state("networkidle", timeout=4000)
                 locator = locate(page, probe.locator)
                 value = await locator.is_visible() if probe.source_type == "dom_visible" else await locator.inner_text(timeout=4000)
-            return self.evidence(probe.source_type, value, self.current_action, probe_id=probe.id, phase=probe.phase)
+            return self.evidence(probe.source_type, value, self.current_action, probe_id=probe.id, phase=probe.phase, **context)
         except Exception as exc:
-            return self.evidence(probe.source_type, None, self.current_action, ok=False, error={"type":type(exc).__name__,"message":self.redact(str(exc))[:400]}, probe_id=probe.id, phase=probe.phase)
+            return self.evidence(probe.source_type, None, self.current_action, ok=False, error={"type":type(exc).__name__,"message":self.redact(str(exc))[:400]}, probe_id=probe.id, phase=probe.phase, **context)
 
     async def close(self):
+        for evidence in self.run.evidence:
+            evidence.clear_private()
         for client in self.clients.values():
             await client.aclose()
         if self.browser:

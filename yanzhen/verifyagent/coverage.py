@@ -90,7 +90,7 @@ def build_coverage(bundle: Bundle, run: Run | None = None, target=None) -> dict:
             for predicate in getattr(contract, group):
                 key = contract.id + ":" + predicate.id
                 records = [a for a in result.get("assertions", []) if a.get("assertion_id") == predicate.id] if result else []
-                proofs, verdicts = [], []
+                proofs, verdicts, verification_note = [], [], ''
                 for record in records:
                     observations, valid = {}, True
                     for ref in record.get("evidence_ids", []):
@@ -106,6 +106,10 @@ def build_coverage(bundle: Bundle, run: Run | None = None, target=None) -> dict:
                                            "value": evidence.observed_value, "ok": bool(valid and evidence.provenance.get("ok")),
                                            "artifact": evidence.artifact_reference, "action_id": evidence.action_id})
                     computed = evaluate(predicate, observations, prerequisite=group == "preconditions")
+                    if computed.get('value_protected'):
+                        verification_note = '此观测已脱敏或截断，公开证据不能独立复算；实际执行裁决见原始报告。'
+                    elif any(e.provenance.get('checkpoint_ambiguous') for e in observations.values()):
+                        verification_note = '检查点被多次同类操作触发，尚未明确哪次操作是验收依据。'
                     verdicts.append(computed["verdict"] if valid and computed["verdict"] == record.get("verdict") else "blocked")
                 verdict = next((v for v in ("fail", "blocked", "unclear") if v in verdicts), "pass") if verdicts else "not_run"
                 if run and (not integrity_ok or gaps or (result and result.get("verdict") == "blocked")):
@@ -118,7 +122,8 @@ def build_coverage(bundle: Bundle, run: Run | None = None, target=None) -> dict:
                          "basis": predicate.source.basis, "operator": predicate.op,
                          "expected": predicate.expected, "right_probe": predicate.right_probe,
                          "probes": [p.model_dump(mode="json") for p in contract.probes if p.id in {predicate.left, predicate.right_probe}],
-                         "verdict": verdict, "evidence": list({p["id"]: p for p in proofs}.values()),
+                         "verdict": verdict, "verification_note":verification_note,
+                         "evidence": list({p["id"]: p for p in proofs}.values()),
                          "steps": steps, "operation_gaps": gaps, "quote_spans": positions,
                          "ambiguous": len(positions) > 1 and len(linked_rows) > 1}
                 checks.append(check)
