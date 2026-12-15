@@ -11,9 +11,9 @@ import {
   coverageView,
   traceView,
   logView,
-} from "./verifyagent-view.js?v=repair-15";
-import {ChallengePanel, renderRoles} from './verifyagent-challenges.js?v=repair-15';
-import {ReviewEditor} from './verifyagent-review.js?v=repair-15';
+} from "./verifyagent-view.js?v=concise-1";
+import {ChallengePanel, renderRoles} from './verifyagent-challenges.js?v=concise-1';
+import {ReviewEditor} from './verifyagent-review.js?v=concise-1';
 
 const $ = (selector) => document.querySelector(selector);
 document.addEventListener('click', event => {
@@ -167,7 +167,6 @@ function showHistory() {
   $("#va-workspace").hidden = true;
   $("#va-history-panel").hidden = false;
   $("#va-history-panel").open = true;
-  $("#va-mode").textContent = "查看已归档的验收记录";
   selectNavigation("history");
   history.replaceState(null, "", location.pathname + "?view=history");
   window.scrollTo({ top: 0, behavior: "smooth" });
@@ -183,29 +182,7 @@ function showStage(index, { scroll = true } = {}) {
   $("#va-review-panel").hidden = index !== 1;
   $("#va-execution-panel").hidden = index < 2;
   $("#va-result-panel").hidden = index !== 3;
-  const texts = [
-    [
-      "先接入你的项目。",
-      "导入 GitHub、ZIP、本地目录，或连接已运行的 Web / API 项目。",
-    ],
-    ["先确认，要检查哪些事。", "核对具体标准和补充条件，然后锁定这一版清单。"],
-    [
-      "现在，实际操作项目。",
-      "执行使用已确认的清单。修改测试数据前，会逐步征求确认。",
-    ],
-    [
-      "看结果，也看依据。",
-      "通过、问题与受阻项分别列出，每项都能追溯实际观测。",
-    ],
-  ];
-  $("#va-flow-title").textContent = texts[index][0];
-  $("#va-flow-description").textContent = texts[index][1];
-  $("#va-flow-kind").textContent =
-    state.mode === "example"
-      ? "示例体验 · 真实操作，不调用模型"
-      : state.mode === "history"
-        ? "历史验收 · 读取已归档的实际记录"
-        : "新的项目验收";
+  $("#va-flow-title").textContent = ["接入项目", "确认标准", "开始验收", "查看结果"][index];
   stages(index);
   if (scroll)
     $("#va-workspace").scrollIntoView({ block: "start", behavior: "smooth" });
@@ -279,7 +256,6 @@ function prepareNew(mode = "own") {
   $("#va-plan").textContent = "还没有执行动作。";
   $("#va-log").innerHTML = "";
   $("#va-trace").innerHTML = "";
-  $("#va-mode").textContent = "准备一次新的验收";
   $("#va-history-panel").hidden = true;
   selectNavigation("start");
   history.replaceState(null, "", location.pathname);
@@ -409,7 +385,7 @@ async function checkConnection(payload = targetInput()) {
   controls();
   $("#va-connection").hidden = false;
   $("#va-connection").dataset.state = "checking";
-  $("#va-connection").textContent = "正在从验真服务器读取项目入口，不调用模型…";
+  $("#va-connection").textContent = "正在检查连接…";
   try {
     const result = await api("/targets/check", payload);
     state.connection = result;
@@ -449,31 +425,34 @@ function controls() {
   $("#va-check-target").disabled =
     busy || !address || !$("#va-authorized").checked;
   $("#va-draft").textContent = state.drafting
-    ? "正在整理实际检查项…"
-    : "下一步：生成检查清单 →";
+    ? "正在生成清单…"
+    : "生成检查清单 →";
   $("#va-check-target").textContent = state.checking ? "检查中…" : "检查连接";
   let help = !address
-    ? state.project ? state.project.next_step : "导入源码，或填写已经运行的项目地址。"
+    ? state.project ? "" : "请导入源码或填写运行地址。"
     : requirements.length < 5
-      ? "再写下具体的功能与预期结果。"
+      ? "请填写验收需求。"
       : !$("#va-authorized").checked
-        ? "请勾选测试授权，然后继续。"
+        ? "请确认测试授权。"
         : !manualReady
-          ? "当前没有可用的 AI 配置。请先体验示例，或让管理员配置模型。"
-          : "下一步会检查连接并生成清单；还不会开始操作项目。";
+          ? "请配置模型、填写手动清单或体验示例。"
+          : "";
   if (state.connection && !state.connection.ready)
-    help = "请先按连接提示处理项目地址或测试身份，再尝试。";
+    help = "请先解决连接问题。";
   $("#va-next-help").textContent = help;
-  $("#va-model-note").textContent =
+  $("#va-next-help").hidden = !help;
+  const modelNote = $("#va-model-note");
+  modelNote.textContent =
     provider === "manual"
       ? state.mode === "example"
-        ? "本次示例：预设清单与操作，不调用大模型，也不产生模型费用。"
-        : "手动方式需要开发者提供完整清单与操作；普通项目建议使用已配置的 AI。"
+        ? ""
+        : "手动方式需要提供清单与操作。"
       : provider === 'openjiuwen_team'
-        ? '候选清单由 openJiuwen 生成；冻结后由需求分析、反例挑战、执行规划与证据审查协作。前三个角色调用模型，共用一次运行的调用预算。'
+        ? 'openJiuwen 多角色协作，共用模型调用预算。'
       : provider === "openjiuwen"
-        ? `openJiuwen 官方工作流已就绪，底层模型：${state.config?.openjiuwen?.model_provider || "待配置"}。生成清单与逐步规划会产生实际模型调用。`
-        : `将使用 ${providerNames[provider]} 整理清单，生成时会调用已配置的真实模型。`;
+        ? `openJiuwen 将调用 ${state.config?.openjiuwen?.model_provider || "所配置的模型"}。`
+        : `将调用 ${providerNames[provider]}。`;
+  modelNote.hidden = !modelNote.textContent;
   const frozen = state.bundle?.frozen;
   $("#va-freeze").disabled =
     busy ||
@@ -653,7 +632,6 @@ function renderRun(run) {
   $("#va-run-state").textContent =
     `${statusNames[run.status]} · 已记录 ${run.trace.length} 个实际动作${run.status === "error" ? "。已保留完成的证据，请查看受阻原因。" : ""}`;
   $("#va-run-state").dataset.status = run.status;
-  $("#va-mode").textContent = providerNames[run.planner] || run.planner;
   $("#va-approval").hidden = !run.pending_approval;
   if (run.pending_approval) {
     $("#va-approval-description").textContent = describeAction(
@@ -686,8 +664,6 @@ function renderRun(run) {
       run.results.filter((r) => r.verdict === key).length,
     ]),
   );
-  $("#va-result-summary").textContent =
-    `通过 ${counts.pass} 项 · 发现问题 ${counts.fail} 项 · 暂无法检查 ${counts.blocked} 项 · 需要澄清 ${counts.unclear} 项`;
   const shots = [
     ...new Map(
       run.evidence
@@ -708,9 +684,7 @@ function renderRun(run) {
   $("#va-export").hidden = isActive;
   $("#va-export").href = `/api/verify/runs/${run.id}/artifacts/evidence.zip`;
   $("#va-repair").disabled = isActive || !counts.fail;
-  if (viewingHistory)
-    $("#va-mode").textContent = "查看已归档的验收记录";
-  else showStage(isActive ? 2 : 3, { scroll: false });
+    if (!viewingHistory) showStage(isActive ? 2 : 3, { scroll: false });
   controls();
 }
 
@@ -755,7 +729,7 @@ function filterHistory() {
   const rows = [...document.querySelectorAll('#va-history [data-run]')];
   let count = 0;
   rows.forEach(row => { row.hidden = !(`${row.textContent} ${row.dataset.run}`.toLocaleLowerCase().includes(query)); if (!row.hidden) count++; });
-  $('#va-history-count').textContent = query ? `找到 ${count} 条记录 · 当前已载入 ${rows.length} 条` : `已载入最近 ${rows.length} 条验收记录`;
+  $('#va-history-count').textContent = query ? `找到 ${count} 条记录` : `最近 ${rows.length} 条记录`;
 }
 $('#va-history-search').addEventListener('input', filterHistory);
 document.querySelectorAll('[data-intake]').forEach(button => button.addEventListener('click', () => {
@@ -936,7 +910,7 @@ bind('#va-challenge-example',async ()=>{
   $('#va-actions').value=pretty(sample.actions);
   $('#va-provider').value='manual';$('#va-interface').value='web';
   $('#va-example-note').hidden=false;
-  $('#va-example-note').textContent='这是人工编写的正常源码与清单。先确认并实际验收；通过后，在结果中展开“反例挑战”，再测试这套验收能否发现变异。示例基线不调用模型。';
+  $('#va-example-note').textContent='示例无需模型。项目通过验收后，可在结果页开启反例挑战。';
   renderProject();showStage(0);controls();
 });
 for (const [id, approved] of [
@@ -1037,7 +1011,7 @@ document.querySelectorAll("[data-example]").forEach((button) =>
         button.dataset.example === "authorization" ? "api" : "web";
       $("#va-example-note").hidden = false;
       $("#va-example-note").textContent =
-        "示例项目和检查内容已经填好。先勾选测试授权，点击“下一步”，审阅清单后再执行。示例不会调用大模型。";
+        "示例已填好，授权后可生成清单。示例不会调用大模型。";
       showStage(0);
       controls();
     } catch (err) {

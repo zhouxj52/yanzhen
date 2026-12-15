@@ -110,7 +110,7 @@ async def main():
 
             await finish('fail')
             assert await page.locator('#va-graph .contradicts').count()>0
-            assert '发现问题 1 项' in await page.locator('#va-result-summary').inner_text()
+            assert await page.locator('#va-result-metrics .fail strong').inner_text() == '1'
             assert not await page.locator('#va-error').is_visible(),await page.locator('#va-error').inner_text()
             await page.evaluate('scrollTo(0,0)')
             await page.screenshot(path=str(OUTPUT/'verifyagent-ui-failure.png'),full_page=True,animations='disabled')
