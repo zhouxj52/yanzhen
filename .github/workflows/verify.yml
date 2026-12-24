@@ -5,6 +5,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.cache/browsers
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -16,6 +18,13 @@ jobs:
       # This does not install or claim to run a full JiuwenSwarm agent server.
       - run: python -m pip install --no-deps jiuwenswarm==0.2.3 websockets==17.3
       - run: python -m playwright install --with-deps chromium
+      - name: Install OPA for delivery gate tests
+        run: |
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/opa" https://github.com/open-policy-agent/opa/releases/download/v1.23.2/opa_linux_amd64_static
+          echo "287fd4055e516c612d6beaf04d29413cdea2c3bcbac57d8e0b385f83ec025c5b  $RUNNER_TEMP/opa" | sha256sum --check -
+          chmod +x "$RUNNER_TEMP/opa"
+          "$RUNNER_TEMP/opa" version
+          echo "YZ_OPA_BIN=$RUNNER_TEMP/opa" >> "$GITHUB_ENV"
       - run: python -m pytest -o addopts='' --junitxml=.artifacts/tests.xml
       - uses: actions/upload-artifact@v4
         if: always()

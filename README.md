@@ -10,6 +10,7 @@
 
 ```sh
 python -m pip install -e '.[test,openjiuwen]'
+export PLAYWRIGHT_BROWSERS_PATH="$PWD/.cache/browsers"
 python -m playwright install chromium
 YZ_ENABLE_MODEL=0 yanzhen serve --port 8767
 ```
