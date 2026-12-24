@@ -25,6 +25,18 @@ def initialize() -> None:
 
 
 def model_config(provider: str = "qwen") -> dict:
+    if provider == "openbmb_free":
+        from .verifyagent.openbmb import ENDPOINT, MODEL
+        return dict(enabled=os.getenv("YZ_ENABLE_MODEL", "0")=="1", base_url=ENDPOINT,
+                    model=MODEL,key="",allow_no_key=True)
+    if provider == "opencode_free":
+        return {
+            "enabled": os.getenv("YZ_ENABLE_MODEL", "0") == "1",
+            "base_url": "https://opencode.ai/inference/openai/v1",
+            "model": "deepseek-v4.1-flash-free",
+            "key": os.getenv("YZ_OPENCODE_API_KEY", ""),
+            "allow_no_key": True,
+        }
     if provider == "deepseek":
         return {
             "enabled": os.getenv("YZ_ENABLE_MODEL", "0") == "1",

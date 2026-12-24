@@ -33,7 +33,7 @@ class VerifyService:
                 run.pending_approval = None
                 save_run(run)
 
-    def start(self, request: RunInput):
+    def start(self, request: RunInput, *, approval_handler=None, observer=None):
         if len(self.tasks) >= 8:
             raise ValueError("Verification queue is full")
         bundle = load_bundle(request.bundle_id)
@@ -60,15 +60,15 @@ class VerifyService:
         write_json(directory / "request.json", request.model_dump(mode="json"))
         save_run(run)
         self.active[run.id] = run
-        task = asyncio.create_task(self.work(run, request))
+        task = asyncio.create_task(self.work(run, request, approval_handler, observer))
         self.tasks[run.id] = task
         task.add_done_callback(lambda job: self.finish(run.id, job))
         return run
 
-    async def work(self, run, request):
+    async def work(self, run, request, approval_handler=None, observer=None):
         from .engine import execute
         async with self.semaphore:
-            return await execute(run, request, self.require_approval)
+            return await execute(run, request, approval_handler or self.require_approval,observer=observer)
 
     def finish(self, identifier, task):
         self.tasks.pop(identifier, None)

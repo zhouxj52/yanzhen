@@ -26,16 +26,20 @@ def create_app() -> FastAPI:
     initialize()
     from .verifyagent.service import VerifyService
     from .verifyagent.api import router as verify_router
+    from .acceptanything.api import Fusion
     verify_service = VerifyService()
+    fusion = Fusion(verify_service)
     manager = RunManager(f"http://127.0.0.1:{os.getenv('YZ_PORT', '8765')}")
 
     @asynccontextmanager
     async def lifespan(app):
         manager.recover()
         verify_service.recover()
+        fusion.recover()
         if os.getenv("YZ_SOURCE_PREWARM") == "1":
             verify_service.source_runs.begin_warmup()
         yield
+        await fusion.close()
         await verify_service.close()
         await manager.shutdown()
 
@@ -43,6 +47,7 @@ def create_app() -> FastAPI:
     app.state.jobs = manager
     app.state.verify_jobs = verify_service
     app.include_router(verify_router(verify_service))
+    app.include_router(fusion.router())
     app.include_router(demo_router)
     app.include_router(todo_router)
     app.mount("/static", StaticFiles(directory=ROOT / "yanzhen" / "web"), name="static")
@@ -89,6 +94,10 @@ def create_app() -> FastAPI:
         payload={"detail":detail}
         if isinstance(exc,ValidationError):payload['validation_errors']=exc.errors(include_input=False,include_context=False)
         return JSONResponse(status_code=422, content=payload)
+
+    @app.get("/fusion")
+    def workbench():
+        return FileResponse(ROOT / "yanzhen" / "web" / "fusion.html")
 
     @app.get("/")
     def index():

@@ -40,6 +40,12 @@ def ordered(a, b, *, greater):
     return a >= b if greater else a <= b
 
 
+def number_equal(a, b):
+    # JSON numeric values only. Never convert strings, booleans or large ints to float.
+    return all(type(x) is int or (type(x) is float and math.isfinite(x)) for x in (a, b)) and a == b
+
+
+register("number_eq", number_equal)
 register("eq", same)
 register("ne", lambda a, b: not same(a, b))
 register("contains", contains)

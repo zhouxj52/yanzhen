@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import json
 import uuid
 from typing import Any, Literal
@@ -20,7 +21,7 @@ class Strict(BaseModel):
 
 
 class Locator(Strict):
-    by: Literal["role", "label", "placeholder", "testid", "css"]
+    by: Literal["role", "label", "placeholder", "testid", "css", "row_button", "row_cell", "text"]
     value: str = Field(min_length=1, max_length=250)
     role: str = Field(default="button", max_length=40)
 
@@ -59,9 +60,17 @@ class Action(Strict):
         return self
 
 
+class RowCount(Strict):
+    """Count exact scalar matches in a complete, unpaginated collection receipt."""
+
+    field: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_]*$")
+    marker: str = Field(pattern=r"^qa-[0-9a-f]{16}$")
+
+
 class Probe(Strict):
+    row_count: RowCount | None = Field(default=None,exclude_if=lambda v:v is None)
     id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,60}$")
-    source_type: Literal["dom_text", "dom_visible", "http_status", "http_json"]
+    source_type: Literal["dom_text", "dom_visible", "http_status", "http_json", "response"]
     phase: Literal["before", "after", "always", "checkpoint"] = "after"
     after_action: ActionKind | None = Field(default=None, description='Checkpoint trigger only. Other phases ignore this field: before runs once initially, after runs once when planning finishes, always runs at each boundary.')
     after_action_id: str | None = Field(default=None, pattern=r'^[A-Za-z0-9_-]{1,60}$', description='Optional frozen checkpoint action ID. Repeated unbound action kinds are ambiguous and cannot establish acceptance.')
@@ -72,10 +81,14 @@ class Probe(Strict):
 
     @model_validator(mode="after")
     def executable(self):
+        if self.row_count and (self.source_type!="response" or not re.fullmatch(r"/body(?:/[A-Za-z][A-Za-z0-9_]*)?",self.pointer)):
+            raise ValueError("集合计数只能读取已核验的响应数组")
         if self.phase == "checkpoint" and self.after_action is None:
             raise ValueError("Checkpoint probes require a triggering action kind")
         if self.after_action_id is not None and self.phase != 'checkpoint':
             raise ValueError('Only checkpoint probes can bind an action ID')
+        if self.source_type == "response" and (self.url or self.locator or (not self.pointer.startswith("/body/") and self.pointer not in {"/status","/body"}) or self.phase not in {"checkpoint","after"}):
+            raise ValueError("A response observation needs /status, /body or /body/... on its triggering or final HTTP action")
         if self.source_type.startswith("dom_") and not self.locator:
             raise ValueError("DOM probe requires a locator")
         if self.source_type.startswith("http_") and not self.url:
@@ -94,7 +107,7 @@ class Source(Strict):
 class Predicate(Strict):
     id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,60}$")
     left: str
-    op: Literal["eq", "ne", "contains", "not_contains", "in", "not_in", "gte", "lte"] = "eq"
+    op: Literal["eq", "number_eq", "ne", "contains", "not_contains", "in", "not_in", "gte", "lte"] = "eq"
     expected: Any = None
     right_probe: str | None = None
     source: Source
@@ -184,8 +197,11 @@ class ClarificationTurn(Strict):
 
 
 class Bundle(ContractSet):
+    # One frozen set may span arbitrarily many independently planned batches.
+    contracts: list[GenericContract] = Field(default_factory=list)
+    clarification_questions: list[str] = Field(default_factory=list)
     id: str = Field(default_factory=lambda: uuid.uuid4().hex)
-    requirements: str = Field(min_length=5, max_length=16000)
+    requirements: str = Field(min_length=5)
     target_id: str
     provider: Literal["manual", "qwen", "deepseek", "jiuwenswarm", "openjiuwen"]
     version: int = Field(default=1, ge=1)
@@ -196,7 +212,7 @@ class Bundle(ContractSet):
     reviewed_by: str | None = None
     usage: dict = Field(default_factory=dict)
     discovery: dict = Field(default_factory=dict)
-    original_requirements: str | None = Field(default=None, min_length=5, max_length=16000)
+    original_requirements: str | None = Field(default=None, min_length=5)
     clarification_history: list[ClarificationTurn] = Field(default_factory=list, max_length=8)
 
     @model_validator(mode="after")
@@ -314,7 +330,7 @@ class RunInput(Strict):
     bundle_id: str
     planner: Literal["manual", "qwen", "deepseek", "jiuwenswarm", "openjiuwen", "openjiuwen_team"]
     manual_actions: list[Action] = Field(default_factory=list, max_length=60)
-    manual_actions_by_contract: dict[str, list[Action]] = Field(default_factory=dict, max_length=15)
+    manual_actions_by_contract: dict[str, list[Action]] = Field(default_factory=dict)
     candidate_target_id: str | None = None
     parent_run: str | None = None
     max_model_calls: int = Field(default=30, ge=1, le=60)
@@ -326,8 +342,10 @@ class RunInput(Strict):
             raise ValueError("Manual actions cannot masquerade as autonomous model planning")
         if self.manual_actions and self.manual_actions_by_contract:
             raise ValueError('Choose a shared manual plan or per-contract plans, never both')
-        if sum(len(actions) for actions in self.manual_actions_by_contract.values()) > 60:
-            raise ValueError('Per-contract manual plans exceed the total 60-action limit')
+        if any(len({a.id for a in actions})!=len(actions) for actions in self.manual_actions_by_contract.values()):
+            raise ValueError("A contract cannot repeat an action identifier")
+        if any(len(actions)>60 for actions in self.manual_actions_by_contract.values()):
+            raise ValueError('One manual sequence exceeds its contract step budget')
         return self
 
 

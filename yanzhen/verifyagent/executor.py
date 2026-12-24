@@ -3,18 +3,32 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import uuid
+from urllib.parse import urlsplit
 
 import httpx
 
 from .schema import Action, Evidence, Locator, Probe, Run, Target, now, digest
 from .security import PolicyError, Redactor, TargetPolicy, secret_headers
 from .repository import path
-from .pointers import json_pointer
+from .pointers import json_pointer, count_rows
+from .bindings import materialize
+from .sessions import cookies, api_headers, browser_cookies, scoped_api_auth
 
 
 def locate(page, locator: Locator):
+    if locator.by == "text":
+        return page.get_by_text(locator.value, exact=True)
+    if locator.by in {"row_button", "row_cell"}:
+        cell = page.get_by_role("cell", name=locator.value, exact=True)
+        if locator.by == "row_cell":
+            return cell
+        row = page.get_by_role("row").filter(has=cell)
+        if re.fullmatch(r"[\u3400-\u9fff]{2}",locator.role):
+            return row.get_by_role("button",name=re.compile(r"^"+r"\s*".join(locator.role)+"$"))
+        return row.get_by_role("button", name=locator.role, exact=True)
     if locator.by == "role":
         return page.get_by_role(locator.role, name=locator.value, exact=True)
     if locator.by == "label":
@@ -31,13 +45,25 @@ class ToolExecutor:
         self.target, self.run, self.policy = target, run, policy
         self.redact = Redactor(target)
         self.clients, self.contexts, self.pages = {}, {}, {}
+        for actor in target.identities:
+            self.redact.values.update(c["value"] for c in browser_cookies(target,actor))
+            self.redact.values.update(api_headers(target,actor).values())
+            for value in scoped_api_auth(target,actor).values():
+                self.redact.values.update([value,value[7:]])
         self.driver = self.browser = None
         self.namespace = uuid.uuid4().hex
         self.allow_mutations = False
+        self.form_guard = None
         self.current_action = "setup"
         self.current_contract = ""
         self.blocks = []
+        self.denied_assets = []
         self.response_tasks = []
+        self.bindings = False
+        self.response_terminal = None
+        self.ui_checkpoints = {}
+        self.inflight = set()
+        self.last_activity = 0.0
         self.network_budget = 300
         self.started = time.monotonic()
 
@@ -53,25 +79,37 @@ class ToolExecutor:
         if method not in {"GET", "HEAD"} and not self.allow_mutations:
             raise PolicyError("This write requires explicit action approval")
         if actor not in self.clients:
-            from urllib.parse import urlsplit
             from .network import PinnedTransport
             transport = PinnedTransport(urlsplit(self.policy.base_origin).hostname, self.policy.pinned_ip) if self.policy.pinned_ip else None
-            self.clients[actor] = httpx.AsyncClient(headers=self.headers(actor), transport=transport, timeout=10, trust_env=False, follow_redirects=False)
+            self.clients[actor] = httpx.AsyncClient(headers=self.headers(actor), cookies=cookies(self.target,actor), transport=transport, timeout=10, trust_env=False, follow_redirects=False)
         for _ in range(5):
             self.network_budget -= 1
             if self.network_budget < 0:
                 raise PolicyError("Network request budget exhausted")
             checked = self.policy.validate(url)
-            async with self.clients[actor].stream(method, checked, json=body) as response:
+            extra={}
+            if getattr(self,"bindings",False):
+                if method=="POST":
+                    extra.update(api_headers(self.target,actor))
+                if urlsplit(checked).path.startswith("/api/") and method in ("GET","POST"):
+                    extra.update(scoped_api_auth(self.target,actor))
+            async with self.clients[actor].stream(method, checked, json=body, headers=extra) as response:
                 data = bytearray()
                 async for chunk in response.aiter_bytes():
                     data.extend(chunk)
                     if len(data) > 131072:
                         raise PolicyError("HTTP response exceeds 128 KiB")
+                if response.status_code == 422 and response.headers.get("X-YZ-Invocation-Error") == "1":
+                    from .projects import MANAGED_ORIGINS
+                    if self.policy.base_origin in MANAGED_ORIGINS and checked == self.policy.base_origin + "/invoke":
+                        raise ValueError("隔离调用器未取得可核对的返回值")
                 if response.status_code in {301, 302, 303, 307, 308}:
                     # Do not silently turn a mutating redirect into a GET.
                     if method not in {"GET", "HEAD"}:
                         raise PolicyError("Mutating redirects require a new reviewed action")
+                    if self.bindings:
+                        # An endpoint redirecting to a login page is not HTTP 200.
+                        return {"status": response.status_code, "body": {}, "url": checked, "method": method}
                     from urllib.parse import urljoin
                     url = self.policy.validate(urljoin(checked, response.headers.get("location", "")))
                     continue
@@ -79,7 +117,11 @@ class ToolExecutor:
                     payload = json.loads(data)
                 except (ValueError, UnicodeDecodeError):
                     payload = {"text": data.decode("utf-8", errors="replace")}
-                return {"status": response.status_code, "body": payload, "url": checked, "method": method}
+                result={"status": response.status_code, "body": payload, "url": checked, "method": method}
+                if (response.status_code==206 or "Content-Range" in response.headers or
+                    re.search(r'(?i)rel\s*=\s*"?next',response.headers.get("link","")) or response.headers.get("x-next-page")):
+                    result["partial_collection"]=True
+                return result
         raise PolicyError("Redirect budget exhausted")
 
     async def page(self, actor: str):
@@ -96,20 +138,41 @@ class ToolExecutor:
                 from urllib.parse import urlsplit
                 args.append(f'--host-resolver-rules=MAP {urlsplit(self.policy.base_origin).hostname} {self.policy.pinned_ip}')
             self.browser = await self.driver.chromium.launch(headless=True, args=args)
-        context = await self.browser.new_context(extra_http_headers=self.headers(actor), service_workers="block", accept_downloads=False, viewport={"width":1200,"height":800})
+        context = await self.browser.new_context(java_script_enabled=not getattr(self,"server_forms",False), extra_http_headers=self.headers(actor), service_workers="block", accept_downloads=False, viewport={"width":1200,"height":800})
+
+        records = browser_cookies(self.target,actor)
+        if records:
+            await context.add_cookies(records)
 
         async def gate(route):
             request = route.request
+            from .projects import MANAGED_ORIGINS
             try:
                 self.policy.validate(request.url)
-                self.network_budget -= 1
+                from urllib.parse import urlsplit
+                # Vite may issue thousands of same-origin module GETs. Preserve
+                # the separate business request limit and mutation approval.
+                asset = (self.policy.base_origin in MANAGED_ORIGINS and request.method=="GET"
+                         and request.resource_type in {"script","stylesheet","font","image"}
+                         and not re.match(r"^/(api|graphql)(/|$)",urlsplit(request.url).path))
+                if not asset:
+                    self.network_budget -= 1
                 if self.network_budget < 0:
                     raise PolicyError("Network request budget exhausted")
                 if request.method not in {"GET", "HEAD", "OPTIONS"} and not self.allow_mutations:
                     raise PolicyError("Browser write has no action approval")
+                if self.form_guard and request.method not in {"GET","HEAD","OPTIONS"}:
+                    if (request.method,request.url)!=self.form_guard or self.form_sent:
+                        raise PolicyError("表单写入偏离已冻结目标或重复提交")
+                    self.form_sent=True
+                    self.submission=request
                 await route.continue_()
             except (ValueError, TypeError) as exc:
-                self.blocks.append(self.redact(str(exc)))
+                # Continue to deny external traffic. A decorative image isn't a required business request.
+                if self.bindings and self.policy.base_origin in MANAGED_ORIGINS and request.resource_type=="image" and request.method=="GET" and str(exc)=="Cross-origin requests and redirects are blocked":
+                    self.denied_assets.append({"type":"image","decision":"blocked","reason":"external_origin"})
+                else:
+                    self.blocks.append(self.redact(str(exc)))
                 await route.abort("blockedbyclient")
 
         await context.route("**/*", gate)
@@ -123,9 +186,27 @@ class ToolExecutor:
             task = asyncio.create_task(self.record_response(response, action_id, contract_id))
             self.response_tasks.append(task)
 
+        if self.bindings:
+            def request_started(request):
+                if request.resource_type in {"xhr","fetch","document"}:
+                    self.inflight.add(request)
+                    self.last_activity = time.monotonic()
+
+            def request_ended(request):
+                self.inflight.discard(request)
+                self.last_activity = time.monotonic()
+
+            page.on("request", request_started)
+            page.on("requestfinished", request_ended)
+            page.on("requestfailed", request_ended)
         page.on("response", response_received)
         self.contexts[actor], self.pages[actor] = context, page
-        await page.goto(self.policy.validate(self.target.base_url), wait_until="domcontentloaded")
+        if not self.bindings or not cookies(self.target,actor):
+            from .projects import MANAGED_ORIGINS
+            # Cold module compilation can exceed the locator timeout. This only
+            # changes initial navigation, never the frozen action timeouts.
+            initial_ms = 45000 if self.policy.base_origin in MANAGED_ORIGINS else 4000
+            await page.goto(self.policy.validate(self.target.base_url), wait_until="domcontentloaded", timeout=initial_ms)
         return page
 
     def evidence(self, source_type: str, value, action_id: str, *, ok=True, error=None, artifact=None, contract_id=None, **provenance):
@@ -164,7 +245,18 @@ class ToolExecutor:
             return value
         page = await self.page(actor)
         # Browser-generated descriptors only; no arbitrary script is accepted from a planner.
-        elements = await page.locator("button, a, input, textarea, select, [data-testid], [role=status]").evaluate_all("els => els.slice(0,60).map(e=>({tag:e.tagName.toLowerCase(),role:e.getAttribute('role'),text:(e.innerText||'').slice(0,120),label:e.getAttribute('aria-label')||Array.from(e.labels||[]).map(l=>l.innerText).join(' ').slice(0,120),placeholder:e.getAttribute('placeholder'),testid:e.getAttribute('data-testid'),type:e.type,name:e.name,href:e.getAttribute('href')}))")
+        elements = await page.locator("button, a, input, textarea, select, [data-testid], [role=status]").evaluate_all("els => els.slice(0,60).map(e=>({tag:e.tagName.toLowerCase(),id:e.id,role:e.getAttribute('role'),text:(e.innerText||'').slice(0,120),label:e.getAttribute('aria-label')||Array.from(e.labels||[]).map(l=>l.innerText).join(' ').slice(0,120),placeholder:e.getAttribute('placeholder'),testid:e.getAttribute('data-testid'),type:e.getAttribute('type'),name:e.name,href:e.getAttribute('href')}))")
+        for item in elements:
+            if item['testid']:
+                item['locator'] = {'by':'testid','value':item['testid']}
+            elif item['tag']=='button' and item['text'].strip():
+                item['locator'] = {'by':'role','role':'button','value':item['text'].strip()}
+            elif item['role'] == 'status':
+                item['locator'] = {'by':'role','role':'status','value':item['label'] or ''}
+                if not item['label']:
+                    item['locator'] = {'by':'css','value':'[role="status"]'}
+            elif item['label']:
+                item['locator'] = {'by':'label','value':item['label']}
         text = (await page.locator("body").inner_text())[:10000]
         value = self.redact({"url":page.url, "text":text, "elements":elements, "actors":["anonymous", *self.target.identities], "network_blocks":self.blocks[-5:]})
         self.evidence("page_snapshot", value, "observe")
@@ -178,6 +270,10 @@ class ToolExecutor:
     async def act(self, action: Action, approved=False):
         self.current_action = action.id
         self.allow_mutations = approved
+        self.form_guard=None
+        self.form_sent=False
+        self.submission=None
+        before_assets=len(self.denied_assets)
         before_blocks = len(self.blocks)
         started = time.monotonic()
         value, error, ok, artifact = None, None, False, None
@@ -188,7 +284,7 @@ class ToolExecutor:
                         value = await self._act(action)
                     break
                 except Exception:
-                    if attempt == action.retries:
+                    if self.needs_approval(action) or attempt == action.retries:
                         raise
             if len(self.blocks) > before_blocks:
                 raise PolicyError(self.blocks[-1])
@@ -214,17 +310,76 @@ class ToolExecutor:
                 artifact = None
                 screenshot_redaction = 'unavailable'
         observation = self.evidence("tool_result", value, action.id, ok=ok, error=error, artifact=artifact,
-                                    action_digest=digest(action), screenshot_redaction=screenshot_redaction)
+                                    action_digest=digest(action), screenshot_redaction=screenshot_redaction, denied_assets=self.denied_assets[before_assets:])
         row = {"contract_id":self.current_contract, "action":self.redact(action.model_dump(mode="json")), "action_digest":digest(action), "ok":ok,
                "observed_value":observation.observed_value,
                "error":error, "evidence_id":observation.evidence_id, "duration_ms":round((time.monotonic()-started)*1000), "timestamp":now()}
         self.run.trace.append(row)
         return row
 
+    async def settle(self, page, action):
+        # SPA navigation may retain the previous document's networkidle flag.
+        # Wait for this action's requests and the actual frozen UI checkpoint.
+        self.last_activity = time.monotonic()
+        deadline = self.last_activity + action.timeout_ms / 1000
+        while time.monotonic() < deadline:
+            if not self.inflight and time.monotonic() - self.last_activity >= 0.25:
+                ready = True
+                for locator, visible in self.ui_checkpoints.get(action.id, []):
+                    if await locate(page, self.control(locator, action.actor)).is_visible() != visible:
+                        ready = False
+                        break
+                if ready:
+                    return
+            await asyncio.sleep(0.04)
+        # A missing/extra row is a business observation. An unfinished HTTP
+        # transaction is inconclusive. Never repeat a write to settle a view.
+        if self.inflight:
+            raise TimeoutError("页面仍有未完成请求，无法核实操作结果")
+
+    def resolve(self, text, actor):
+        if not self.bindings:
+            return text
+        return materialize(text, self.run.trace, self.current_contract, actor)
+
+    def control(self, locator, actor):
+        if locator.by in {"row_button", "row_cell"}:
+            return locator.model_copy(update={"value": self.resolve(locator.value, actor)})
+        return locator
+
     async def _act(self, a: Action):
         from .oracle import same
         if a.kind == "http_request":
-            return await self.request(a.actor, a.method, a.url, a.json_body)
+            if isinstance(a.value,dict) and "collection_write" in a.value:
+                if (not self.bindings or a.method!="POST" or not a.json_body
+                    or type(a.value["collection_write"]) is not int
+                    or a.value["collection_write"] not in {1,2}):
+                    raise ValueError("集合写入必须来自冻结用例")
+                # A failed or partial baseline is not permission to submit.
+                prior=[e for e in self.run.evidence if e.contract_id==self.current_contract
+                    and e.source_type=="response" and e.provenance.get("row_count")]
+                url=self.policy.validate(self.resolve(a.url,a.actor))
+                prior_rows=[row for row in self.run.trace if row["contract_id"]==self.current_contract]
+                prior_ids={row["evidence_id"] for row in prior_rows if row["ok"]
+                    and row["action"]["kind"]=="http_request" and row["action"]["method"]=="GET"
+                    and row["observed_value"].get("url")==url and row["observed_value"].get("status")==200}
+                if (not prior or len(prior)!=a.value["collection_write"]
+                    or len(prior_rows)!=len(prior) or len(prior_ids)!=len(prior)
+                    or {e.provenance.get("receipt") for e in prior}!=prior_ids
+                    or not all(e.content_hash==digest(e.model_dump(exclude={"content_hash"}))
+                         and e.provenance.get("resolved_url")==url
+                         and e.provenance.get("status")==200 for e in prior)
+                    or len({e.provenance["row_count"]["field"] for e in prior})!=1
+                    or len({e.provenance.get("actor") for e in prior})!=len(prior)
+                    or not any(e.provenance.get("actor")==a.actor for e in prior) or
+                    not all(e.provenance.get("ok") and type(e.observed_value) is int and e.observed_value==0
+                    and e.provenance["row_count"]["marker"]==a.json_body.get(e.provenance["row_count"]["field"]) for e in prior)):
+                    raise ValueError("写入前未证实测试记录不存在")
+            result = await self.request(a.actor, a.method, self.resolve(a.url, a.actor), a.json_body)
+            if self.bindings and a.id != self.response_terminal and not 200 <= result["status"] < 300:
+                self.evidence("http_response", result, a.id)
+                raise ValueError("目录操作未成功，HTTP " + str(result["status"]))
+            return result
         if a.kind in {"assert_status", "assert_json", "compare_state"}:
             if not isinstance(a.value, dict):
                 raise ValueError("Assertion tool parameters must be a JSON object")
@@ -239,15 +394,83 @@ class ToolExecutor:
             return {"actual":actual,"expected":a.value["expected"],"matches":same(actual,a.value["expected"])}
         page = await self.page(a.actor)
         if a.kind == "navigate":
-            response = await page.goto(self.policy.validate(a.url), wait_until="domcontentloaded", timeout=a.timeout_ms)
+            dest = self.policy.validate(self.resolve(a.url,a.actor))
+            response = await page.goto(dest, wait_until="domcontentloaded", timeout=a.timeout_ms)
+            if a.value=="exact_page" and self.bindings:
+                await self.settle(page,a)
+            if a.value=="exact_page" and (not response or response.status!=200 or page.url!=dest):
+                raise ValueError("目标页面不可用或已重定向")
+            if getattr(self,"server_forms",False) and (not response or response.status not in (200,403) or page.url != dest):
+                raise ValueError("表单页面不可用")
+            if self.bindings and "{{" in a.url and page.url != dest:
+                raise ValueError("交接地址发生重定向")
             return {"url":page.url,"status":response.status if response else None}
         if a.kind == "reload":
+            previous=page.url
             response = await page.reload(wait_until="domcontentloaded", timeout=a.timeout_ms)
+            if a.value=="fresh_read" or isinstance(a.value,dict) and "query" in a.value:
+                if self.bindings:
+                    await self.settle(page,a)
+                if not response or response.status!=200 or page.url!=previous:
+                    raise ValueError("回读页面重定向或未就绪")
+                if isinstance(a.value,dict):
+                    from urllib.parse import urlsplit,parse_qs
+                    if "listing" in a.value and (urlsplit(page.url).path != a.value["listing"] or urlsplit(page.url).fragment):
+                        raise ValueError("检索离开约定列表")
+                    if parse_qs(urlsplit(page.url).query, keep_blank_values=True).get(a.value["query"])!=[a.value["expected"]]:
+                        raise ValueError("未确认唯一提交的检索参数")
+            if getattr(self,"server_forms",False) and (not response or response.status!=200):
+                raise ValueError("重读对象失败")
+            if self.bindings and a.value == "share_id":
+                from urllib.parse import urlsplit
+                key = urlsplit(self.policy.validate(page.url)).path.rstrip("/").split("/")[-1]
+                if not response or response.status != 200 or not re.fullmatch(r"[\w-]+",key):
+                    raise ValueError("未取得业务对象标识")
+                return {"url":page.url,"status":response.status,"body":{"id":key}}
             return {"url":page.url,"status":response.status if response else None}
-        locator = locate(page, a.locator)
+        bound = self.control(a.locator, a.actor)
+        locator = locate(page, bound)
         if a.kind == "click":
-            await locator.click(timeout=a.timeout_ms)
+            form=a.value.get("form") if isinstance(a.value,dict) else None
+            if form:
+                info=await locator.evaluate("""e=>({method:e.form.method,path:e.form.action,label:(e.innerText||e.value||'').trim(),override:e.hasAttribute('formaction')||e.hasAttribute('formmethod')})""")
+                if info!=dict(method=form["method"],path=self.policy.validate(form["path"]),label=form["label"],override=False):
+                    raise ValueError("表单与已冻结的提交对象不匹配")
+                self.form_guard=(form["method"].upper(),info["path"])
+            activation="click"
+            if form and form["method"]=="get":
+                self.allow_mutations=False
+                if (a.value.get("activation")=="visible-submit-or-enter"
+                        and not await locator.is_visible()):
+                    from .projects import MANAGED_ORIGINS
+                    if not self.bindings or self.policy.base_origin not in MANAGED_ORIGINS or bound.by!="css" or bound.value!=form["submit"]:
+                        raise ValueError("未确认属于当前任务的检索表单")
+                    entry=page.locator(form["edit"])
+                    if (await entry.count()!=1 or not await entry.is_visible() or not await entry.is_editable()
+                        or not await locator.is_enabled()
+                        or not await entry.evaluate("""(field,button)=>field.tagName==='INPUT' &&
+                                ['text','search'].includes(field.type) && field.form && field.form===button.form &&
+                                button.type==='submit' && !button.disabled && !(button.name||button.formTarget) &&
+                                !field.form.target && !field.form.querySelector('[formaction],[formmethod]') &&
+                                [...field.form.elements].filter(e=>e.type==='submit').length===1""",
+                                await locator.element_handle())):
+                        raise ValueError("无法确认键盘提交与冻结表单一致")
+                    activation="enter"
+                    await entry.press("Enter",timeout=a.timeout_ms)
+            if activation=="click":
+                await locator.click(timeout=a.timeout_ms)
+            if form and form["method"]=="post" and not self.form_sent:
+                raise ValueError("表单写入没有请求回执，禁止重试")
+            if self.submission:
+                response=await self.submission.response()
+                if not response or not 200<=response.status<400 or response.status in (307,308):
+                    raise ValueError("未确认表单请求成功，不重复写入")
+            if self.bindings:
+                await self.settle(page,a)
+                return {"action_completed": True, "locator": bound.model_dump(),**({"activation":activation} if form else {})}
         elif a.kind == "fill":
+            if getattr(self,"guarded_form",False):
+                self.allow_mutations=False
             await locator.fill(str(a.value), timeout=a.timeout_ms)
         elif a.kind == "select":
             await locator.select_option(str(a.value), timeout=a.timeout_ms)
@@ -259,16 +482,53 @@ class ToolExecutor:
 
     async def probe(self, probe: Probe, **context):
         try:
-            if probe.source_type.startswith("http_"):
-                result = await self.request(probe.actor, "GET", probe.url)
+            if probe.source_type == "response":
+                if not self.bindings:
+                    raise ValueError("响应检查只适用于已批准的多步用例")
+                row = self.run.trace[-1]
+                action = row["action"]
+                if not (row["ok"] and row["contract_id"] == self.current_contract and action["id"] == self.current_action and action["kind"] == "http_request" and action["actor"] == probe.actor):
+                    raise ValueError("没有匹配的同用例 HTTP 响应")
+                receipt = next(e for e in self.run.evidence if e.evidence_id == row["evidence_id"])
+                if receipt.content_hash != digest(receipt.model_dump(exclude={"content_hash"})):
+                    raise ValueError("响应原件校验失败")
+                result = receipt.observed_value
+                context.update(receipt=receipt.evidence_id, resolved_url=result["url"], status=result["status"])
+                if probe.row_count:
+                    context["row_count"]=probe.row_count.model_dump()
+                    context["actor"]=probe.actor
+                    if action["method"]!="GET" or result["status"]!=200:
+                        raise ValueError("未取得完整集合，无法核对记录")
+                    value=count_rows(result,probe)
+                elif probe.pointer != "/status" and not 200 <= result["status"] < 300:
+                    value = {"HTTP": result["status"]}
+                else:
+                    try:
+                        value = json_pointer(result,probe.pointer)
+                    except ValueError:
+                        value = {"missing":probe.pointer}
+                    if value == "[REDACTED]" or isinstance(value,str) and len(value)>=16000:
+                        raise ValueError("响应字段已脱敏或截断")
+            elif probe.source_type.startswith("http_"):
+                result = await self.request(probe.actor, "GET", self.resolve(probe.url, probe.actor))
+                if self.bindings:
+                    context.update(resolved_url=result["url"], status=result["status"], actor=probe.actor, response_digest=digest(result["body"]))
+                    if probe.source_type == "http_json" and not 200 <= result["status"] < 300:
+                        raise ValueError("回读未成功，不能用错误响应证明业务状态")
                 if result['status']>=500:
                     raise RuntimeError('Target dependency is unavailable: HTTP '+str(result['status']))
                 value = result["status"] if probe.source_type == "http_status" else json_pointer(result["body"], probe.pointer)
             else:
                 page = await self.page(probe.actor)
-                await page.wait_for_load_state("networkidle", timeout=4000)
-                locator = locate(page, probe.locator)
-                value = await locator.is_visible() if probe.source_type == "dom_visible" else await locator.inner_text(timeout=4000)
+                if not self.bindings:
+                    await page.wait_for_load_state("networkidle", timeout=4000)
+                bound = self.control(probe.locator, probe.actor)
+                locator = locate(page, bound)
+                if self.bindings:
+                    context.update(locator=bound.model_dump(),actor=probe.actor,page_url=page.url)
+                value = await locator.is_visible() if probe.source_type == "dom_visible" else await locator.evaluate(
+                    "e => ['INPUT','SELECT','TEXTAREA'].includes(e.tagName) ? e.value : e.innerText", timeout=4000
+                )
             return self.evidence(probe.source_type, value, self.current_action, probe_id=probe.id, phase=probe.phase, **context)
         except Exception as exc:
             return self.evidence(probe.source_type, None, self.current_action, ok=False, error={"type":type(exc).__name__,"message":self.redact(str(exc))[:400]}, probe_id=probe.id, phase=probe.phase, **context)

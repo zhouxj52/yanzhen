@@ -145,3 +145,6 @@ async def complete(parent, task, data, schema):
     except Exception:
         if original_error: raise original_error
         raise
+    finally:
+        from .source_workflow import release
+        await release(workflow_id)

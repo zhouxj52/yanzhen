@@ -91,9 +91,9 @@ def archive_files(data):
     return output
 
 
-def directory_files(location):
+def directory_files(location, *, allowed_roots=None, bounded=True):
     raw = Path(location).expanduser()
-    allowed = [Path(p).resolve() for p in os.getenv('YZ_PROJECT_ALLOWED_ROOTS', str(ROOT)).split(';') if p.strip()]
+    allowed = allowed_roots or [Path(p).resolve() for p in os.getenv('YZ_PROJECT_ALLOWED_ROOTS', str(ROOT)).split(';') if p.strip()]
     if not raw.is_absolute() or not raw.is_dir():
         raise ValueError('请填写验真服务器上的绝对目录路径')
     source = raw.resolve()
@@ -106,7 +106,7 @@ def directory_files(location):
         dirs[:] = [d for d in dirs if not excluded((Path(current)/d).relative_to(source).as_posix()) and regular(Path(current)/d)]
         for leaf in files:
             count += 1
-            if count > MAX_FILES:
+            if bounded and count > MAX_FILES:
                 raise ValueError('目录文件数超过 5000，请先移除构建产物或使用精简 ZIP')
             path = Path(current) / leaf
             name = relative_name(path.relative_to(source).as_posix())
@@ -114,7 +114,7 @@ def directory_files(location):
                 continue
             size = path.stat().st_size
             total += size
-            if size > MAX_FILE or total > MAX_TOTAL:
+            if bounded and (size > MAX_FILE or total > MAX_TOTAL):
                 raise ValueError('目录超过单文件 16 MB / 总量 80 MB 的限制')
             output[name] = path.read_bytes()
     return output
@@ -162,8 +162,9 @@ def save_project(files, kind, provenance):
         return files.get(name, b'').decode('utf-8-sig', errors='replace')
     def finding(level, file, message):
         findings.append({'level': level, 'file': file, 'message': message})
-    if 'package.json' in files:
+    if any(PurePosixPath(name).name == 'package.json' for name in files):
         stacks.append('Node.js / 前端')
+    if 'package.json' in files:
         try:
             package = json.loads(text('package.json'))
             scripts = package.get('scripts', {})

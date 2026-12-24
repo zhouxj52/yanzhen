@@ -108,12 +108,16 @@ def secret_headers(target: Target, actor: str) -> dict[str, str]:
 class Redactor:
     def __init__(self, target: Target | None=None):
         self.values = {v for actor in (target.identities if target else {}) for v in secret_headers(target, actor).values()}
-        self.values |= {value for key,value in os.environ.items() if value and (key in {'YZ_LLM_API_KEY','YZ_DEEPSEEK_API_KEY','DEEPSEEK_API_KEY','YZ_SWARM_PROXY_KEY'} or key.startswith('YZ_VERIFY_SECRET_'))}
+        self.values |= {value for key,value in os.environ.items() if value and (key in {'YZ_OPENCODE_API_KEY','YZ_LLM_API_KEY','YZ_DEEPSEEK_API_KEY','DEEPSEEK_API_KEY','YZ_SWARM_PROXY_KEY'} or key.startswith('YZ_VERIFY_SECRET_'))}
         self.values |= {v[7:] for v in self.values if v.lower().startswith("bearer ") and len(v)>7}
 
     def __call__(self, obj):
         if isinstance(obj, dict):
-            return {k: "[REDACTED]" if re.search(r"password|token|secret|authorization|cookie|api.?key", k, re.I) else self(v) for k, v in obj.items()}
+            # An explicitly empty continuation is part of the collection receipt.
+            # Preserve only the absence of a value. Real continuation data stays private.
+            return {k: v if k.lower() in {"nextpagetoken","next_page_token"} and v in ("",None)
+                    else "[REDACTED]" if re.search(r"password|token|secret|authorization|cookie|api.?key", k, re.I)
+                    else self(v) for k, v in obj.items()}
         if isinstance(obj, list):
             return [self(v) for v in obj]
         if isinstance(obj, str):

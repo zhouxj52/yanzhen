@@ -8,19 +8,24 @@ version = "0.2.0"
 description = "Requirement contracts, evidence-based acceptance, and reproducible defects"
 requires-python = ">=3.11,<3.14"
 dependencies = [
+  "beautifulsoup4==4.15.0",
+  "defusedxml==0.7.1",
   "fastapi==0.159.1",
   "uvicorn==0.54.0",
   "httpx==0.28.1",
   "httpcore==1.0.9",
   "esprima==4.0.1",
+  "gherkin-official==43.1.2",
   "pydantic==2.14.1",
   "playwright==1.64.0",
+  "packaging>=24",
+  "PyYAML>=6.0",
   "mcp>=1.0,<2",
 ]
 
 [project.optional-dependencies]
 test = ["pytest==9.1.1", "pillow==13.0.0"]
-openjiuwen = ["openjiuwen==0.1.19.post2"]
+openjiuwen = ["openjiuwen==0.1.19.post2", "filelock==3.32.7"]
 swarm = ["jiuwenswarm==0.2.3"]
 
 [project.scripts]
@@ -31,6 +36,7 @@ yanzhen-mcp = "yanzhen.mcp_server:main"
 include = ["yanzhen*"]
 
 [tool.setuptools.package-data]
+"yanzhen.acceptanything" = ["*.rego"]
 yanzhen = ["web/*.html", "web/*.css", "web/*.js", "web/*.svg", "web/fonts/*", "web/todomvc/*"]
 
 [tool.pytest.ini_options]

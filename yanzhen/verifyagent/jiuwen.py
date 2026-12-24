@@ -4,6 +4,11 @@ from __future__ import annotations
 from importlib.metadata import PackageNotFoundError, version
 import os
 import uuid
+import asyncio
+import time
+import weakref
+
+_queues = weakref.WeakValueDictionary()
 
 SDK_VERSION = '0.1.19.post2'
 
@@ -15,7 +20,7 @@ def availability():
         installed = version('openjiuwen')
     except PackageNotFoundError:
         installed = None
-    config = model_config(provider) if provider in {'deepseek', 'qwen'} else {}
+    config = model_config(provider) if provider in {'deepseek', 'qwen', 'opencode_free', 'openbmb_free'} else {}
     return {'sdk_version': installed, 'required_version': SDK_VERSION, 'installed': installed == SDK_VERSION,
             'model_provider': provider, 'enabled': bool(config.get('enabled')),
             'configured': bool(config.get('key')) or bool(config.get('allow_no_key')),
@@ -24,6 +29,29 @@ def availability():
 
 
 async def complete(parent, task, data, schema):
+    # Queue before the SDK starts its per-request clock. The public demo queues
+    # predictions server-side; never resubmit a prediction after a read timeout.
+    if os.getenv("YZ_OPENJIUWEN_MODEL_PROVIDER") != "openbmb_free":
+        return await _complete(parent, task, data, schema)
+    # FIFO within the event loop. Polling the process lock directly lets a long
+    # document reacquire it before older requests have a chance to wake.
+    loop = asyncio.get_running_loop()
+    queue = _queues.setdefault(loop, asyncio.Lock())
+    started = time.monotonic()
+    async with queue:
+        return await _submit(parent, task, data, schema, started)
+
+
+async def _submit(parent, task, data, schema, started):
+    from pathlib import Path
+    from .fair_slot import turn
+    path=Path.home()/".cache"/"yanzhen"/"openbmb.lock"
+    async with turn(path):
+        parent.calls[-1]["queue_ms"] = round((time.monotonic() - started) * 1000)
+        return await _complete(parent,task,data,schema)
+
+
+async def _complete(parent, task, data, schema):
     from .. import store
     from .planning import ModelClient, ModelUnavailable
     from .schema import now
@@ -63,6 +91,7 @@ async def complete(parent, task, data, schema):
             events.append({'node': self.name, 'state': 'completed', 'timestamp': now()})
             return {'completed': True}
 
+    from openjiuwen.core.session.constants import WORKFLOW_EXECUTE_TIMEOUT
     flow = Workflow(card=WorkflowCard(id=workflow_id, name='VerifyAgent bounded planning', version='1.0'))
     flow.set_start_comp('request', Node('request'))
     flow.add_workflow_comp('model_planning', Node('model_planning'), max_retries=0)
@@ -74,7 +103,7 @@ async def complete(parent, task, data, schema):
                 'model_provider': status['model_provider'], 'nodes': events, 'native_tools': []}
     parent.calls[-1]['runtime'] = metadata
     try:
-        output = await flow.invoke({'task': task}, create_workflow_session(session_id=workflow_id))
+        output = await flow.invoke({'task': task}, create_workflow_session(session_id=workflow_id,envs={WORKFLOW_EXECUTE_TIMEOUT:210}))
         if result is None or not any(e['node'] == 'return' and e['state'] == 'completed' for e in events):
             raise ModelUnavailable('openJiuwen workflow did not reach its return node')
         metadata['state'] = str(output.state)
@@ -84,5 +113,7 @@ async def complete(parent, task, data, schema):
             raise original_error
         raise
     finally:
+        from .source_workflow import release
+        await release(workflow_id)
         parent.last_candidate = inner.last_candidate
         parent.calls[-1]['underlying_call'] = inner.calls[-1] if inner.calls else None

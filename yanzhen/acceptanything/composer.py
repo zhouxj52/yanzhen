@@ -1,0 +1,348 @@
+"""Replay locked PHP dependencies. No project scripts, plugins, custom registries or source checkout."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import hashlib
+import io
+import json
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+import zipfile
+from pathlib import Path, PurePosixPath
+
+import httpx
+
+from ..settings import ROOT
+from .formats import require
+
+
+def unique(pairs):
+    data = dict(pairs)
+    require(len(data) == len(pairs), "Composer 文件存在重复键")
+    return data
+
+
+def inspect(root):
+    spec = json.loads((root / "composer.json").read_bytes(), object_pairs_hook=unique)
+    lock = json.loads((root / "composer.lock").read_bytes(), object_pairs_hook=unique)
+    require(
+        isinstance(spec, dict)
+        and isinstance(lock, dict)
+        and re.fullmatch("[a-f0-9]{32}", str(lock.get("content-hash", "")))
+        and isinstance(lock.get("packages"), list),
+        "Composer 锁文件不完整",
+    )
+    cfg = spec.get("config", {})
+    require(
+        isinstance(cfg, dict)
+        and set(cfg)
+        <= {
+            "vendor-dir",
+            "allow-plugins",
+            "platform-check",
+            "optimize-autoloader",
+            "sort-packages",
+            "preferred-install",
+            "process-timeout",
+            "classmap-authoritative",
+            "apcu-autoloader",
+            "secure-http",
+            "discard-changes",
+            "audit",
+            "bump-after-update",
+        }
+        and not spec.get("extra", {}).get("installer-paths"),
+        "Composer 有额外安装路径、平台模拟或自定义来源",
+    )
+    vendor = cfg.get("vendor-dir", "vendor")
+    require(
+        isinstance(vendor, str)
+        and re.fullmatch(r"[a-zA-Z][\w.-]*(?:/[a-zA-Z][\w.-]*)*", vendor)
+        and not (root / vendor).exists()
+        and not (root / vendor).is_symlink()
+        and not any(
+            (root / part).is_symlink() for part in PurePosixPath(vendor).parents
+        ),
+        "Composer 依赖目录冲突或路径无效",
+    )
+    # A project can refer to a VCS source. Only the immutable locked dist is used.
+    repos = spec.get("repositories", [])
+    if isinstance(repos, dict):
+        repos = list(repos.values())
+    require(
+        isinstance(repos, list)
+        and all(
+            isinstance(r, dict)
+            and r.get("type") in {"git", "vcs"}
+            and re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+/?", r.get("url", ""))
+            for r in repos
+        ),
+        "不支持的 Composer 仓库类型",
+    )
+    packages = {}
+    for p in lock["packages"]:
+        name = p.get("name", "")
+        require(
+            re.fullmatch(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*", name)
+            and name not in packages
+            and not p.get("target-dir")
+            and p.get("type", "library") in {"library", "metapackage"},
+            "Composer 仅支持固定的普通库",
+        )
+        if p.get("type") == "metapackage":
+            require(not p.get("dist") and not p.get("source"), "元包来源不明确")
+            packages[name] = None
+            continue
+        d = p.get("dist") or {}
+        url = d.get("url", "")
+        m = re.fullmatch(
+            r"https://api\.github\.com/repos/([A-Za-z0-9][\w.-]*)/([A-Za-z0-9_][\w.-]*)/zipball/([0-9a-f]{40})",
+            url,
+        )
+        require(
+            m
+            and d.get("type") == "zip"
+            and d.get("reference") == m[3]
+            and (p.get("source") or {}).get("reference", m[3]) == m[3]
+            and not p.get("dist-mirrors")
+            and not p.get("transport-options")
+            and re.fullmatch("[0-9a-f]{40}|", d.get("shasum") or ""),
+            "缺少可独立取回的 Composer 固定发行包",
+        )
+        packages[name] = (
+            url,
+            "https://codeload.github.com/" + m[1] + "/" + m[2] + "/legacy.zip/" + m[3],
+            m[3],
+            d.get("shasum"),
+        )
+    php = str(spec.get("require", {}).get("php", ""))
+    m = re.fullmatch(r"(?:[~^]|>=)?\s*8\.(\d)(?:\.\d+|\.\*)?", php)
+    series = "8" + m[1] if m and not php.startswith(("^", ">=")) else "85"
+    require(series in ("83", "84", "85"), "当前没有匹配的 PHP 运行时")
+    return vendor, series, packages
+
+
+def validate_archive(data, ref, shasum=None):
+    if shasum:
+        require(
+            hashlib.sha1(data, usedforsecurity=False).hexdigest() == shasum,
+            "发行包与锁文件摘要不一致",
+        )
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        require(z.comment == ref.encode(), "发行包版本与锁文件不符")
+        paths = set()
+        prefix = set()
+        for info in z.infolist():
+            p = PurePosixPath(info.filename)
+            require(
+                not p.is_absolute()
+                and p.parts
+                and ".." not in p.parts
+                and "\\" not in info.filename
+                and p not in paths
+                and stat.S_IFMT(info.external_attr >> 16)
+                in {0, stat.S_IFREG, stat.S_IFDIR},
+                "发行包中有链接、重复或越界路径",
+            )
+            paths.add(p)
+            prefix.add(p.parts[0])
+        require(len(prefix) == 1 and z.testzip() is None, "发行包目录或校验不一致")
+
+
+def obtain_files(directory, packages):
+    def download(item):
+        name, dist = item
+        key, url, ref, shasum = dist
+        data = None
+        for attempt in range(3):
+            try:
+                with httpx.Client(
+                    timeout=45, trust_env=False, follow_redirects=False
+                ) as client:
+                    response = client.get(url)
+                    response.raise_for_status()
+                    data = response.content
+                    break
+            except httpx.HTTPError as e:
+                if attempt == 2 or (
+                    isinstance(e, httpx.HTTPStatusError)
+                    and e.response.status_code < 500
+                ):
+                    raise ValueError(
+                        "Composer 发行包未能取回 " + name + " " + type(e).__name__
+                    ) from None
+                time.sleep(0.35 * (attempt + 1))
+        try:
+            validate_archive(data, ref, shasum)
+        except zipfile.BadZipFile:
+            raise ValueError("Composer 发行包损坏 " + name) from None
+        # Composer file cache keys are URL hashes, not trust anchors.
+        file = (
+            directory
+            / "files"
+            / name
+            / (hashlib.sha1(key.encode(), usedforsecurity=False).hexdigest() + ".zip")
+        )
+        file.parent.mkdir(parents=True, exist_ok=True)
+        with file.open("xb") as out:
+            out.write(data)
+        return dict(
+            name=name,
+            commit=ref,
+            sha256=hashlib.sha256(data).hexdigest(),
+            size=len(data),
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        return list(
+            pool.map(download, [(k, v) for k, v in sorted(packages.items()) if v])
+        )
+
+
+def replay(root, record):
+    from .sandbox import obtain, local
+    from .runtime import diagnostic
+
+    event = dict(
+        stack="php",
+        source="composer-lock",
+        state="blocked",
+        scripts=False,
+        plugins=False,
+        dev=False,
+    )
+    record.append(event)
+    try:
+        vendor, series, packages = inspect(root)
+    except (KeyError, AttributeError, TypeError) as e:
+        raise ValueError("Composer 声明结构无效") from e
+    inputs = {
+        f: hashlib.sha256((root / f).read_bytes()).hexdigest()
+        for f in ("composer.json", "composer.lock")
+    }
+    event.update(vendor=vendor, series=series, inputs=inputs, count=len(packages))
+    base, tag = obtain("composer:2", ["mirror.gcr.io/library/composer:2"])
+    spec = (ROOT / "scripts" / "fusion-runner" / "Dockerfile.composer").read_text()
+    recipe = (
+        spec
+        + "\nCOPY --chown=65534:65534 composer.json composer.lock /deps/\nWORKDIR /deps\nENV COMPOSER_CACHE_DIR=/opt/replay\n"
+    )
+    recipe += r"""RUN --network=none php /usr/bin/composer --no-plugins --no-scripts validate --no-check-publish --no-check-all --check-lock
+COPY --chown=65534:65534 cache/ /opt/replay/
+RUN --network=none php /usr/bin/composer --no-plugins --no-scripts install --no-progress --no-dev --no-interaction --no-autoloader --prefer-dist && php /usr/bin/composer --no-plugins --no-scripts check-platform-reqs --no-dev && rm -rf /opt/replay/files
+"""
+    event.update(base=base, recipe=hashlib.sha256(recipe.encode()).hexdigest())
+    with tempfile.TemporaryDirectory() as directory:
+        dst = Path(directory)
+        (dst / "cache").mkdir()
+        event["distributions"] = obtain_files(dst / "cache", packages)
+        for f in inputs:
+            shutil.copyfile(root / f, dst / f)
+        (dst / "Dockerfile").write_text(recipe)
+        key = hashlib.sha256(json.dumps(event, sort_keys=True).encode()).hexdigest()
+        image_tag = "yz-deps:composer-" + key[:20]
+        ident = local(image_tag)
+        if not ident:
+            require(local(tag) == base, "Composer 镜像发生变化")
+            task = subprocess.run(
+                [
+                    "docker",
+                    "build",
+                    "--progress=plain",
+                    "--pull=false",
+                    "--build-arg",
+                    "BASE=" + tag,
+                    "--build-arg",
+                    "SERIES=" + series,
+                    "-t",
+                    image_tag,
+                    directory,
+                ],
+                capture_output=True,
+                timeout=650,
+            )
+            if task.returncode:
+                raw = task.stderr
+                event["diagnostic_sha256"] = hashlib.sha256(raw).hexdigest()
+                if b"lock file is not up to date" in raw:
+                    reason = "锁与清单不同步"
+                elif b"requires php " in raw or b"requires ext-" in raw:
+                    reason = "运行时版本或扩展不满足"
+                elif b"network disabled" in raw or b"Failed to download" in raw:
+                    reason = "离线依赖缓存不完整"
+                else:
+                    reason = diagnostic(raw)
+                event["reason"] = reason
+                raise ValueError("Composer 隔离安装失败 " + reason)
+            ident = local(image_tag)
+        require(ident, "Composer 依赖镜像不可用")
+        event.update(image=ident, state="installed")
+    return ident, vendor
+
+
+def sample_copy(root):
+    """Accept only a literal copy instruction from onboarding docs to a non-existent config."""
+    docs = [
+        x
+        for x in root.iterdir()
+        if x.is_file()
+        and not x.is_symlink()
+        and re.fullmatch(r"(?i)(?:readme|install|setup)(?:\.(?:md|rst|txt))?", x.name)
+    ]
+    results = []
+    token = (
+        r"([a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*/[a-zA-Z0-9_-]+\.php|[a-zA-Z0-9_-]+\.php)"
+    )
+    for doc in docs:
+        for n, line in enumerate(doc.read_text(errors="replace").splitlines(), 1):
+            m = re.match(
+                r"(?i)^\s*(?:[-*+]\s+)?(?:copy|cp)\s+"
+                + token
+                + r"\s+(?:to\s+)?"
+                + token
+                + r"(?=\s|$)",
+                line.replace(chr(96), ""),
+            )
+            if not m:
+                continue
+            src, dest = map(Path, m.groups())
+            extension = re.fullmatch(
+                r"(.+?)[-_](?:example|sample|dist|default|template)\.php",
+                src.name,
+                re.I,
+            )
+            if (
+                not extension
+                or dest.name != extension[1] + ".php"
+                or "config" not in dest.name.lower()
+                or not (root / src).is_file()
+                or (root / src).is_symlink()
+                or (root / dest).exists()
+                or (root / dest).is_symlink()
+                or not (root / dest).parent.is_dir()
+            ):
+                continue
+            if any(
+                not (root / f).resolve().is_relative_to(root.resolve())
+                for f in (src, dest)
+            ):
+                continue
+            results.append(
+                dict(source=str(src), destination=str(dest), document=doc.name, line=n)
+            )
+    if len({(i["source"], i["destination"]) for i in results}) == 1:
+        return results[0]
+
+
+# Used only on a private, writable copy after the checkout has been mounted read-only.
+MOUNT = (
+    "cmp /deps/composer.json composer.json; cmp /deps/composer.lock composer.lock; "
+    'test ! -e "$3"; mkdir -p "$(dirname "$3")"; cp -R "/deps/$3" "$3"; '
+    "php /usr/bin/composer --no-plugins --no-scripts dump-autoload --no-dev --no-interaction; "
+    'test -f "$3/autoload.php"; '
+)

@@ -74,8 +74,23 @@ class ModelClient:
             "Choose unique action identifiers; required actions must really be executed. "
             "If a frozen checkpoint has after_action_id, execute its intended business action using that exact ID once; never reuse it for an unrelated control. "
             "Satisfy every remaining_operation_obligation before finished=true, even if the current page already happens to be at the required URL. An automatic observation does not count as a planned navigate/http_request. "
+            "Return the INSTANCE, never a JSON schema, no $defs. Avoid optional fields unless essential. "
+            "Every DOM probe requires a locator. For buttons use by=role, role=button and exact observed text as value. "
+            "A browser DOM property (like type) does not imply an HTML attribute. Never invent CSS selectors. "
+            "Do not create preconditions or invariants unless explicitly required before or throughout the whole interaction. "
+            "User input values are fill constraints, never always invariants. Use only relative URLs within the target path. "
+            "Do not navigate to a page already loaded unless required by the user. Prefer existing testids or observed labels. "
+            "Write titles, summaries, assumptions and public explanations in the user's language. Keep identifiers in ASCII. "
+            "For specification, link each check to the entire original sentence (including punctuation). "
+            "Use stable observed locators. Compare final values against explicit user inputs if given. "
+            "Express every required interaction with constraints.required_actions in order and bind specified fill values via required_operations. "
+            "For execution, once all required actions are done, stop with finished=true. Final probes are collected by the verifier. "
             "Produce concise public explanations, not private chain-of-thought. Schema: " + json.dumps(schema.model_json_schema(), ensure_ascii=False)
         )
+        if schema.__name__ in {"Proposal", "Journey", "FixtureJourney", "Interpretation", "Blueprints", "Move", "Interaction", "CollectionPlan", "JourneyPlan", "Continuation"}:
+            instructions = ("设计可执行的业务验收方案。只返回与给定 schema 匹配的单个 JSON 实例。"
+                            "所有标识只选给定编号。无须的可选属性请省略。不判断通过或失败。"
+                            + json.dumps(schema.model_json_schema(),ensure_ascii=False))
         try:
             if self.provider == 'openjiuwen_team':
                 from .team import complete as team_complete
@@ -83,6 +98,20 @@ class ModelClient:
             elif self.provider == 'openjiuwen':
                 from .jiuwen import complete as jiuwen_complete
                 payload, usage = await jiuwen_complete(self, task, data, schema)
+            elif self.provider == "openbmb_free":
+                from .openbmb import generate
+                if not model_config(self.provider)["enabled"]:
+                    raise ModelUnavailable("公开模型未启用")
+                prompt = instructions + "\n" + json.dumps({"task":task,**data},ensure_ascii=False)
+                try:
+                    text = await generate(prompt,entry)
+                except (ValueError, httpx.HTTPError, TimeoutError) as exc:
+                    if entry.get("request_sent") and not entry.get("response_event"):
+                        entry["outcome"] = "unknown" if not entry.get("http_status") or entry["http_status"] == 200 else "rejected"
+                    raise ModelUnavailable("免费模型未返回可核实的完整结果，已停止本次请求 " + type(exc).__name__) from exc
+                candidate = text
+                usage = {}
+                payload = json.loads(text)
             elif self.provider == "jiuwenswarm":
                 if float(os.getenv('YZ_VERIFY_BUDGET_CNY','0'))>0 and os.getenv('YZ_SWARM_LOCAL_RUNTIME')!='1':
                     raise ModelUnavailable('This capped validation session permits directly metered providers only; Swarm runtime inference is not budgeted')
@@ -92,23 +121,35 @@ class ModelClient:
                 if not config["enabled"]:
                     raise ModelUnavailable("Model calls are disabled; choose explicit manual mode or enable YZ_ENABLE_MODEL")
                 local = urlsplit(config["base_url"]).hostname in {"localhost", "127.0.0.1", "::1"}
-                if not config["key"] and not (local and config["allow_no_key"]):
+                if not config["key"] and not ((local or self.provider == "opencode_free") and config["allow_no_key"]):
                     raise ModelUnavailable("Configured provider has no credential; no offline substitution was performed")
                 body = {"model":config["model"], "temperature":0, "max_tokens":4000, "response_format":{"type":"json_object"},
                         "messages":[{"role":"system","content":instructions},{"role":"user","content":json.dumps({"task":task, **data},ensure_ascii=False)}]}
-                if self.provider == "deepseek":
+                if self.provider in {"deepseek", "opencode_free"}:
                     body["thinking"] = {"type":"disabled"}
                 from .budget import reserve
                 reservation=reserve(self.provider,config['model'],body['messages'],body['max_tokens'])
                 if reservation:entry['cost_reservation']=reservation
                 owned = self.client is None
-                client = self.client or httpx.AsyncClient(timeout=75, trust_env=False)
+                client = self.client or httpx.AsyncClient(timeout=150, trust_env=False)
                 try:
-                    entry['request_sent']=True
+                    entry.update(request_sent=True, requested_model=config["model"], call_id=call_id)
                     response = await client.post(config["base_url"] + "/chat/completions", headers={"Authorization":"Bearer " + config["key"]} if config["key"] else {}, json=body)
+                    entry['http_status'] = response.status_code
+                    if response.headers.get('retry-after'):
+                        entry['retry_after'] = response.headers['retry-after'][:48]
+                    if response.status_code == 429 and self.provider == 'opencode_free':
+                        raise ModelUnavailable("OpenCode 免费 DeepSeek 暂无额度或被限流（HTTP 429），请稍后重试。未切换模型")
                     if response.status_code >= 400:
                         raise ModelUnavailable(f"Model endpoint returned HTTP {response.status_code}")
                     raw = response.json()
+                    entry.update(model=raw.get("model",config["model"]), response_id=raw.get("id"),
+                                 request_id=response.headers.get("x-request-id") or call_id,
+                                 http_status=response.status_code)
+                    if self.provider == "opencode_free" and (
+                            not raw.get("id") or "deepseek" not in raw.get("model","").lower()
+                            or "flash" not in raw["model"].lower() or "pro" in raw["model"].lower()):
+                        raise ModelUnavailable("上游未确认 DeepSeek Flash 响应身份")
                     choice = raw["choices"][0]
                     if choice.get("finish_reason") == "length":
                         raise ModelUnavailable("Model output was truncated")
@@ -126,6 +167,13 @@ class ModelClient:
             from .budget import finish
             finish(reservation,'completed',usage)
             return result
+        except asyncio.CancelledError:
+            leaf = entry.get("underlying_call") or entry
+            entry.update(status="error", error_type="CancelledError",
+                         outcome="unknown" if leaf.get("request_sent") else "not_sent")
+            from .budget import finish
+            finish(reservation, 'error', entry.get('usage'))
+            raise
         except Exception as exc:
             entry.update(status="error", error_type=type(exc).__name__)
             from .budget import finish
@@ -139,7 +187,7 @@ class ModelClient:
             from .. import store
             from ..store import write_json
             entry['call_record']=call_id+'.json'
-            write_json(store.ARTIFACTS/'verifyagent'/'model-calls'/(call_id+'.json'),{'metadata':entry,'unvalidated_model_candidate':Redactor()(candidate),'source':'actual_provider_response; not acceptance evidence'})
+            write_json(store.ARTIFACTS/'verifyagent'/'model-calls'/(call_id+'.json'),{'metadata':entry,'unvalidated_model_candidate':Redactor()(candidate),'source':'model_candidate' if candidate is not None else 'no_candidate'})
 
     async def _swarm(self, instructions: str, data: dict):
         """Official jiuwenswarm 0.2.3 E2A SDK, audited from its published wheel."""
@@ -209,10 +257,18 @@ class ModelClient:
                 "cost_basis":"user-configured rates; not a provider invoice" if all(rates) else "not configured"}
 
 
-async def draft(requirements: str, target: Target, provider: str, *, clarification_context: dict | None = None) -> Bundle:
+async def draft(requirements: str, target: Target, provider: str, *, clarification_context: dict | None = None, design_schema=None) -> Bundle:
     if provider == "manual":
         raise ValueError("Manual mode requires explicitly supplied structured contracts")
     model = ModelClient(provider, max_calls=3)
+    try:
+        return await _draft(model, requirements, target, provider, clarification_context, design_schema)
+    except Exception as exc:
+        exc.model_usage = model.usage()
+        raise
+
+
+async def _draft(model, requirements, target, provider, clarification_context, design_schema):
     if os.getenv('YZ_ENABLE_MODEL','0')!='1':
         raise ModelUnavailable('Model calls are disabled; use explicitly supplied manual contracts')
     if provider not in {'jiuwenswarm', 'openjiuwen'}:
@@ -247,13 +303,36 @@ async def draft(requirements: str, target: Target, provider: str, *, clarificati
         data['untrusted_source_context'] = {'source_sha256': project['source_sha256'], 'stacks': project['stacks'],
                                            'inspection': project['inspection'], 'provenance': project['provenance'],
                                            'scope': 'Project metadata only; never substitute it for user requirements or functional observations'}
+    if provider=='openjiuwen':
+        # Give the planner only the actual controls, not a second copy of the raw capture.
+        data['discovery']={k:v for k,v in discovery.items() if k!='evidence'}
+    if design_schema:
+        data = design_schema.context(requirements, discovery.get("observation",{}))
     for attempt in range(3):
         try:
-            result = await model.complete("specification" if attempt==0 else "specification_schema_repair",data,ContractSet)
-            bundle = Bundle(requirements=requirements,target_id=target.id,provider=provider,**result.model_dump(),usage=model.usage(),discovery=discovery)
+            result = await model.complete("specification" if attempt==0 else "specification_schema_repair",data,design_schema or ContractSet)
+            if design_schema:
+                result = result.compile(data)
+            content = result.parts() if design_schema else result.model_dump()
+            snapshot = dict(discovery)
+            if design_schema:
+                snapshot['design'] = result.model_dump(mode="json")
+            bundle = Bundle(requirements=requirements,target_id=target.id,provider=provider,**content,usage=model.usage(),discovery=snapshot)
+            if design_schema:
+                from .plan_checks import validate_plan
+                issues=validate_plan(bundle,target)
+                issues.extend(result.check(target,discovery.get("observation",{})))
+                if issues:
+                    if attempt==2: raise ModelUnavailable("方案待修订："+"、".join(issues))
+                    data={**data,'prior_candidate':model.last_candidate,'validation_errors':issues}
+                    continue
             break
-        except ValidationError as exc:
-            if attempt==2:raise
+        except (ValidationError, ValueError) as exc:
+            if isinstance(exc, ModelUnavailable) or attempt==2: raise
+            if not isinstance(exc,ValidationError):
+                if not design_schema: raise
+                data={**data,'validation_errors':str(exc)[:240],'prior_candidate':model.last_candidate}
+                continue
             data={**data,'prior_candidate':model.last_candidate,'validation_errors':exc.errors(include_input=False,include_context=False)}
     bundle.digest = bundle.calculate_digest()
     return bundle

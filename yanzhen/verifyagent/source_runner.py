@@ -72,7 +72,7 @@ def removable_container():
     try:
         yield name
     finally:
-        removal = docker("rm", "-f", name, check=False)
+        removal = docker("rm", "-f", "-v", name, check=False)
         if removal.returncode:
             remaining = docker("ps", "-aq", "--filter", f"name=^/{name}$", capture=True)
             if remaining.stdout.strip():
@@ -80,11 +80,38 @@ def removable_container():
 
 
 @contextmanager
-def workspace(source, image):
+def workspace(source, image, *, compile_tools=False, pytest_events=None, go_compile=False, node_compile=False, long_tests=False, large_build=False):
     with removable_container() as name:
-        docker("run", "--rm", "-d", "--name", name, "--network=none", *LIMITS,
+        limits = LIMITS
+        if compile_tools:
+            replacements = {
+                "--memory=384m": "--memory=1400m",
+                "--cpus=1": "--cpus=2",
+                "--pids-limit=80": "--pids-limit=220",
+                "/tmp:rw,nosuid,nodev,size=128m,mode=1777": "/tmp:rw,exec,nosuid,nodev,size=960m,mode=1777",
+            }
+            if long_tests:
+                replacements.update({"--memory=384m":"--memory=2750m","/tmp:rw,nosuid,nodev,size=128m,mode=1777":"/tmp:rw,exec,nosuid,nodev,size=1800m,mode=1777"})
+            if node_compile:
+                replacements.update({"--memory=384m":"--memory=3500m","/tmp:rw,nosuid,nodev,size=128m,mode=1777":"/tmp:rw,exec,nosuid,nodev,size=2000m,mode=1777"})
+            if go_compile or large_build:
+                replacements.update({"--memory=384m":"--memory=5000m","/tmp:rw,nosuid,nodev,size=128m,mode=1777":"/tmp:rw,exec,nosuid,nodev,size=3800m,mode=1777"})
+            limits = [replacements.get(arg, arg) for arg in LIMITS]
+        if large_build:
+            # Multi-locale bundles and source maps can exceed available tmpfs.
+            # Use a private anonymous volume. Both --rm and the forced cleanup
+            # remove the volume; never mount an external writable directory.
+            limits = [arg for arg in limits if arg != "--tmpfs" and not arg.startswith("/tmp:")]
+            limits.extend(["--mount", "type=volume,destination=/tmp"])
+        extras = []
+        if pytest_events:
+            # pytest fixtures can create temporary helper executables in this offline container.
+            limits = ["--pids-limit=256" if arg.startswith("--pids-limit=") else
+                      arg.replace("/tmp:rw,nosuid", "/tmp:rw,exec,nosuid") for arg in limits]
+            extras = ["--mount", f"type=bind,source={pytest_events.resolve()},target=/runner/yz_subtests.py,readonly"]
+        docker("run", "--rm", "-d", "--name", name, "--network=none", *limits, *extras,
                "--mount", f"type=bind,source={source.resolve()},target=/source,readonly",
-               "--entrypoint", "/bin/sleep", image, "150")
+               "--entrypoint", "/bin/sleep", image, "820" if long_tests else "650" if (go_compile or large_build) else "300" if compile_tools else "150")
         docker("exec", name, "cp", "-R", "/source", "/tmp/project")
         yield name
 

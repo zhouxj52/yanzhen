@@ -154,11 +154,12 @@ def test_wrong_contract_plan_set_is_rejected_before_any_job(monkeypatch,server,b
     assert set((store.ARTIFACTS/'verifyagent/runs').glob('*'))==before
 
 
-def test_plan_modes_and_total_budget_cannot_conflict():
+def test_plan_modes_and_repeated_action_ids_are_rejected():
     action=Action(id='read',kind='http_request',url='.')
     for kwargs in [dict(planner='openjiuwen',manual_actions_by_contract={'a':[action]}),
                    dict(planner='manual',manual_actions=[action],manual_actions_by_contract={'a':[action]}),
-                   dict(planner='manual',manual_actions_by_contract={'a':[action]*31,'b':[action]*30})]:
+                   dict(planner='manual',manual_actions_by_contract={'a':[action,action]}),
+                   dict(planner='manual',manual_actions_by_contract={'a':[action.model_copy(update={'id':f'read{i}'}) for i in range(61)]})]:
         with pytest.raises(ValidationError):RunInput(bundle_id='0'*32,**kwargs)
 
 

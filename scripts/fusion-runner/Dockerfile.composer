@@ -1,0 +1,17 @@
+# Build trusted interpreter tooling without the project, manifests or dependency archives.
+ARG BASE=composer:2
+FROM $BASE
+ARG SERIES=85
+RUN set -eu; \
+    sed -i 's|https://cdn.alpinelinux.org/|https://dl-cdn.alpinelinux.org/alpine/|g' /etc/apk/repositories; \
+    apk add --no-cache "php$SERIES" "php$SERIES-ctype" "php$SERIES-session" "php$SERIES-mbstring" \
+        "php$SERIES-openssl" "php$SERIES-iconv" "php$SERIES-zip" "php$SERIES-phar" "php$SERIES-gd" \
+        "php$SERIES-fileinfo" "php$SERIES-dom" "php$SERIES-intl" "php$SERIES-xml" "php$SERIES-simplexml" \
+        "php$SERIES-tokenizer" "php$SERIES-xmlreader" "php$SERIES-xmlwriter" "php$SERIES-sodium" \
+        "php$SERIES-pdo_sqlite" "php$SERIES-sqlite3" "php$SERIES-pdo_mysql" "php$SERIES-mysqli" \
+        "php$SERIES-pdo_pgsql" "php$SERIES-curl" "php$SERIES-bcmath" \
+        "php$SERIES-exif"; \
+    mkdir -p /opt/runtime/bin; ln -s "/usr/bin/php$SERIES" /opt/runtime/bin/php
+ENV PATH="/opt/runtime/bin:$PATH" COMPOSER_DISABLE_NETWORK=1 COMPOSER_HOME=/tmp/composer
+USER 65534:65534
+RUN --network=none php -v && php /usr/bin/composer --no-plugins --no-scripts --version
