@@ -1,0 +1,205 @@
+"""Disposable offline Flask/pytest containers. Only the HTTP observer sees the response."""
+import ast
+from contextlib import contextmanager
+import hashlib
+import io
+import json
+import re
+import subprocess
+import tokenize
+import uuid
+
+
+IMAGE = "yanzhen-python-runner:1"
+
+
+def docker(*args, timeout=25, capture=False, check=True):
+    try:
+        result = subprocess.run(
+            ["docker", *args], timeout=timeout, check=False, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE if capture else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("Docker 执行器不可用或已超时") from exc
+    if check and result.returncode:
+        raise ValueError("隔离环境操作失败：" + args[0])
+    return result
+
+
+def image_id(*, timeout=25):
+    result = docker("image", "inspect", "--format", "{{.Id}}", IMAGE,
+                    timeout=timeout, capture=True, check=False)
+    value = result.stdout.decode().strip()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", value):
+        raise ValueError("需要先构建本地 Flask / pytest 执行镜像，见 README")
+    return value
+
+
+def flask_entries(root):
+    entries = {}
+    for path in sorted(root.rglob("*.py")):
+        parts = list(path.relative_to(root).with_suffix("").parts)
+        if parts[-1] == "__init__":
+            parts.pop()
+        if not parts or not all(part.isidentifier() for part in parts):
+            continue
+        try:
+            tree = ast.parse(path.read_bytes())
+        except (ValueError, SyntaxError):
+            continue
+        module = ".".join(parts)
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == "create_app":
+                entries[module + ":create_app()"] = path
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                func = node.value.func
+                if getattr(func, "id", getattr(func, "attr", None)) == "Flask":
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            entries[module + ":" + target.id] = path
+    return entries
+
+
+LIMITS = ["--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+          "--pids-limit=80", "--memory=384m", "--cpus=1", "--user=65534:65534",
+          "--log-driver=none", "--pull=never", "--env=HOME=/tmp",
+          "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m,mode=1777"]
+
+
+@contextmanager
+def removable_container():
+    name = "yz-accept-" + uuid.uuid4().hex
+    try:
+        yield name
+    finally:
+        removal = docker("rm", "-f", name, check=False)
+        if removal.returncode:
+            remaining = docker("ps", "-aq", "--filter", f"name=^/{name}$", capture=True)
+            if remaining.stdout.strip():
+                raise ValueError("隔离容器清理失败：" + name)
+
+
+@contextmanager
+def workspace(source, image):
+    with removable_container() as name:
+        docker("run", "--rm", "-d", "--name", name, "--network=none", *LIMITS,
+               "--mount", f"type=bind,source={source.resolve()},target=/source,readonly",
+               "--entrypoint", "/bin/sleep", image, "150")
+        docker("exec", name, "cp", "-R", "/source", "/tmp/project")
+        yield name
+
+
+def native(source, plan):
+    with workspace(source, plan["image"]) as name:
+        result = docker("exec", "-e", "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1", "-w", "/tmp/project",
+                        name, "python", "-P", "-m", "pytest", "-q",
+                        "-o", "pythonpath=.", "--junitxml=/tmp/result.xml", timeout=90, check=False)
+        # A project owns its native report. Keep only numeric summary fields.
+        parser = """import json, pathlib, xml.etree.ElementTree as ET
+p = pathlib.Path('/tmp/result.xml')
+assert p.is_file() and p.stat().st_size <= 2097152
+root = ET.fromstring(p.read_bytes())
+rows = list(root.iter('testcase'))
+print(json.dumps({k: sum(row.find(k) is not None for row in rows) for k in ('failure','error','skipped')} | {'total':len(rows)}))
+"""
+        summary = docker("exec", name, "python", "-I", "-S", "-c", parser, capture=True, check=False)
+        counts = json.loads(summary.stdout) if summary.returncode == 0 else {}
+        return {"verdict":native_verdict(result.returncode, counts),
+                "exit_code":result.returncode, "counts":counts}
+
+
+def native_verdict(code, counts):
+    if code == 1 and counts.get("failure"):
+        return "fail"
+    if code == 0 and counts.get("total") and not any(counts[k] for k in ("failure", "error", "skipped")):
+        return "pass"
+    return "blocked"
+
+
+OBSERVER = """import hashlib,http.client,json,sys,time
+deadline=time.monotonic()+16
+while time.monotonic()<deadline:
+    try:
+        conn=http.client.HTTPConnection('127.0.0.1',8080,timeout=2)
+        conn.request('GET',sys.argv[1])
+        res=conn.getresponse()
+        body=res.read(65537)
+        if len(body)>65536: sys.exit(2)
+        print(json.dumps({'status':res.status,'body_sha256':hashlib.sha256(body).hexdigest(),'body_bytes':len(body)}))
+        break
+    except ConnectionRefusedError:
+        time.sleep(.2)
+else: sys.exit(3)
+"""
+
+
+def observe(source, plan):
+    with workspace(source, plan["image"]) as name:
+        docker("exec", "-d", "-w", "/tmp/project", name, "python", "-P", "-m", "flask",
+               "--app", plan["entry"], "run", "--no-reload", "--no-debugger", "--port=8080")
+        with removable_container() as observer:
+            result = docker("run", "--rm", "--name", observer, "--network", "container:" + name,
+                            *LIMITS, "--entrypoint", "/usr/bin/timeout", plan["image"],
+                            "-k", "1", "22", "python", "-I", "-S", "-c", OBSERVER,
+                            plan["contract"]["path"], capture=True, check=False)
+        if result.returncode == 2:
+            raise ValueError("接口响应超过 64 KiB，无法完成正文核验")
+        if result.returncode:
+            raise ValueError("观察器未能读取接口，请检查 Flask 入口、依赖和测试数据")
+        return json.loads(result.stdout)
+
+
+def judge(observation, contract):
+    expected = hashlib.sha256(contract["body"].encode()).hexdigest()
+    same = observation["status"] == contract["status"] and observation["body_sha256"] == expected
+    return "pass" if same else "fail"
+
+
+def mutate(source, entry, contract):
+    path = flask_entries(source)[entry]
+    raw = path.read_bytes()
+    encoding, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
+    text = raw.decode(encoding)
+    tree = ast.parse(text)
+    route_path = contract["path"].split("?", 1)[0]
+
+    def matching_route(decorator):
+        return (
+            isinstance(decorator, ast.Call)
+            and isinstance(decorator.func, ast.Attribute)
+            and decorator.func.attr in {"route", "get"}
+            and len(decorator.args) == 1 and not decorator.keywords
+            and isinstance(decorator.args[0], ast.Constant)
+            and decorator.args[0].value == route_path
+        )
+
+    matches = [
+        stmt.value for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef)
+        and any(matching_route(d) for d in fn.decorator_list)
+        for stmt in fn.body if isinstance(stmt, ast.Return)
+        and isinstance(stmt.value, ast.Constant) and stmt.value.value == contract["body"]
+    ]
+    if len(matches) != 1:
+        return None
+    node = matches[0]
+    body = contract["body"] + " [counterexample]"
+    lines = text.encode("utf-8").splitlines(keepends=True)
+    first, last = node.lineno - 1, node.end_lineno - 1
+    lines[first:last+1] = [lines[first][:node.col_offset] + ascii(body).encode()
+                         + lines[last][node.end_col_offset:]]
+    modified = b"".join(lines).decode("utf-8").encode(encoding)
+    ast.parse(modified)
+    path.write_bytes(modified)
+    return {"file":path.relative_to(source).as_posix(), "line":node.lineno,
+            "operator":"replace_route_return_literal",
+            "original_sha256":hashlib.sha256(raw).hexdigest(),
+            "modified_sha256":hashlib.sha256(modified).hexdigest(),
+            "mutant_body_sha256":hashlib.sha256(body.encode()).hexdigest()}
+
+
+def challenge_state(observation, contract, change):
+    if judge(observation, contract) == "pass":
+        return "survived"
+    if observation["status"] == contract["status"] and observation["body_sha256"] == change["mutant_body_sha256"]:
+        return "detected"
+    return "inconclusive"

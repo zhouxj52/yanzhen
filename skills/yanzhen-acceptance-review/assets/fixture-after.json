@@ -1,0 +1,163 @@
+{
+  "format_version": 2,
+  "frozen": {
+    "plan": {
+      "project": "5289942eb3414d33963f415964d4c67b",
+      "entry": "app:app",
+      "contract": {
+        "requirement": "交付完成后，GET /delivery-status 必须返回 HTTP 200，正文为 ready。",
+        "path": "/delivery-status",
+        "status": 200,
+        "body": "ready"
+      },
+      "challenge": true,
+      "parent": "8561f5651d9646f0a977104d9a2e0738",
+      "id": "5b27add38ce046e29581120dff4db3af",
+      "version": 3,
+      "source_sha256": "78586af51b256dad758341b5088569d8ec8b7a5f7f728ae5d77b96e91993a1e2",
+      "input_kind": "builtin_demo",
+      "commit": null,
+      "contract_digest": "37b80cf9673df2fa5b601a4713ac713bcb778d2e496b54f34994c959d1decc93",
+      "image": "sha256:547e2210e8179a56ebc3cb7a1420d2e2b4f4381d87dcb98ff018d04b36ea5361",
+      "stages": [
+        "confirm",
+        "prepare",
+        "pytest",
+        "business",
+        "verify",
+        "challenge",
+        "report"
+      ],
+      "planning_workflow": {
+        "workflow_id": "plan-5b27add38ce046e29581120dff4db3af",
+        "state": "COMPLETED",
+        "nodes": [
+          {
+            "stage": "identify_project",
+            "started": "2026-12-03T02:30:41.994587+00:00",
+            "finished": "2026-12-03T02:30:42.022211+00:00"
+          },
+          {
+            "stage": "validate_contract",
+            "started": "2026-12-03T02:30:42.022522+00:00",
+            "finished": "2026-12-03T02:30:42.023916+00:00"
+          },
+          {
+            "stage": "bind_runner",
+            "started": "2026-12-03T02:30:42.024161+00:00",
+            "finished": "2026-12-03T02:30:42.165702+00:00"
+          }
+        ]
+      },
+      "demo_variant": "repaired"
+    },
+    "digest": "a49785295a7bdc3aa1085253a6e9c33c03c69c6a3571f23dcbdbe4adfa0929c7",
+    "review": {
+      "workflow_id": "source-5b27add38ce046e29581120dff4db3af",
+      "state": "INPUT_REQUIRED",
+      "node": "confirm"
+    }
+  },
+  "report": {
+    "id": "5b27add38ce046e29581120dff4db3af",
+    "state": "completed",
+    "plan_digest": "a49785295a7bdc3aa1085253a6e9c33c03c69c6a3571f23dcbdbe4adfa0929c7",
+    "framework": "openJiuwen",
+    "workflow_id": "source-5b27add38ce046e29581120dff4db3af",
+    "events": [
+      {
+        "stage": "confirm",
+        "started": "2026-12-03T02:30:42.385366+00:00",
+        "state": "completed",
+        "finished": "2026-12-03T02:30:42.386879+00:00"
+      },
+      {
+        "stage": "prepare",
+        "started": "2026-12-03T02:30:42.388458+00:00",
+        "state": "completed",
+        "finished": "2026-12-03T02:30:42.396442+00:00"
+      },
+      {
+        "stage": "pytest",
+        "started": "2026-12-03T02:30:42.398290+00:00",
+        "state": "completed",
+        "finished": "2026-12-03T02:30:44.467472+00:00"
+      },
+      {
+        "stage": "business",
+        "started": "2026-12-03T02:30:44.471224+00:00",
+        "state": "completed",
+        "finished": "2026-12-03T02:30:46.912113+00:00"
+      },
+      {
+        "stage": "verify",
+        "started": "2026-12-03T02:30:46.914817+00:00",
+        "state": "completed",
+        "finished": "2026-12-03T02:30:46.917462+00:00"
+      },
+      {
+        "stage": "challenge",
+        "started": "2026-12-03T02:30:46.919708+00:00",
+        "state": "completed",
+        "finished": "2026-12-03T02:30:49.041653+00:00"
+      },
+      {
+        "stage": "report",
+        "started": "2026-12-03T02:30:49.043656+00:00",
+        "state": "completed",
+        "finished": "2026-12-03T02:30:49.046042+00:00"
+      }
+    ],
+    "parent": "8561f5651d9646f0a977104d9a2e0738",
+    "business": "pass",
+    "decision": "pass",
+    "workflow_review": {
+      "input_state": "INPUT_REQUIRED",
+      "resumed": true,
+      "confirmation_digest": "a49785295a7bdc3aa1085253a6e9c33c03c69c6a3571f23dcbdbe4adfa0929c7",
+      "checkpoint_recreated": false
+    },
+    "native": {
+      "verdict": "pass",
+      "exit_code": 0,
+      "counts": {
+        "failure": 0,
+        "error": 0,
+        "skipped": 0,
+        "total": 1
+      }
+    },
+    "observation": {
+      "status": 200,
+      "body_sha256": "b24d6d33736ecd5604a4b17bc9c6481039fac362bb7df044ef1c10a2bfd21db6",
+      "body_bytes": 5
+    },
+    "challenge": {
+      "state": "detected",
+      "change": {
+        "file": "app.py",
+        "line": 8,
+        "operator": "replace_route_return_literal",
+        "original_sha256": "75fb80f92c07f8fdfb0dd6611cdda1fa9a74413008fd41ab54c21b426223dc4f",
+        "modified_sha256": "d3baf43f04f247da39e10264737b6225113d0572564f0e075769c2ed3e6c0746",
+        "mutant_body_sha256": "947f640e13cc6ec8909b698f225f20437b7538dbbd821adb9c2d09f5cfe287dc"
+      },
+      "observation": {
+        "status": 200,
+        "body_sha256": "947f640e13cc6ec8909b698f225f20437b7538dbbd821adb9c2d09f5cfe287dc",
+        "body_bytes": 22
+      }
+    },
+    "comparison": {
+      "original_business": "fail",
+      "current_business": "pass",
+      "original_decision": "fail"
+    },
+    "workflow_state": "COMPLETED"
+  },
+  "confirmation": {
+    "digest": "a49785295a7bdc3aa1085253a6e9c33c03c69c6a3571f23dcbdbe4adfa0929c7",
+    "confirmed_at": "2026-12-03T02:30:42.374808+00:00"
+  },
+  "report_sha256": "3ea89ae3dcb483bc7057d49cadc52df545f3c822352a4b8d46981e4804a1c3dd"
+}
