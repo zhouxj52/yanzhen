@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>验真 VerifyAgent · 交付验收</title>
+    <link rel="icon" href="/static/brand.svg" />
+    <link rel="stylesheet" href="/static/fusion.css" />
+    <script src="/static/fusion.js" defer></script>
+  </head>
+  <body>
+    <header class="top">
+      <nav class="wrap nav">
+        <a class="logo" href="/fusion"
+          ><img src="/static/brand.svg" width="34" height="34" alt="" />验真
+          <span>VerifyAgent</span></a
+        >
+        <span class="divider"></span><a class="muted" href="/">工作空间</a>
+        <button class="push btn" id="history">验收记录</button
+        ><button class="btn primary" id="new">＋ 新建验收</button>
+      </nav>
+    </header>
+    <main class="wrap" id="root" aria-live="polite"></main>
+    <div id="error" role="alert" hidden></div>
+    <dialog id="launch">
+      <form id="start" class="pad stack">
+        <div class="split">
+          <h2 id="startTitle">新建交付验收</h2>
+          <button type="button" data-close aria-label="关闭">✕</button>
+        </div>
+        <label
+          >用例设计<select id="mode">
+            <option value="cloud">免费云端模型</option>
+            <option value="sample">人工对照用例 · 隔离测试站</option>
+          </select></label
+        >
+        <label
+          >验收对象<select id="variant">
+            <option value="persistence_bug">隔离测试站 · 版本 A</option>
+            <option value="healthy">隔离测试站 · 版本 B</option>
+            <option value="custom">自定义测试站</option>
+            <option value="auto" selected>从公开仓库自动验收</option>
+          </select></label
+        >
+        <div class="stack" id="custom" hidden>
+          <label
+            >已授权的测试地址<input
+              type="url"
+              id="url"
+              placeholder="http://127.0.0.1:8000/"
+          /></label>
+          <label
+            >接口说明路径（选填）<input id="schema" placeholder="openapi.json"
+          /></label>
+          <label
+            ><span id="repoTitle">公开仓库地址</span
+            ><input
+              id="repo"
+              autocomplete="off"
+              placeholder="本机绝对路径或 GitHub / GitLab HTTPS 地址"
+          /></label>
+          <div id="independent">
+            <label>必验要求（选填，每行一项）<textarea id="brief" rows="3" placeholder="[R1] GET /health 返回 200&#10;[R2] 访客不能修改记录"></textarea></label>
+            <label><input type="checkbox" id="confirmed"> 确认以上要求覆盖本次交付范围</label>
+          </div>
+          <div class="flex" id="refs" hidden>
+            <select id="kind" aria-label="版本类型">
+              <option value="branch">分支</option>
+              <option value="commit">提交</option></select
+            ><input
+              id="ref"
+              aria-label="版本"
+              placeholder="默认分支或完整提交 SHA"
+            />
+          </div>
+          <details>
+            <summary>多步业务与外部依赖（选填）</summary>
+            <label
+              >操作与检查目录<textarea
+                rows="4"
+                id="catalog"
+                placeholder='{"operations":[…],"checks":[…]}'
+              ></textarea>
+            </label>
+            <label
+              >不在本次范围的外部变量名<input
+                id="externalKeys"
+                placeholder="仅填写变量名，以逗号隔开，切勿填写密钥"
+            /></label>
+            <small
+              >仅分列明确因上述变量未配置而跳过的自测，保留跳过原因。其他跳过项阻止放行。</small
+            >
+          </details>
+        </div>
+        <label id="sampleValue"
+          >测试备注<input id="value" maxlength="120" value="验收-7264"
+        /></label>
+        <label
+          >独立验收要求<textarea
+            rows="4"
+            id="requirements"
+            minlength="5"
+            maxlength="16000"
+            required
+          ></textarea>
+        </label>
+        <div class="notice" id="notice"></div>
+        <label class="flex check"
+          ><input
+            type="checkbox"
+            id="consent"
+            required
+          />我已获准访问该环境及所填源码，并同意上述操作</label
+        >
+        <p id="formError" class="red" role="alert"></p>
+        <button class="btn primary" id="submit">生成验收方案</button>
+      </form>
+    </dialog>
+    <dialog id="panel">
+      <div class="pad stack">
+        <div class="split">
+          <h2 id="panelTitle"></h2>
+          <button data-close aria-label="关闭">✕</button>
+        </div>
+        <div id="content"></div>
+      </div>
+    </dialog>
+  </body>
+</html>

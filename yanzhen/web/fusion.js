@@ -1,0 +1,1540 @@
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (v) =>
+  String(v ?? "").replace(
+    /[&<>"']/g,
+    (x) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        x
+      ],
+  );
+const raw = (obj) =>
+  '<pre class="raw">' + esc(JSON.stringify(obj, null, 2)) + "</pre>";
+const short = (v) => esc(v?.slice(0, 12) || "—");
+const show = (v) =>
+  Number.isInteger(v?.HTTP) && Object.keys(v).length === 1
+    ? "HTTP " + v.HTTP
+    : v === ""
+      ? "空字符串"
+      : v === undefined
+        ? "未采集"
+        : typeof v === "string"
+          ? v
+          : JSON.stringify(v);
+const dates = (t) => new Date(t).toLocaleString("zh-CN", { hour12: false });
+const stages = {
+  intake: "接入项目",
+  design: "设计用例",
+  confirm: "审批计划",
+  native: "项目自测",
+  business: "业务执行",
+  verify: "核验证据",
+  gate: "发布门禁",
+};
+const statusNames = {
+  running: "执行中",
+  review: "待审批",
+  completed: "已完成",
+  blocked: "未完成",
+  interrupted: "已中断",
+  cancelled: "已取消",
+  failed: "失败",
+  skipped: "未选用",
+  waiting: "等待中",
+  pass: "通过",
+  fail: "不符",
+  unclear: "待澄清",
+  not_run: "未执行",
+};
+const verbs = {
+  fill: "填写",
+  click: "点击",
+  reload: "刷新页面",
+  navigate: "访问",
+  select: "选择",
+  wait_for: "等待",
+  http_request: "请求",
+  assert_text: "获取文字",
+  assert_visible: "检查可见性",
+};
+const action = (a) =>
+  (a.kind === "http_request"
+    ? a.method
+    : a.locator?.by === "row_button"
+      ? "点击「" + a.locator.role + "」"
+      : verbs[a.kind] || a.kind) +
+  " " +
+  (a.locator?.value || a.url || "") +
+  (a.value != null ? " · " + show(a.value) : "");
+const gateNames = {
+  allow: "允许放行",
+  reject: "拒绝放行",
+  inconclusive: "暂不放行",
+};
+const colors = {
+  allow: "green",
+  pass: "green",
+  completed: "green",
+  reject: "red",
+  fail: "red",
+  failed: "red",
+  inconclusive: "amber",
+  blocked: "amber",
+  review: "amber",
+};
+const label = (title, color) =>
+  '<span class="pill ' +
+  (colors[color] || "neutral") +
+  '">' +
+  esc(title) +
+  "</span>";
+const row = (k, v) =>
+  '<div class="line"><span>' + esc(k) + "</span><b>" + esc(v) + "</b></div>";
+const card = (title, body, aside = "") =>
+  '<section class="card"><div class="cardhead"><h2>' +
+  esc(title) +
+  "</h2>" +
+  aside +
+  "</div>" +
+  body +
+  "</section>";
+const details = (title, obj) =>
+  "<details><summary>" + esc(title) + "</summary>" + raw(obj) + "</details>";
+const item = (key, title, sub, end = "") =>
+  '<button class="item" data-detail="' +
+  esc(key) +
+  '"><span class="text"><b>' +
+  esc(title) +
+  "</b><small>" +
+  esc(sub) +
+  "</small></span>" +
+  end +
+  '<span class="muted">›</span></button>';
+const seconds = (ms) =>
+  ms === undefined
+    ? ""
+    : ms < 1000
+      ? ms + " ms"
+      : (ms / 1000).toFixed(1) + " s";
+let config,
+  current,
+  entries = [],
+  selected = "",
+  tab = "flow",
+  parent,
+  timer,
+  epoch = 0,
+  alertTimer;
+const api = async (path, body) => {
+  const result = await fetch(
+    "/api/fusion/" + path,
+    body
+      ? {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }
+      : { cache: "no-store" },
+  );
+  const obj = await result.json();
+  if (!result.ok)
+    throw new Error(
+      Array.isArray(obj.detail)
+        ? obj.detail
+            .map((d) => d.loc.slice(1).join(".") + " " + d.msg)
+            .join(" · ")
+        : obj.detail || obj.message || "请求失败",
+    );
+  return obj;
+};
+function warn(e) {
+  $("error").hidden = false;
+  $("error").textContent = e.message;
+  clearTimeout(alertTimer);
+  alertTimer = setTimeout(() => ($("error").hidden = true), 6200);
+}
+function panel(title, html) {
+  $("panelTitle").textContent = title;
+  $("content").innerHTML = html;
+  if (!$("panel").open) $("panel").showModal();
+  $("panel").scrollTop = 0;
+}
+function linkTo(id, which = tab, push = true) {
+  if (!/^[a-f0-9]{32}$/.test(id)) {
+    warn(new Error("验收编号无效"));
+    return;
+  }
+  selected = id;
+  tab = ["flow", "findings", "evidence"].includes(which) ? which : "flow";
+  history[push ? "pushState" : "replaceState"](
+    {},
+    "",
+    "/fusion?job=" + encodeURIComponent(id) + "&tab=" + tab,
+  );
+  $("panel").close();
+  current = null;
+  $("root").innerHTML = '<p class="pad muted">正在核对记录…</p>';
+  poll();
+  window.scrollTo(0, 0);
+}
+function review(s) {
+  if (s.status !== "review" && !s.pending) return "";
+  const a = s.pending?.action;
+  const b = s.plan;
+  const steps = a
+    ? "<h3>" +
+      esc(action(a)) +
+      '</h3><p class="desc">' +
+      esc(s.input.url) +
+      " · 单次操作授权</p>" +
+      details("操作参数", a)
+    : '<p class="desc">' +
+      esc(s.input.requirements) +
+      "</p>" +
+      b.contracts
+        .map((c) => {
+          const chain = b.scenarios?.[c.id];
+          return (
+            '<article class="case"><h3>' +
+            esc(c.title) +
+            '</h3><p class="desc">' +
+            esc(
+              chain?.counterexample ||
+                "核对保存后显示的值、刷新结果与独立查询结果。",
+            ) +
+            '</p><p class="accent">' +
+            esc((chain?.actions || b.actions).map(action).join(" → ")) +
+            "</p>" +
+            c.assumptions.map((t) => "<small>" + esc(t) + "</small>").join("") +
+            details("检查条件与原文引用", c) +
+            "</article>"
+          );
+        })
+        .join("") +
+      details("冻结计划 · " + short(s.digest), b);
+  const buttonText = a
+    ? "允许本次操作"
+    : b.contracts.length
+      ? "批准并执行"
+      : "仅执行独立检查";
+  const replay =
+    !a &&
+    s.input.repository === "@sample" &&
+    b.contracts.length === 1 &&
+    s.input.isolated;
+  return (
+    '<section class="review card pad"><h2>' +
+    (a ? "确认写入操作" : "审阅验收方案") +
+    "</h2>" +
+    steps +
+    (replay
+      ? '<label class="flex check"><input type="checkbox" id="replay">若失败，授权在新的隔离环境重复上述操作，最多 8 次</label>'
+      : "") +
+    '<div class="approval"><button class="btn primary" data-approve="yes">' +
+    buttonText +
+    '</button><button class="btn" data-approve="no">拒绝</button><span class="runid">' +
+    short(a ? s.pending.digest : s.digest) +
+    "</span></div></section>"
+  );
+}
+function pipeline(s) {
+  return (
+    '<section class="card strip"><div class="cardhead"><h2>验收流水线</h2><span class="muted">openJiuwen · ' +
+    esc(s.sdk_version) +
+    (s.host_slot?.state === "waiting" ? " · 等待隔离环境" : "") +
+    '</span></div><div class="pipe">' +
+    Object.entries(stages)
+      .map(([k, title]) => {
+        const stage = s.stages.find((t) => t.name === k),
+          status =
+            k === "confirm" && s.status === "review"
+              ? "review"
+              : stage?.status || "waiting";
+        const [icon, color] = {
+          completed: ["✓", ""],
+          blocked: ["!", "amber"],
+          skipped: ["–", "idle"],
+          review: ["…", "amber"],
+          failed: ["×", "red"],
+          running: ["◉", "live"],
+        }[status] || ["·", "idle"];
+        return (
+          '<button class="action" data-detail="step:' +
+          k +
+          '"><span class="icon ' +
+          color +
+          '">' +
+          icon +
+          "</span><span><b>" +
+          title +
+          "</b><small>" +
+          statusNames[status] +
+          " " +
+          seconds(stage?.duration_ms) +
+          "</small></span></button>"
+        );
+      })
+      .join('<i class="trail"></i>') +
+    "</div></section>"
+  );
+}
+function tests(s) {
+  const matrix = new Map();
+  for (const r of s.coverage || [])
+    for (const c of r.checks) matrix.set(c.id, c);
+  return [...matrix.values()];
+}
+function observed(c) {
+  const a = c.evidence.find((p) => p.probe_id !== c.right_probe);
+  const b = c.evidence.find((p) => p.probe_id === c.right_probe);
+  const probe = c.probes.find((p) => p.id === a?.probe_id);
+  const title =
+    probe?.source_type === "response"
+      ? "接口响应"
+      : probe?.source_type === "http_json"
+        ? "接口回读"
+        : probe?.source_type === "http_status"
+          ? "响应状态"
+          : probe?.phase === "checkpoint"
+            ? "操作后页面"
+            : probe?.phase === "before"
+              ? "初始页面"
+              : "最终页面";
+  return {
+    title,
+    left: b ? b.value : c.expected,
+    right: a?.value,
+    probe,
+    a,
+    b,
+  };
+}
+function compare(c, i) {
+  const x = observed(c),
+    pass = c.verdict === "pass",
+    fail = c.verdict === "fail";
+  const value = (title, v, source, style = "") =>
+    '<button class="value ' +
+    style +
+    '" data-detail="check:' +
+    i +
+    '"><span class="label">' +
+    esc(title) +
+    "</span><strong>" +
+    esc(show(v)) +
+    '</strong><span class="mono">' +
+    esc(source) +
+    "</span></button>";
+  return (
+    '<div class="compare">' +
+    value(x.b ? "对照观测" : "预期", x.left, x.b?.probe_id || "冻结标准") +
+    '<span class="versus ' +
+    (fail ? "red" : "") +
+    '">' +
+    esc(
+      {
+        eq: fail ? "≠" : "=",
+        number_eq: fail ? "≠" : "=",
+        ne: "≠",
+        gte: "≥",
+        lte: "≤",
+        contains: "⊇",
+      }[c.operator] || c.operator,
+    ) +
+    "</span>" +
+    value(
+      x.title,
+      x.right,
+      x.probe?.url ||
+        x.probe?.locator?.value ||
+        x.probe?.pointer ||
+        c.predicate_id,
+      pass ? "ok" : fail ? "bad" : "",
+    ) +
+    "</div>"
+  );
+}
+function checkList(checks) {
+  const rows = checks.map((c, i) => {
+    const x = observed(c);
+    return item(
+      "check:" + i,
+      x.title +
+        " · " +
+        (x.probe?.pointer ||
+          x.probe?.url ||
+          x.probe?.locator?.value ||
+          c.predicate_id),
+      c.title + " · " + show(x.right),
+      label(statusNames[c.verdict] || c.verdict, c.verdict),
+    );
+  });
+  if (checks.length <= 10 || checks.some((c) => !c.contract_id))
+    return rows.join("");
+  const groups = new Map();
+  checks.forEach((c, i) => {
+    if (!groups.has(c.contract_id)) groups.set(c.contract_id, []);
+    groups.get(c.contract_id).push(i);
+  });
+  const focus = (checks.find((c) => c.verdict === "fail") || checks[0])
+    .contract_id;
+  return [...groups]
+    .map(([key, indices]) => {
+      const passed = indices.filter((i) => checks[i].verdict === "pass").length;
+      const failed = indices.filter((i) => checks[i].verdict === "fail").length;
+      const state = failed
+        ? "fail"
+        : passed === indices.length
+          ? "pass"
+          : "blocked";
+      return (
+        '<details class="check-group"' +
+        (key === focus ? " open" : "") +
+        "><summary><span>" +
+        esc(checks[indices[0]].title || key) +
+        "</span>" +
+        label(passed + " / " + indices.length + " 通过", state) +
+        "</summary>" +
+        indices.map((i) => rows[i]).join("") +
+        "</details>"
+      );
+    })
+    .join("");
+}
+function nativeReport(s) {
+  if (!s.native.length) return "";
+  return card(
+    "项目自测",
+    s.native
+      .map((n, i) => {
+        const r = n.report,
+          tests = r?.tests || [],
+          failed = tests.filter((t) => t.status === "failed").length,
+          passed = tests.filter((t) => t.status === "passed").length,
+          skipped = tests.filter((t) => t.status === "skipped").length,
+          errors = tests.filter((t) => t.status === "error").length,
+          first = tests.find((t) => t.status === "failed");
+        return item(
+          "native:" + i,
+          n.id.slice(7).startsWith("npm-build-")
+            ? "npm build · " +
+                (r?.workdir || s.plan.project.workdirs[n.id.slice(7)])
+            : n.id.slice(7),
+          r
+            ? tests.length +
+                " 项" +
+                (r.complete ? "" : " · " + passed + " 通过") +
+                (skipped ? " · " + skipped + " 跳过" : "") +
+                (errors ? " · " + errors + " 异常" : "") +
+                (!r.complete && failed ? " · " + failed + " 失败" : "") +
+                (r.subtests?.passed
+                  ? " · " + r.subtests.passed + " 项子测试"
+                  : "") +
+                (r.excluded?.length
+                  ? " · " + r.excluded.length + " 项外部依赖未运行"
+                  : "") +
+                " · 退出码 " +
+                r.exit_code +
+                (r.format === "build"
+                  ? " · 隔离构建"
+                  : r.format === "go-test-json"
+                    ? " · Go test"
+                    : " · JUnit") +
+                (first
+                  ? " · " +
+                    [
+                      r.format !== "build" && first.name,
+                      first.detail || (r.format === "build" && first.name),
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")
+                  : "")
+            : "未取得完整报告",
+          !r?.complete
+            ? label(failed ? "失败且有缺口" : skipped ? "有跳过" : "未完成", failed ? "fail" : "blocked")
+            : failed
+              ? label(failed + " 失败", "fail")
+              : label(passed + " 通过", "pass"),
+        );
+      })
+      .join(""),
+  );
+}
+function batchSummary(s, d, env) {
+  const batches = s.plan?.batches || s.batch_progress?.batches || [];
+  if (!batches.length) return "";
+  const roles = {admin:"管理员",staff:"员工",owner:"所有者",user:"用户",anonymous:"访客",...env.state?.space?.roles};
+  const executed =
+    s.executed ||
+    Object.fromEntries(
+      (s.results || []).map((row) => [row.contract_id, row.verdict]),
+    );
+  const planned = batches.flatMap((b) => b.planned);
+  const names = new Map((d?.cases || []).map((row) => [row.id, row]));
+  const states = {
+    pass: "通过",
+    fail: "未通过",
+    blocked: "受阻",
+    unclear: "待复核",
+  };
+  const rolesLine = env.state?.roles?.map((k) => roles[k] || k).join(" · ");
+  return (
+    '<div class="batch-list"><p>' +
+    esc(
+      "共 " +
+        (s.batch_progress?.total || batches.length) +
+        " 批 · 已设计 " +
+        planned.length +
+        " / " +
+        names.size +
+        " · 已判定 " +
+        Object.keys(executed).length,
+    ) +
+    (rolesLine
+      ? '</p><p class="muted">' + esc("隔离身份 · " + rolesLine)
+      : "") +
+    "</p>" +
+    batches
+      .map((b) => {
+        const ids = b.requirements;
+        const done = ids.filter((id) => executed[id]);
+        const running = ids.includes(s.active_case);
+        return (
+          "<details " +
+          (running ? "open" : "") +
+          "><summary>" +
+          esc(
+            "第 " +
+              b.number +
+              " 批 · " +
+              ids.length +
+              " 项 · 已判定 " +
+              done.length +
+              (running ? " · 执行中" : "") +
+              (b.unplanned.length
+                ? " · " + b.unplanned.length + " 项缺少方案"
+                : ""),
+          ) +
+          "</summary>" +
+          ids
+            .map((id) => {
+              const item = names.get(id);
+              const actors = (item?.actors || [])
+                .map((k) => roles[k] || k)
+                .filter((role) => !item.goal.includes(role))
+                .join("、");
+              return (
+                '<p class="muted">' +
+                esc(
+                  (states[executed[id]] ||
+                    (b.unplanned.includes(id)
+                      ? "无方案"
+                      : s.active_case === id
+                        ? "执行中"
+                        : b.planned.includes(id)
+                          ? "待执行"
+                          : "待设计")) +
+                    " · " +
+                    (item?.goal || id) +
+                    (actors ? " · " + actors : ""),
+                ) +
+                "</p>"
+              );
+            })
+            .join("") +
+          "</details>"
+        );
+      })
+      .join("") +
+    "</div>"
+  );
+}
+function strategyView(s, c) {
+  const plan = c.strategy;
+  if (!plan) return "";
+  const variants = Object.keys(plan.choices).length;
+  const result = (s.results || []).find(x => x.contract_id === c.id);
+  const roles = {anonymous:"访客", user:"普通用户", owner:"所有者", editor:"编辑", admin:"管理员", author:"作者", contributor:"投稿人"};
+  const states = {public:"设为公开",initial_private:"创建私有对象",private:"改为私有",
+    hidden:"核对收回后的可见性",unseen:"核对公开前的可见性",seen:"读取公开内容",
+    two_readers:"独立读回",persisted:"再次读取",in_cart:"加购并刷新购物车",draft:"创建草稿",
+    pending:"提交待审",unlisted:"核对发布前不可见",published:"发布",observed:"核对发布内容",
+    revised:"修改标题",corrected:"核对新标题",offline:"撤回",withdrawn:"核对撤回后不可见"};
+  const path = plan.steps.map(key => {
+    const edge = plan.transitions?.[key];
+    if (!edge) return key;
+    const verb = edge.after.endsWith("_seen") ? "读取分享商品" : states[edge.after];
+    return (roles[edge.actor] || edge.actor) + " " + (verb || key);
+  });
+  return "<p>模型选择 · " + esc((variants ? plan.route + " / " + variants + " 条路径" : "自主编排") +
+    " · 第 " + plan.call + " 次调用") + "</p><p>" + esc(path.join(" → ")) +
+    "</p><p class=\"muted\">模型反例（未执行） · " + esc(plan.counterexample) + "</p>" +
+    (result ? details("核对结果与证据 · " + result.assertions.length + " 项", result.assertions) : "");
+}
+function routeSummary(ledgers) {
+  return Object.entries(ledgers || {}).map(([kind, ledger]) => {
+    const title = (kind === "rest" ? "REST" : "框架") + "路由核对 · " + ledger.rows.length + " 条";
+    return '<details class="route-ledger"><summary>' + esc(title) +
+      '</summary><p class="muted">按归档请求核对。动态匹配仅作线索，未覆盖原因按路由特征归类，不能据此认定缺陷。</p>' +
+      Object.entries(ledger.summary).map(([name, count]) =>
+        '<details><summary>' + esc(name) + " · " + count + '</summary><pre>' +
+        esc(ledger.rows.filter(r => r.reason === name).map(r =>
+          [r.path, ...Object.entries(r.cases).map(([id,v]) => id+" "+v), ...r.candidates, ...r.evidence].join("  ")
+        ).join("\n")) + '</pre></details>').join("") + '</details>';
+  }).join("");
+}
+function provenance(s) {
+  const a = s.automation,
+    d = a?.discovery,
+    env = a?.environment;
+  const items = d?.obligations || a?.baseline || [];
+  const statuses = new Map((s.acceptance?.rows || []).map(r=>[r.id,r.status]));
+  const labels = {pass:"已验证",fail:"未满足",unmapped:"未覆盖",blocked:"受阻",review:"待复核",conflict:"依据冲突"};
+  const full = {allow:"通过",reject:"拒绝",inconclusive:"依据不足"}[s.project_decision] || "未判定";
+  const ledger = !a?.baseline ? "" : card("交付范围 · "+full,
+    '<p>必验 '+items.filter(i=>i.required).length+' 项 · 已验证 '+(s.acceptance?.counts?.pass||0)+' 项 · 未满足 '+(s.acceptance?.counts?.fail||0)+' 项</p>' +
+    (s.input.scope_confirmed ? "" : "<p>范围未确认，仅报告已执行部分</p>") +
+    items.filter(i=>i.required).map(i=>'<details><summary>'+esc((labels[statuses.get(i.id)]||"待执行")+" · "+i.text)+'</summary><pre>'+esc(JSON.stringify(i,null,2))+'</pre></details>').join("")+
+    (a?.provenance?.inputs ? details("快照核对 · 已匹配 "+a.provenance.inputs.matched+" / "+a.provenance.inputs.git_entries,a.provenance.inputs) : "")+
+    (d?.draft_status ? '<details><summary>模型业务草案 · '+(d.blueprints||[]).length+' 条</summary>'+
+      (d.blueprints||[]).map(b=>'<details><summary>'+esc(b.flow.title)+' · '+(b.cases.length?'关联 '+esc(b.cases.join('、')):'未绑定操作')+'</summary><p>'+esc(b.flow.roles.join('、'))+'</p><ol>'+b.flow.steps.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ol><p>预期　'+esc(b.flow.expected)+'</p><p>反例　'+esc(b.flow.counterexample)+'</p>'+details('依据与前置条件',{来源:items.filter(i=>b.refs.includes(i.id)),条件:b.flow.preconditions})+'</details>').join("")+
+      details('规划批次',d.draft_batches)+'</details>':"")+
+    (d?.interaction ? details("模型选路与业务操作",d.interaction) : "")+
+    (s.live_decisions?.length ? details("执行期模型决策与补充读回",s.live_decisions) : "")+
+    (s.business_controls?.length ? details("同字段前后对照",s.business_controls) : "")+
+    details("全部依据与关联用例",items)+details("业务理解与反例",d?.semantics||[])+details("材料阅读与未采信引文",d?.reading||[])+
+    (s.adaptive? details("只读探索记录（不计入通过）",s.adaptive):""));
+  if (!env) return ledger;
+  const cases = d?.cases || [],
+    services = env.services || [];
+  const notes = [...(env.warnings || []), ...(d?.limits || [])];
+  return ledger+card(
+    "验收依据与范围",
+    '<div class="basis"><p class="muted">' +
+      esc(
+        (d?.documents?.length || 0) +
+          " 份文档 · " +
+          (d?.operations?.length || 0) +
+          " 个操作 · " +
+          services.length +
+          " 个容器",
+      ) +
+      "</p>" +
+      (d?.inventory?.routes?.length
+        ? details("框架路由清单 · " + d.inventory.routes.length + " 条（含动态路径，未计入验收项）",d.inventory.routes)
+        : "") +
+      (d?.inventory?.observed?.length
+        ? details("页面导航记录 · " + d.inventory.observed.length + " 条",d.inventory.observed)
+        : "") +
+      routeSummary(s.route_review) +
+      batchSummary(s, d, env) +
+      cases
+        .map(
+          (c, i) =>
+            '<details class="citation"><summary><span class="mono">' +
+            String(i + 1).padStart(2, "0") +
+            "</span>" +
+            esc((c.strategy ? "跨角色 · " : "") + c.goal) +
+            "</summary>" +
+            c.basis
+              .map(
+                (ref) =>
+                  '<p class="mono">' +
+                  esc(ref.path) +
+                  " · L" +
+                  ref.line +
+                  (ref.end > ref.line ? "–" + ref.end : "") +
+                  "</p><pre>" +
+                  esc(ref.quote) +
+                  "</pre>",
+              )
+              .join("") +
+            (c.assumption
+              ? '<p class="muted">' + esc(c.assumption) + "</p>"
+              : "") +
+            strategyView(s, c) +
+            "<small>执行步骤 · " +
+            esc(c.steps.join(" → ")) +
+            (d.sample_choices?.[c.id]
+              ? " · 模型选样 " +
+                esc(
+                  d.sample_choices[c.id].options[d.sample_choices[c.id].choice],
+                )
+              : "") +
+            "</small></details>",
+        )
+        .join("") +
+      (notes.length
+        ? '<p class="amber">' + esc(notes.join(" · ")) + "</p>"
+        : "") +
+      (d?.unmapped?.length
+        ? details("未覆盖的文档接口 · " + d.unmapped.length, d.unmapped)
+        : "") +
+      (d?.excluded?.length
+        ? details("外部依赖 · " + d.excluded.length, d.excluded)
+        : "") +
+      (s.diagnostics?.length ? details("运行时异常摘要", s.diagnostics) : "") +
+      details("环境与依赖记录", env) +
+      "</div>",
+    label(cases.length + " 项有依据", "neutral"),
+  );
+}
+function flow(s, checks) {
+  const focus = Math.max(
+    0,
+    checks.findIndex((c) => c.verdict === "fail"),
+  );
+  const c = checks[focus];
+  let actions = (s.actions || [])
+    .map((t, i) =>
+      item(
+        "action:" + i,
+        action(t.action),
+        seconds(t.duration_ms) + " · " + t.contract_id,
+        t.observed_value?.status && t.action.kind === "http_request"
+          ? label(
+              "HTTP " + t.observed_value.status,
+              t.observed_value.status >= 400
+                ? s.results?.find((r) => r.contract_id === t.contract_id)
+                    ?.verdict === "pass"
+                  ? "neutral"
+                  : "fail"
+                : "pass",
+            )
+          : label(t.ok ? "成功" : "未成功", t.ok ? "pass" : "blocked"),
+      ),
+    )
+    .join("");
+  const results = c
+    ? card(
+        "预期与实际",
+        compare(c, focus) +
+          checkList(checks) +
+          '<div class="footline"><span class="muted">' +
+          (s.proof_count || 0) +
+          ' 份执行证据</span><button class="link" data-tab="evidence">查看证据 ↗</button></div>',
+        label("独立核对", "pass"),
+      )
+    : "";
+  return (
+    results +
+    provenance(s) +
+    (actions ? card("业务操作", actions) : "") +
+    nativeReport(s) +
+    card(
+      "验收要求",
+      '<div class="pad desc">' +
+        esc(s.input.requirements) +
+        "</div>" +
+        (s.coverage || [])
+          .map((r, i) =>
+            item(
+              "requirement:" + i,
+              r.text,
+              r.reason,
+              label(
+                r.label,
+                r.state === "verified"
+                  ? "pass"
+                  : r.state === "failed"
+                    ? "fail"
+                    : "blocked",
+              ),
+            ),
+          )
+          .join(""),
+    )
+  );
+}
+function findings(s, checks) {
+  const mismatches = (s.results || []).filter((c) => c.verdict === "fail");
+  let html = mismatches
+    .map((r) => {
+      const failed = checks.filter(
+        (c) => c.verdict === "fail" && c.contract_id === r.contract_id,
+      );
+      const verified = s.findings?.some(
+        (f) => f.id === r.contract_id && f.status === "confirmed",
+      );
+      const observation = failed.length && observed(failed[0]);
+      const step = failed[0]?.steps?.find(
+        (t) => t.action.id === observation.a?.action_id,
+      )?.action;
+      const message =
+        step?.kind === "http_request" &&
+        Number.isInteger(observation.right?.HTTP)
+          ? step.method +
+            " /" +
+            step.url.replace(/^[/]/, "") +
+            " 返回 HTTP " +
+            observation.right.HTTP +
+            "，未取得预期字段 " +
+            (observation.probe?.pointer || "")
+          : failed[0]?.quote || r.title;
+      const body =
+        '<div class="pad desc">' +
+        esc(message) +
+        "</div>" +
+        failed.map((c) => compare(c, checks.indexOf(c))).join("") +
+        '<div class="footline">' +
+        esc(failed.length) +
+        ' 个不符断言 · 同一业务用例<button class="link" data-tab="evidence">查看原件 ↗</button></div>';
+      return card(
+        r.title,
+        body,
+        label(verified ? "重复复现" : "待复核", "fail"),
+      );
+    })
+    .join("");
+  if (!html)
+    html = card(
+      "业务核对",
+      '<div class="pad desc">' +
+        (s.results?.length && s.results.every((c) => c.verdict === "pass")
+          ? "本次已执行的业务用例均通过。"
+          : "当前没有可确认的业务失败。") +
+        "</div>",
+    );
+  if (s.replay)
+    html += card(
+      "复现记录",
+      item(
+        "replay",
+        s.replay.replays + " 次试验 · " + s.replay.confirmations + " 次确认",
+        "原始 " +
+          s.replay.original_planned_steps +
+          " 步，复现 " +
+          s.replay.reduced_planned_steps +
+          " 步",
+        label(
+          s.replay.status === "verified" ? "已复现" : "待复核",
+          s.replay.status === "verified" ? "pass" : "blocked",
+        ),
+      ),
+    );
+  return html + nativeReport(s);
+}
+function evidence(s, checks) {
+  return (
+    provenance(s) +
+    card(
+      "需求与观测",
+      checkList(checks) || '<p class="pad muted">尚无已核验的观测</p>',
+      label((s.proof_count || 0) + " 份证据", "neutral"),
+    ) +
+    card(
+      "执行原件",
+      (s.actions || [])
+        .map((t, i) =>
+          item(
+            "action:" + i,
+            action(t.action),
+            short(t.evidence_id) + " · " + seconds(t.duration_ms),
+            "查看 →",
+          ),
+        )
+        .join("") +
+        (s.network?.length
+          ? item("network", "网络请求", s.network.length + " 条响应")
+          : "") +
+        item("plan", "验收方案与审批", short(s.digest)) +
+        (s.model
+          ? item(
+              "model",
+              "模型调用记录",
+              s.model.actual_model_requests + " 次请求",
+            )
+          : "") +
+        item("workflow", "openJiuwen 工作流", s.workflow_id) +
+        item(
+          "gate",
+          "AcceptAnything 结果契约",
+          s.result?.schema_version || "待判定",
+        ),
+    ) +
+    (s.sha256
+      ? card(
+          "证据归档",
+          '<div class="pad rows"><code class="runid">SHA-256 · ' +
+            esc(s.sha256) +
+            '</code><a class="btn" href="/api/fusion/jobs/' +
+            s.id +
+            '/archive">下载完整证据包 ↓</a></div>',
+        )
+      : "")
+  );
+}
+function aside(s, checks) {
+  const p = s.plan?.project,
+    detailsOnly = s.input.parent
+      ? "复用冻结方案"
+      : s.input.mode === "sample"
+        ? "人工对照用例"
+        : s.model?.calls?.at(-1)?.underlying_call?.model || "未取得模型结果";
+  const failed = (s.results || []).filter((r) => r.verdict === "fail").length;
+  const status =
+    s.status === "completed" || s.status === "blocked"
+      ? (s.project_decision ? "交付 · "+gateNames[s.project_decision]+" / 已执行范围 · " : "") + gateNames[s.decision]
+      : statusNames[s.status];
+  const gated = s.status === "completed" || s.status === "blocked";
+  const description = !gated
+    ? "待执行并核对全部检查。"
+    : s.decision === "allow"
+      ? s.automation
+        ? "仅限本次提取的文档要求与已执行自测。"
+        : "已选范围内的检查均通过。"
+      : s.decision === "reject"
+        ? "冻结规则要求全部检查通过。"
+        : "当前证据不足，验收范围尚未全部核实。";
+  const buttons =
+    (s.automation && gated
+      ? '<button class="btn" id="retry">重新自动验收 →</button>'
+      : s.status === "completed" && s.run_id
+        ? '<button class="btn" id="retry">按原标准复验 →</button>'
+        : "") +
+    (s.sha256
+      ? '<a class="btn" href="/api/fusion/jobs/' +
+        s.id +
+        '/archive">下载证据包 ↓</a>'
+      : "");
+  const gates =
+    '<section class="card pad gate"><span class="label">发布门禁 · OPA</span><h2 class="' +
+    (colors[s.project_decision || s.decision] || "") +
+    '">' +
+    esc(status) +
+    '</h2><p class="desc">' +
+    description +
+    '</p><div class="meta rows">' +
+    row(
+      "已核对需求",
+      s.counts
+        ? s.counts.verified + s.counts.failed + " / " + s.counts.total
+        : "—",
+    ) +
+    row("业务用例失败", s.results ? failed : "—") +
+    (s.native.length
+      ? row(
+          "构建 / 自测失败",
+          s.native.reduce(
+            (sum, n) =>
+              sum +
+              (n.report?.tests || []).filter((t) => t.status === "failed")
+                .length,
+            0,
+          ),
+        ) +
+        row(
+          "范围外跳过",
+          s.native.reduce(
+            (sum, n) => sum + (n.report?.excluded?.length || 0),
+            0,
+          ),
+        )
+      : "") +
+    (s.findings
+      ? row(
+          "已确认 / 待复核",
+          s.findings.filter((f) => f.status === "confirmed").length +
+            " / " +
+            s.findings.filter((f) => f.status === "review").length,
+        )
+      : "") +
+    row(
+      "不符断言",
+      checks.length ? checks.filter((c) => c.verdict === "fail").length : "—",
+    ) +
+    row("证据完整性", s.integrity ? "已核验" : "待核验") +
+    "</div>" +
+    buttons +
+    "</section>";
+  const runtimes = { django: "Django", php: "PHP", js: "Node.js / 前端", py: "Python", go: "Go" };
+  const stacks = new Set([
+    ...(p?.stacks || []),
+    ...(s.automation?.environment?.dependencies || [])
+      .map((item) => runtimes[item.stack])
+      .filter(Boolean),
+  ]);
+  if (stacks.size > 1) stacks.delete("待确认技术栈");
+  const meta = card(
+    "本次验收",
+    '<div class="pad rows">' +
+      row("用例来源", detailsOnly) +
+      row(
+        "验收环境",
+        s.automation
+          ? s.cleanup?.length === 0
+            ? "临时容器已回收"
+            : s.cleanup?.length
+              ? "清理待核实"
+              : "隔离容器"
+          : s.input.url,
+      ) +
+      (p?.id
+        ? row("代码仓库", p.provenance.repository) +
+          row("快照", short(p.source_sha256) + " · " + p.files + " 文件") +
+          (p.provenance.commit ? row("提交", short(p.provenance.commit)) : "") +
+          (s.automation
+            ? "<small>按固定提交创建隔离快照。</small>"
+            : "<small>源码与站点分别验证，未证明部署版本一致。</small>")
+        : row("源码范围", s.input.repository ? "未取得快照" : "仅站点")) +
+      (stacks.size ? row("技术栈", [...stacks].join(" · ")) : "") +
+      row("标准摘要", short(s.plan?.contract_digest)) +
+      row("开始时间", dates(s.created)) +
+      '<button class="link" data-detail="plan">查看冻结方案 ↗</button></div>',
+  );
+  return '<aside class="stack">' + gates + meta + "</aside>";
+}
+function render(s) {
+  const checks = tests(s),
+    failed = (s.results || []).filter((c) => c.verdict === "fail").length;
+  const failureCount =
+    failed +
+    s.native.reduce(
+      (n, t) =>
+        n + (t.report?.tests || []).filter((v) => v.status === "failed").length,
+      0,
+    );
+  const old = s.input.parent,
+    child = entries.find((r) => r.parent === s.id);
+  const toggle =
+    old || child
+      ? '<div class="switch">' +
+        [old || s.id, old ? s.id : child.id]
+          .map(
+            (id, i) =>
+              '<button data-job="' +
+              id +
+              '" aria-pressed="' +
+              (s.id === id) +
+              '">' +
+              (i ? "对照复验" : "初次验收") +
+              "</button>",
+          )
+          .join("") +
+        "</div>"
+      : "";
+  const title =
+    s.input.repository && s.input.repository !== "@sample"
+      ? s.input.repository
+          .replace(/\/$/, "")
+          .split("/")
+          .at(-1)
+          .replace(/\.git$/, "")
+      : s.plan?.contracts?.[0]?.title || "交付验收";
+  const heading =
+    '<div class="hero split"><div class="intro"><div class="crumb">交付验收　/　' +
+    (old ? "复验" : "初验") +
+    "　/　" +
+    short(s.id) +
+    "</div><h1>" +
+    esc(title) +
+    '</h1><p class="muted">' +
+    esc(
+      s.input.catalog
+        ? (s.plan?.contracts?.length || 0) +
+            " 条业务用例 · " +
+            checks.length +
+            " 项独立检查"
+        : s.input.requirements,
+    ) +
+    "</p></div>" +
+    toggle +
+    "</div>";
+  const tabs =
+    '<nav class="tabs">' +
+    [
+      ["flow", "验收流程"],
+      ["findings", "失败详情" + (failureCount ? "  " + failureCount : "")],
+      ["evidence", "证据溯源"],
+    ]
+      .map(
+        ([name, t]) =>
+          '<button data-tab="' +
+          name +
+          '" aria-current="' +
+          (name === tab ? "page" : "false") +
+          '">' +
+          t +
+          "</button>",
+      )
+      .join("") +
+    "</nav>";
+  const gaps = s.gaps.length
+    ? card(
+        "待处理项",
+        s.gaps
+          .map((g, i) =>
+            item(
+              "gap:" + i,
+              stages[g.source] || g.source,
+              g.reason,
+              label("待核对", "blocked"),
+            ),
+          )
+          .join(""),
+      )
+    : "";
+  const content =
+    tab === "findings"
+      ? findings(s, checks)
+      : tab === "evidence"
+        ? evidence(s, checks)
+        : flow(s, checks);
+  const scroll = document.querySelector(".pipe")?.scrollLeft || 0;
+  const replay = $("replay")?.checked;
+  $("root").innerHTML =
+    heading +
+    tabs +
+    (tab === "flow" ? pipeline(s) : "") +
+    '<div class="body"><div class="stack">' +
+    review(s) +
+    gaps +
+    content +
+    "</div>" +
+    aside(s, checks) +
+    "</div>";
+  if ($("replay")) $("replay").checked = !!replay;
+  const pipe = document.querySelector(".pipe");
+  if (pipe) {
+    pipe.scrollLeft = scroll;
+    const live = pipe.querySelector(".live");
+    if (
+      live &&
+      live.getBoundingClientRect().right > pipe.getBoundingClientRect().right
+    )
+      pipe.scrollLeft +=
+        live.getBoundingClientRect().right -
+        pipe.getBoundingClientRect().left -
+        60;
+  }
+}
+function detail(key) {
+  const s = current;
+  const [name, n] = key.split(":");
+  const checks = tests(s);
+  if (name === "check") {
+    const c = checks[n];
+    const x = observed(c);
+    panel(
+      c.title,
+      '<p class="desc">' +
+        esc(c.quote) +
+        '</p><div class="rows meta">' +
+        row("判定", statusNames[c.verdict]) +
+        row("预期或对照", show(x.left)) +
+        row(
+          "比较规则",
+          {
+            eq: "严格相等",
+            number_eq: "数值相等",
+            ne: "不等",
+            contains: "包含",
+          }[c.operator] || c.operator,
+        ) +
+        row(x.title, show(x.right)) +
+        row("原文依据", c.basis) +
+        "</div>" +
+        c.evidence
+          .map(
+            (e) =>
+              '<div class="meta rows">' +
+              row("证据类型", e.source_type) +
+              row("观测值", show(e.value)) +
+              '<code class="runid">' +
+              esc(e.id) +
+              "</code></div>",
+          )
+          .join("") +
+        details("检查定义与执行证据", c),
+    );
+    return;
+  }
+  if (name === "native") {
+    const task = s.native[n],
+      r = task?.report;
+    const notes = (r?.tests || [])
+      .filter((t) => t.status !== "passed")
+      .map(
+        (t) =>
+          '<div class="rows">' +
+          row(
+            t.name,
+            t.status === "failed"
+              ? "失败"
+              : t.expected_failure
+                ? "预期失败"
+                : t.status === "skipped"
+                  ? "已跳过"
+                  : "待核实",
+          ) +
+          row("定位", t.detail || "查看原始报告") +
+          "</div>",
+      )
+      .join("");
+    panel(
+      r?.format === "build"
+        ? "构建结果"
+        : r?.format === "go-test-json"
+          ? "项目自测 · Go test"
+          : "项目自测 · JUnit",
+      r
+        ? '<div class="rows">' +
+            row("命令", r.command.join(" ")) +
+            row("工作目录", r.workdir || ".") +
+            row(
+              "通过",
+              (r.tests || []).filter((t) => t.status === "passed").length,
+            ) +
+            (r.subtests?.passed
+              ? row("另有子测试通过", r.subtests.passed)
+              : "") +
+            (r.deselected ? row("项目配置未选中", r.deselected) : "") +
+            row("范围外跳过", r.excluded?.length || 0) +
+            row("退出码", r.exit_code) +
+            "</div>" +
+            notes +
+            (r.unexpected_passes?.length
+              ? details("预期失败却通过（XPASS）", r.unexpected_passes)
+              : "") +
+            (r.excluded?.length
+              ? details("外部依赖与跳过原因", r.excluded)
+              : "") +
+            details("完整记录", r)
+        : raw(task),
+    );
+    return;
+  }
+  if (name === "action") {
+    const a = s.actions[n];
+    const step = checks
+      .flatMap((c) => c.steps)
+      .find((t) => t.evidence_id === a.evidence_id);
+    const image = step?.artifact
+      ? '<img src="/api/fusion/jobs/' +
+        s.id +
+        "/screens/" +
+        esc(step.artifact) +
+        '" alt="操作后的脱敏截图">'
+      : "";
+    panel(
+      action(a.action),
+      image +
+        '<div class="meta rows">' +
+        row("执行", a.ok ? "成功" : "失败") +
+        row("耗时", seconds(a.duration_ms)) +
+        row("证据编号", a.evidence_id) +
+        "</div>" +
+        details("操作原件", a),
+    );
+    return;
+  }
+  if (name === "step") {
+    const stage = s.stages.find((t) => t.name === n);
+    const value = {
+      intake: s.plan?.project,
+      design: s.model || s.plan?.contracts,
+      confirm: s.approval,
+      native: s.native,
+      business: s.actions,
+      verify: s.counts,
+      gate: s.result?.gate,
+    }[n];
+    panel(
+      stages[n],
+      '<div class="rows">' +
+        row("状态", statusNames[stage?.status] || "等待中") +
+        row("开始", stage ? dates(stage.started) : "—") +
+        row("耗时", seconds(stage?.duration_ms) || "—") +
+        "</div>" +
+        details("节点输入输出", { stage, value }),
+    );
+    return;
+  }
+  const [caption, obj] = {
+    network: ["网络请求", s.network],
+    model: ["模型调用记录", { usage: s.model, outputs: s.design_review }],
+    gate: ["验收结果", s.result],
+    workflow: [
+      "工作流记录",
+      {
+        workflow_id: s.workflow_id,
+        sdk: s.sdk_version,
+        state: s.workflow_state,
+        stages: s.stages,
+      },
+    ],
+    plan: [
+      "方案与审批",
+      {
+        digest: s.digest,
+        plan: s.plan,
+        approval: s.approval,
+        actions: s.approvals,
+      },
+    ],
+
+    gap: ["待处理项", s.gaps[n]],
+    requirement: ["原文与覆盖", s.coverage?.[n]],
+    replay: ["复现记录", s.replay],
+  }[name];
+  panel(caption, raw(obj));
+}
+async function poll() {
+  clearTimeout(timer);
+  const serial = ++epoch;
+  try {
+    const s = await api("jobs/" + selected);
+    if (serial !== epoch) return;
+    if (!current || JSON.stringify(s) !== JSON.stringify(current)) {
+      current = s;
+      render(s);
+    }
+    if (["running", "review"].includes(s.status))
+      timer = setTimeout(poll, s.status === "review" ? 2300 : 850);
+  } catch (e) {
+    if (serial === epoch) {
+      warn(e);
+      $("root").innerHTML =
+        '<div class="card pad meta"><h2>无法核验</h2><p class="desc">' +
+        esc(e.message) +
+        "</p></div>";
+    }
+  }
+}
+function controls(reset = true) {
+  const auto = $("variant").value === "auto";
+  if (auto) $("mode").value = "cloud";
+  $("variant").querySelector("[value=auto]").disabled = !!parent;
+  $("mode").closest("label").hidden = auto;
+  $("requirements").closest("label").hidden = auto;
+  $("requirements").required = !auto;
+  $("independent").hidden = !auto;
+  $("repoTitle").textContent = auto ? "公开仓库地址" : "源码（选填）";
+  $("repo").placeholder = auto
+    ? "https://github.com/组织/仓库 或 GitLab 地址"
+    : "本机绝对路径或 GitHub / GitLab HTTPS 地址";
+  $("repo").required = auto;
+  $("repo").type = auto ? "url" : "text";
+  $("schema").closest("label").hidden = $("url").closest("label").hidden = auto;
+  $("url").disabled = auto;
+  $("custom").querySelector("details").hidden = auto;
+  $("submit").textContent = auto
+    ? "开始自动验收"
+    : parent
+      ? "核对复验计划"
+      : "生成验收方案";
+  const custom = $("variant").value === "custom",
+    sample = $("mode").value === "sample";
+  $("mode").querySelector("[value=sample]").disabled = custom;
+  $("variant").querySelector("[value=custom]").disabled = sample;
+  $("custom").hidden = !custom && !auto;
+  $("url").required = custom;
+  $("sampleValue").hidden = custom || auto;
+  $("value").required = !custom && !auto;
+  $("refs").hidden = !auto && !$("repo").value.startsWith("https://");
+  if (auto) {
+    $("notice").textContent =
+      config.model +
+      " 将收到公开文档摘录及候选操作。平台会解析版本、下载依赖，在独立容器中自动执行冻结方案并回收环境。结果仅覆盖有依据的检查。";
+    return;
+  }
+  if (reset && !parent)
+    $("requirements").value = custom
+      ? ""
+      : sample
+        ? config.sample_requirement
+        : "在备注输入框填写「" +
+          $("value").value +
+          "」，点击保存后页面应显示保存成功，刷新页面后当前内容仍为「" +
+          $("value").value +
+          "」，独立查询接口返回的备注也必须是「" +
+          $("value").value +
+          "」。";
+  $("notice").textContent =
+    (custom
+      ? "只接入服务器允许的地址和目录。"
+      : "使用按运行隔离的测试站和两条自测基线。") +
+    (parent
+      ? "沿用初验标准与动作，不重新生成用例。"
+      : sample
+        ? "使用人工编写的对照方案，无模型调用。"
+        : "公开模型会收到需求、可见控件与接口说明。请仅使用可公开的测试数据。") +
+    "项目自测会在断网容器内运行。";
+}
+function openForm(old = null) {
+  parent = old?.automation ? null : old;
+  $("start").reset();
+  $("formError").textContent = "";
+  $("mode").options[0].textContent = config.model;
+  $("startTitle").textContent = parent ? "按原标准复验" : "新建交付验收";
+  $("submit").textContent = parent ? "核对复验计划" : "生成验收方案";
+  for (const k of ["mode", "requirements", "value", "catalog", "externalKeys"])
+    $(k).disabled = !!parent;
+  if (parent) {
+    const r = old.input;
+    $("variant").value =
+      r.repository === "@sample"
+        ? r.url.includes("/healthy/")
+          ? "persistence_bug"
+          : "healthy"
+        : "custom";
+    $("mode").value = r.mode;
+    $("requirements").value = r.requirements;
+    $("value").value = r.value;
+    $("brief").value = r.brief || "";
+    $("confirmed").checked = false;
+    $("repo").value = r.repository;
+    $("schema").value = r.schema_url;
+    $("catalog").value = r.catalog ? JSON.stringify(r.catalog, null, 2) : "";
+    $("externalKeys").value = (r.external_keys || []).join(", ");
+    $("kind").value = r.ref_kind;
+    $("ref").value = r.ref;
+    $("url").value = r.url;
+  }
+  if (old?.automation) {
+    $("repo").value = old.input.repository;
+    $("kind").value = old.automation.provenance?.commit
+      ? "commit"
+      : old.input.ref_kind;
+    $("ref").value = old.automation.provenance?.commit || old.input.ref;
+  }
+  $("variant").options[2].disabled = false;
+  controls();
+  $("launch").showModal();
+}
+$("start").onsubmit = async (ev) => {
+  ev.preventDefault();
+  const isCustom = $("variant").value === "custom";
+  const req = {
+    requirements: $("requirements").value,
+    url: isCustom
+      ? $("url").value
+      : config.sample_origin + "/app/" + $("variant").value + "/",
+    schema_url: isCustom ? $("schema").value : "api/schema",
+    repository: isCustom ? $("repo").value.trim() : "@sample",
+    ref_kind: $("kind").value,
+    ref: isCustom ? $("ref").value.trim() : "",
+    value: isCustom ? "" : $("value").value,
+    mode: $("mode").value,
+    authorized: $("consent").checked,
+    isolated: !isCustom,
+    parent: parent?.id || null,
+  };
+  $("submit").disabled = true;
+  try {
+    if (isCustom) {
+      req.external_keys = $("externalKeys")
+        .value.split(/[,，\s]+/)
+        .filter(Boolean);
+      if (req.external_keys.some((x) => !/^[A-Z][A-Z0-9_]{1,99}$/.test(x)))
+        throw new Error("只能填写大写环境变量名");
+      if ($("catalog").value.trim()) {
+        try {
+          req.catalog = JSON.parse($("catalog").value);
+        } catch {
+          throw new Error("操作与检查目录需要有效 JSON");
+        }
+      }
+    }
+    const automatic = {
+      repository: $("repo").value.trim(),
+      brief: $("brief").value, scope_confirmed: $("confirmed").checked,
+      authorized: req.authorized,
+    };
+    if ($("ref").value.trim() || $("kind").value === "commit")
+      Object.assign(automatic, {
+        ref_kind: $("kind").value,
+        ref: $("ref").value.trim(),
+      });
+    const x = await api(
+      "jobs",
+      $("variant").value === "auto" ? automatic : req,
+    );
+    $("launch").close();
+    entries = await api("jobs");
+    linkTo(x.id, "flow");
+  } catch (e) {
+    $("formError").textContent = e.message;
+  } finally {
+    $("submit").disabled = false;
+  }
+};
+$("mode").onchange = $("variant").onchange = () => controls();
+$("value").oninput = () => {
+  if ($("mode").value === "cloud") controls();
+};
+$("repo").oninput = () => controls(false);
+document.addEventListener("click", async (ev) => {
+  const el = ev.target.closest("button");
+  if (!el) return;
+  try {
+    if (el.hasAttribute("data-close")) return el.closest("dialog").close();
+    if (el.id === "history") {
+      entries = await api("jobs");
+      return panel(
+        "验收记录",
+        entries
+          .map(
+            (s) =>
+              '<button class="item" data-job="' +
+              s.id +
+              '"><span class="text">' +
+              esc(s.url) +
+              "<small>" +
+              esc(dates(s.created)) +
+              " · " +
+              (s.mode === "sample" ? "人工对照" : "模型设计") +
+              " · " +
+              short(s.id) +
+              "</small></span>" +
+              label(statusNames[s.status], s.status) +
+              "</button>",
+          )
+          .join("") || "暂无验收记录",
+      );
+    }
+    if (el.id === "new") return openForm();
+    if (el.id === "retry") return openForm(current);
+    if (el.dataset.job) return linkTo(el.dataset.job);
+    if (el.dataset.tab) return linkTo(selected, el.dataset.tab);
+    if (el.dataset.detail) return detail(el.dataset.detail);
+    if (el.dataset.approve) {
+      const job = selected;
+      el.disabled = true;
+      await api("jobs/" + job + "/approve", {
+        approved: el.dataset.approve === "yes",
+        reviewer: "本机审阅人",
+        digest: current.pending?.digest || current.digest,
+        replay: $("replay")?.checked || false,
+      });
+      if (job === selected) {
+        current = null;
+        poll();
+      }
+    }
+  } catch (e) {
+    el.disabled = false;
+    warn(e);
+  }
+});
+async function init() {
+  try {
+    [config, entries] = await Promise.all([api("config"), api("jobs")]);
+    const q = new URLSearchParams(location.search);
+    const first =
+      q.get("job") ||
+      entries.find((s) => s.status === "review" || s.status === "running")
+        ?.id ||
+      entries.find((s) => s.status === "completed" && !s.parent)?.id ||
+      entries[0]?.id;
+    if (first) linkTo(first, q.get("tab") || "flow", false);
+    else {
+      $("root").innerHTML = '<section class="hero"><h1>交付验收</h1></section>';
+      openForm();
+    }
+  } catch (e) {
+    warn(e);
+  }
+}
+window.onpopstate = init;
+init();

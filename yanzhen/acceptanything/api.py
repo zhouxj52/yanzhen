@@ -1,0 +1,194 @@
+"""Loopback-only API for the fusion workbench."""
+
+import asyncio
+import os
+import zipfile
+from urllib.parse import urlsplit
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import FileResponse, Response
+
+from .. import store
+from ..verifyagent.api import local_operator
+from ..verifyagent.schema import now
+from .workflow import (
+    Job,
+    Approval,
+    Submission,
+    TERMINAL,
+    load,
+    root,
+    save,
+    SAVE_REQUIREMENT,
+)
+
+
+def local(request: Request):
+    local_operator(request)
+    if urlsplit("//" + request.headers.get("host", "")).hostname not in {
+        "localhost",
+        "127.0.0.1",
+        "::1",
+        "testserver",
+    }:
+        raise HTTPException(403, "请使用本机地址")
+
+
+def history():
+    for path in (store.ARTIFACTS / "fusion").glob("*/state.json"):
+        try:
+            yield load(path.parent.name)
+        except (OSError, ValueError, KeyError):
+            continue
+
+
+class Fusion:
+    def __init__(self, service):
+        self.jobs = {}
+        self.service = service
+
+    def recover(self):
+        for s in history():
+            if s["status"] not in TERMINAL:
+                s.update(status="interrupted", finished=now(), decision="inconclusive")
+                s["gaps"].append(
+                    dict(
+                        source="restart",
+                        reason="服务重新启动，请重新审阅，未重放写入动作",
+                    )
+                )
+                save(s)
+
+    async def close(self):
+        tasks = [t for j, t in self.jobs.values()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    def router(self):
+        routes = APIRouter(prefix="/api/fusion", dependencies=[Depends(local)])
+
+        @routes.get("/config")
+        def config():
+            return dict(
+                sample_origin=os.getenv(
+                    "YZ_SAMPLE_ORIGIN", "http://127.0.0.1:8771"
+                ).rstrip("/"),
+                sample_requirement=SAVE_REQUIREMENT,
+                model=(
+                    "OpenBMB · MiniCPM5-15B-A2.5B"
+                    if os.getenv("YZ_OPENJIUWEN_MODEL_PROVIDER") == "openbmb_free"
+                    else "OpenCode · DeepSeek V4.1 Flash Free"
+                    if os.getenv("YZ_OPENJIUWEN_MODEL_PROVIDER") == "opencode_free"
+                    else "免费云模型未配置"
+                ),
+            )
+
+        @routes.post("/jobs", status_code=202)
+        async def start(req: Submission):
+            if len(self.jobs) >= 6:
+                raise HTTPException(429, "正在等待审批或执行的任务过多")
+            if (
+                not req.parent
+                and req.mode == "cloud"
+                and os.getenv("YZ_ENABLE_MODEL") != "1"
+            ):
+                raise HTTPException(409, "请先配置并启用免费云模型")
+            job = Job(req, self.service)
+            task = asyncio.create_task(job.work())
+            self.jobs[job.identifier] = (job, task)
+            task.add_done_callback(lambda _: self.jobs.pop(job.identifier, None))
+            return {"id": job.identifier}
+
+        @routes.get("/jobs")
+        def records():
+            rows = []
+            for s in history():
+                rows.append(
+                    dict(
+                        id=s["id"],
+                        created=s["created"],
+                        url=(
+                            s["input"]["repository"]
+                            if s.get("automation")
+                            else s["input"]["url"]
+                        ),
+                        parent=s["input"]["parent"],
+                        mode=s["input"]["mode"],
+                        status=s["status"],
+                    )
+                )
+            return sorted(rows, key=lambda r: r["created"], reverse=True)
+
+        @routes.get("/jobs/{identifier}")
+        async def detail(identifier: str):
+            try:
+                state = await asyncio.to_thread(load, identifier, True)
+            except FileNotFoundError:
+                raise HTTPException(404, "找不到该验收记录") from None
+            except (zipfile.BadZipFile, ValueError, KeyError):
+                raise HTTPException(
+                    409, "证据校验失败，当前判定待定，禁止放行"
+                ) from None
+            run = self.service.active.get(state.get("run_id"))
+            if run:
+                state.update(
+                    pending=run.pending_approval,
+                    actions=run.trace,
+                    run_status=run.status,
+                    approvals=run.approvals,
+                    collaboration=run.collaboration,
+                )
+            if state.get("automation") and state.get("sha256"):
+                from .route_review import review
+                state["route_review"] = review(state)
+            return state
+
+        @routes.post("/jobs/{identifier}/approve")
+        async def approve(identifier: str, data: Approval):
+            if identifier not in self.jobs:
+                raise HTTPException(409, "审批会话已过期")
+            job = self.jobs[identifier][0]
+            if job.auto:
+                raise HTTPException(409, "自动任务只接受隔离环境中的已绑定计划")
+            if job.state.get("status") == "review":
+                job.approve(data)
+            else:
+                self.service.approve(
+                    job.state.get("run_id"), data.digest, data.approved, data.reviewer
+                )
+            return {"accepted": data.approved}
+
+        @routes.get("/jobs/{identifier}/archive")
+        def archive(identifier: str):
+            state = load(identifier, True)
+            if not state.get("sha256"):
+                raise HTTPException(409, "归档尚未完成")
+            return FileResponse(
+                root(identifier) / "evidence.zip",
+                filename="yanzhen-" + identifier + ".zip",
+                headers={"X-Content-SHA256": state["sha256"]},
+            )
+
+        @routes.get("/jobs/{identifier}/screens/{name}")
+        def screen(identifier: str, name: str):
+            import io
+            import re
+
+            if not re.fullmatch(r"screen-[a-f0-9]{32}\.png", name) or not load(
+                identifier, True
+            ).get("integrity"):
+                raise HTTPException(404)
+            with (
+                zipfile.ZipFile(root(identifier) / "evidence.zip") as z,
+                zipfile.ZipFile(io.BytesIO(z.read("web.zip"))) as web,
+            ):
+                if name not in web.namelist():
+                    raise HTTPException(404)
+                return Response(
+                    web.read(name),
+                    media_type="image/png",
+                    headers={"X-Content-Type-Options": "nosniff"},
+                )
+
+        return routes

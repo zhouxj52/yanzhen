@@ -1,0 +1,1283 @@
+"""Freeze inputs at intake. Execute only the reviewed snapshot in a disposable container."""
+
+import hashlib
+import subprocess
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import tomllib
+
+from ..settings import ROOT
+from ..verifyagent.projects import directory_files, save_project
+from ..verifyagent.source_flow import copy_snapshot
+from ..verifyagent.source_runner import docker, workspace
+from ..verifyagent.security import Redactor
+from .formats import junit, require, xml_data
+from .remote import checkout
+from .restoration import js_test
+
+
+# Type-level failures, excluding module resolution and toolchain configuration.
+TYPE_DIAGNOSTICS = frozenset(
+    {
+        "TS2322",
+        "TS2345",
+        "TS2353",
+        "TS2367",
+        "TS2554",
+        "TS2741",
+        "TS2769",
+        "TS2739",
+        "TS18047",
+        "TS18048",
+    }
+)
+
+
+def python_manifest(raw):
+    """Same material as the offline runner preparation step, never a shell string."""
+    data = tomllib.loads(raw.decode())
+    project = data.get("project", {})
+    packages = list(project.get("dependencies", []))
+    for key, extra in project.get("optional-dependencies", {}).items():
+        if re.fullmatch(r"(?i)(test(s|ing)?|dev|ci)", key):
+            packages.extend(extra)
+    for key, extra in data.get("dependency-groups", {}).items():
+        if re.fullmatch(r"(?i)(test(s|ing)?|ci)", key):
+            packages.extend(v for v in extra if isinstance(v, str))
+    packages.extend(data.get("build-system", {}).get("requires", []))
+    if not packages:
+        return b""
+    packages.extend(["pytest-asyncio", "pytest"])
+    return ("\n".join(dict.fromkeys(packages)) + "\n").encode()
+
+
+def prepared(stack, manifest, default):
+    if manifest:
+        tag = "yz-deps:" + stack + "-" + hashlib.sha256(manifest).hexdigest()[:12]
+        if getattr(docker("image", "inspect", tag, check=False), "returncode", 1) == 0:
+            return tag
+    return default
+
+
+def intake(location, kind, ref, directory, anonymous=False):
+    if location == "@sample":
+        files = {
+            "sample/holdout.py": (
+                ROOT / "examples/verifyagent/holdout.py"
+            ).read_bytes(),
+            "sample/app.py": (ROOT / "examples/verifyagent/app.py").read_bytes(),
+            "test_baseline.py": (
+                ROOT / "scripts/fusion-runner/baseline.py"
+            ).read_bytes(),
+        }
+        provenance = dict(
+            repository="examples/verifyagent",
+            baseline="scripts/fusion-runner/baseline.py",
+        )
+        source_kind = "sample"
+    elif location.startswith("https://"):
+        files, provenance = checkout(
+            directory, location, kind, ref, **({"anonymous": True} if anonymous else {})
+        )
+        source_kind = "git"
+    else:
+        files = directory_files(location, bounded=False)
+        provenance = dict(repository=str(Path(location).resolve()))
+        source_kind = "directory"
+    project = save_project(files, source_kind, provenance)
+    result = {
+        k: project[k] for k in ("id", "source_sha256", "provenance", "stacks", "files")
+    }
+    python = any(
+        f.endswith(".py")
+        and (Path(f).name.startswith("test_") or f.endswith("_test.py"))
+        for f in files
+    )
+    node = any(f.endswith((".test.js", ".test.cjs", ".test.mjs")) for f in files)
+    runners = {}
+    py_image = os.getenv("YZ_PYTEST_IMAGE", "yanzhen-python-runner:1")
+    node_image = os.getenv("YZ_NODE_IMAGE", "node:22-alpine")
+    result["workdirs"] = {}
+    raw = files.get("pyproject.toml", b"")
+    try:
+        py_image = prepared("py", python_manifest(raw), py_image)
+    except (TypeError, ValueError, AttributeError):
+        runners["invalid-python"] = None
+    if "setup.py" in files or b"[build-system]" in raw:
+        runners["wheel"] = py_image
+    for filename in sorted(files):
+        if (
+            Path(filename).name != "package.json"
+            or "node_modules" in Path(filename).parts
+        ):
+            continue
+        folder = Path(filename).parent
+        suffix = (
+            ""
+            if folder == Path(".")
+            else "-" + hashlib.sha256(filename.encode()).hexdigest()[:12]
+        )
+        try:
+            package = json.loads(files[filename])
+        except (UnicodeError, ValueError):
+            package = None
+        if not isinstance(package, dict) or not isinstance(
+            package.get("scripts", {}), dict
+        ):
+            runners["invalid-package" + suffix] = None
+        elif package.get("scripts", {}).get("build"):
+            key = "npm-build" + suffix
+            runners[key] = prepared(
+                "js", files.get(str(folder / "package-lock.json")), node_image
+            )
+            result["workdirs"][key] = folder.as_posix()
+        # A subpackage with a separate lock is an independently reproducible test scope.
+        if (
+            suffix
+            and isinstance(package, dict)
+            and isinstance(package.get("scripts"), dict)
+            and any(
+                str(folder / name) in files
+                for name in ("package-lock.json", "pnpm-lock.yaml")
+            )
+        ):
+            try:
+                spec = js_test(package["scripts"].get("test"))
+            except ValueError:
+                spec = None
+            if spec:
+                tool, args = spec
+                key = tool + suffix
+                result.setdefault("nested_tests", {})[key] = dict(tool=tool, args=args)
+                result["workdirs"][key] = folder.as_posix()
+                runners[key] = None
+                node = False
+    root_test = None
+    if "package.json" in files:
+        try:
+            root_test = json.loads(files["package.json"]).get("scripts", {}).get("test")
+            declared = js_test(root_test)
+        except (AttributeError, ValueError, TypeError):
+            declared = None
+        if declared:
+            tool, args = declared
+            node = False
+            runners[tool] = None
+            result["js_arguments"] = args
+            result["workdirs"][tool] = "."
+        elif isinstance(root_test, str) and root_test:
+            from .restoration import node_suites
+
+            suites, partial = node_suites(json.loads(files["package.json"])["scripts"])
+            if suites:
+                node = False
+                result["node_suites"] = suites
+                for name in suites:
+                    runners[name] = None
+                    result["workdirs"][name] = "."
+            if partial:
+                node = False
+                runners["unsupported-js"] = None
+        elif root_test:
+            node = False
+            runners["unsupported-js"] = None
+    if python:
+        result["pytest_options"] = []
+        if (
+            not any(
+                f in files
+                for f in ("pytest.ini", ".pytest.ini", "setup.cfg", "tox.ini")
+            )
+            and b"[tool.pytest" not in raw
+        ):
+            result["pytest_options"] += ["-o", "pythonpath=."]
+        if any(
+            b"pytest.mark.asyncio" in content or b"import pytest_asyncio" in content
+            for file, content in files.items()
+            if file.endswith(".py")
+        ):
+            result["pytest_options"] += ["-p", "pytest_asyncio.plugin"]
+        runners["pytest"] = (
+            "yanzhen-python-web-runner:1" if source_kind == "sample" else py_image
+        )
+    if node:
+        runners["node"] = os.getenv("YZ_NODE_IMAGE", "node:22-alpine")
+    result["runners"] = {}
+    for name, tag in runners.items():
+        if not tag:
+            result["runners"][name] = None
+            continue
+        image = (
+            docker(
+                "image",
+                "inspect",
+                "--format",
+                "{{.Id}}",
+                tag,
+                capture=True,
+                check=False,
+            )
+            .stdout.decode()
+            .strip()
+        )
+        result["runners"][name] = (
+            image if re.fullmatch("sha256:[0-9a-f]{64}", image) else None
+        )
+    if not (python or node or root_test or result.get("nested_tests")):
+        result["runners"]["undetected"] = None
+    return result
+
+
+def fixture_plugins(root):
+    """Enable only requested fixture providers in the networkless test worker.
+
+    Environment, mock and HTTP fixtures affect test semantics. CI formatting,
+    automatic retries and worker replication are not test prerequisites.
+    """
+    manifest = root / "pyproject.toml"
+    if not manifest.is_file():
+        return []
+    try:
+        meta = tomllib.loads(manifest.read_text())
+        project = meta.get("project", {})
+        groups = [
+            project.get("dependencies", []),
+            *project.get("optional-dependencies", {}).values(),
+            *meta.get("dependency-groups", {}).values(),
+        ]
+        requested = {
+            m[1].lower().replace("_", "-")
+            for group in groups
+            if isinstance(group, list)
+            for item in group
+            if isinstance(item, str) and (m := re.match(r"^\s*([A-Za-z0-9._-]+)", item))
+        }
+    except (ValueError, AttributeError, TypeError):
+        return []
+    providers = {
+        "pytest-env": "pytest_env.plugin",
+        "pytest-mock": "pytest_mock",
+        "pytest-httpx": "pytest_httpx",
+        "pytest-asyncio": "pytest_asyncio.plugin",
+        "time-machine": "time_machine",
+        "faker": "faker.contrib.pytest.plugin",
+    }
+    return [p for name, p in providers.items() if name in requested]
+
+
+def execute(project, runner, external=()):
+    image = project["runners"][runner]
+    task = runner
+    nested = project.get("nested_tests", {}).get(task)
+    if nested:
+        runner = nested["tool"]
+        project = {**project, "js_arguments": nested["args"]}
+    node_suite = project.get("node_suites", {}).get(runner)
+    php = runner.startswith("phpunit-")
+    django = runner == "django-test"
+    direct = django and project.get("django_command")
+    if django and not direct:
+        runner = "pytest"
+    require(runner != "undetected", "未匹配可执行的源码自测入口，源码自测未覆盖")
+    require(
+        not runner.startswith("invalid-package"),
+        "package.json 无法解析，请检查项目声明",
+    )
+    require(runner != "unsupported-js", "无法等价执行项目声明的测试命令")
+    require(image, "缺少隔离镜像，请准备 " + runner + " 执行环境")
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp)
+        copy_snapshot(
+            dict(project=project["id"], source_sha256=project["source_sha256"]), source
+        )
+        for name in (
+            project.get("provenance", {}).get("inputs", {}).get("executable", [])
+        ):
+            (source / name).chmod(0o755)
+        source.chmod(0o755)
+        catalogs = []
+        if runner in {"wheel", "pytest", "django-test"}:
+            from .restoration import compile_catalogs
+
+            try:
+                compile_catalogs(source, catalogs)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                catalogs.append(dict(stack="gettext", status="blocked"))
+        if django:
+            for directory in project.get("runtime_directories", []):
+                folder = (source / directory).resolve()
+                require(folder.is_relative_to(source.resolve()), "临时数据目录越界")
+                folder.mkdir(parents=True, exist_ok=True)
+        from .assets import angular_bundle, member_build
+
+        subdir = project.get("workdirs", {}).get(task, ".")
+        distributed = runner.startswith("npm-build") and member_build(source, subdir)
+        angular = runner.startswith("npm-build") and bool(
+            angular_bundle(source, subdir)
+        )
+        with workspace(
+            source,
+            image,
+            go_compile=runner == "go-test",
+            long_tests=django
+            or isinstance(node_suite, dict)
+            or bool(nested and nested.get("workspace"))
+            or runner.startswith("npm-build"),
+            large_build=angular or distributed,
+            node_compile=runner.startswith("npm-build")
+            or nested is not None
+            or node_suite is not None,
+            compile_tools=node_suite is not None
+            or runner.startswith("npm-build")
+            or php
+            or django
+            or runner in {"go-test", "tap", "jest", "vitest", "mocha"},
+            pytest_events=(ROOT / "scripts/fusion-runner/django_result.py")
+            if direct
+            else (ROOT / "scripts" / "fusion-runner" / "yz_subtests.py")
+            if runner == "pytest"
+            else None,
+        ) as container:
+            base = "/tmp/project" if subdir == "." else "/tmp/project/" + subdir
+            common = (
+                "exec",
+                "-e",
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1",
+                "-w",
+                base,
+                container,
+            )
+            if (
+                runner in {"pytest", "wheel"}
+                and (source / "pyproject.toml").exists()
+                and re.search(
+                    r"(?i)hatch-vcs|setuptools.scm",
+                    (source / "pyproject.toml").read_text(errors="replace"),
+                )
+            ):
+                version = "0+snapshot." + project["source_sha256"][:12]
+                common = (
+                    "exec",
+                    "-e",
+                    "SETUPTOOLS_SCM_PRETEND_VERSION=" + version,
+                    *common[1:],
+                )
+            if runner == "go-test":
+                common = ("exec", "-e", "GOMEMLIMIT=1400MiB", *common[1:])
+                command = ["go", "test", "-p=1", "-json", "-mod=readonly", "./..."]
+                result = docker(
+                    *common, *command, timeout=600, capture=True, check=False
+                )
+                return go_report(result.stdout, result.returncode, command, image)
+            builds = {
+                "wheel": (
+                    "python",
+                    "-P",
+                    "-m",
+                    "pip",
+                    "wheel",
+                    "--no-build-isolation",
+                    "--no-index",
+                    "--no-deps",
+                    "--wheel-dir",
+                    "/tmp/wheels",
+                    ".",
+                ),
+                "npm-build": ("npm", "--offline", "--no-audit", "run", "build"),
+            }
+            name = "npm-build" if runner.startswith("npm-build") else runner
+            if name in builds:
+                command = builds[name]
+                prerequisites = []
+                if name == "npm-build":
+                    from .pnpm import prepare_members
+                    from .assets import build_command, mount_modules, build_env
+
+                    common = ("exec", *build_env(workspace_copy=distributed), *common[1:])
+                    command = build_command(source, subdir)
+                    mount_modules(source, subdir, common, shared=angular)
+                    prerequisites = prepare_members(source, subdir, container)
+                from .runtime_observation import memory_events, compare
+
+                before = memory_events(container)
+                proc = docker(
+                    *common,
+                    "sh",
+                    "-c",
+                    '"$@" >/tmp/build.out 2>&1',
+                    "build",
+                    *command,
+                    timeout=220 if name == "npm-build" else 90,
+                    check=False,
+                )
+                resources = compare(before, memory_events(container))
+                raw = docker(
+                    "exec",
+                    container,
+                    "head",
+                    "-c",
+                    "65536",
+                    "/tmp/build.out",
+                    capture=True,
+                    check=False,
+                ).stdout
+                lines = raw.decode(errors="replace")
+                diagnostics = re.findall(
+                    r"^([\w./-]+\(\d+,\d+\)): error (TS\d+):", lines, re.MULTILINE
+                )
+                # A known type mismatch is a failed build. A missing runner, import,
+                # killed process or unknown exit remains an execution gap.
+                mismatch = (
+                    not resources.get("oom_kill_delta", 0)
+                    and not any(p["exit_code"] for p in prerequisites)
+                    and name == "npm-build"
+                    and proc.returncode in (1, 2)
+                    and bool(diagnostics)
+                    and len(diagnostics) == lines.count("error TS")
+                    and all(code in TYPE_DIAGNOSTICS for _, code in diagnostics)
+                )
+                from .runtime import diagnostic
+
+                ok = proc.returncode == 0 and not resources.get("oom_kill_delta", 0)
+                return dict(
+                    format="build",
+                    preparation=prerequisites,
+                    shared_dependencies=angular,
+                    scratch="anonymous_volume" if angular else "tmpfs",
+                    resources=resources,
+                    diagnostic=None
+                    if ok or mismatch
+                    else (
+                        "构建期间容器发生内存不足终止事件"
+                        if resources.get("oom_kill_delta", 0) > 0
+                        else "构建进程被信号终止，检查容器资源和日志"
+                        if proc.returncode in {137, 143}
+                        else diagnostic(raw)
+                    ),
+                    workdir=subdir,
+                    complete=(ok or mismatch)
+                    and not any(p["exit_code"] for p in prerequisites),
+                    metrics={"tests.failed": int(mismatch)},
+                    tests=[
+                        dict(
+                            id=runner,
+                            name=runner,
+                            status="passed"
+                            if ok
+                            else "failed"
+                            if mismatch
+                            else "error",
+                            detail=" · ".join(
+                                Redactor()(file) + " " + code
+                                for file, code in diagnostics[:10]
+                            ),
+                        )
+                    ],
+                    exit_code=proc.returncode,
+                    command=list(command),
+                    image=image,
+                    output_prefix_sha256=hashlib.sha256(raw).hexdigest(),
+                )
+            preparation = [
+                dict(
+                    command=["gettext", "compile"],
+                    exit_code=int(c.get("status") == "blocked"),
+                    record=c,
+                )
+                for c in catalogs
+            ]
+            xpass = []
+            events = b"{}"
+            summary_tail = b""
+            if direct:
+                common = (
+                    "exec",
+                    "-e",
+                    "PYTHONPATH=/runner:/tmp/project:/tmp/project/src",
+                    *common[1:],
+                )
+                command = (
+                    "python",
+                    "manage.py",
+                    "test",
+                    "--testrunner=yz_subtests.Runner",
+                    "--noinput",
+                    "--verbosity=0",
+                )
+            elif php:
+                command = (
+                    "phpunit",
+                    "--do-not-cache-result",
+                    "--configuration",
+                    project["php_suites"][runner],
+                    "--log-junit",
+                    "/tmp/result.xml",
+                )
+            elif runner in {"jest", "vitest"}:
+                binary = "node_modules/.bin/" + runner
+                if nested and nested.get("workspace"):
+                    from .assets import mount_modules
+
+                    from .pnpm import prepare_members
+
+                    mount_modules(source, subdir, common)
+                    preparation.extend(prepare_members(source, subdir, container))
+                    if nested.get("vm_modules"):
+                        common = (
+                            "exec",
+                            "-e",
+                            "NODE_OPTIONS=--experimental-vm-modules",
+                            *common[1:],
+                        )
+                    if nested.get("test_env"):
+                        common = ("exec", "-e", "NODE_ENV=test", *common[1:])
+                    if docker(*common, "test", "-x", binary, check=False).returncode:
+                        binary = "/tmp/project/node_modules/.bin/" + runner
+                        require(
+                            docker(*common, "test", "-x", binary, check=False).returncode==0,
+                            "锁定工作区未安装 " + runner + "，测试未执行",
+                        )
+                elif runner == "vitest":
+                    docker(*common, "cp", "-R", "/deps/node_modules", ".", timeout=90)
+                else:
+                    docker(*common, "ln", "-s", "/deps/node_modules", "node_modules")
+                command = [
+                    binary,
+                    *project.get("js_arguments", []),
+                ]
+                if runner == "jest":
+                    command += ["--runInBand", "--json", "--outputFile=/tmp/result.xml"]
+                else:
+                    command += [
+                        "run",
+                        "--maxWorkers=2",
+                        "--reporter=junit",
+                        "--outputFile=/tmp/result.xml",
+                    ]
+            elif runner == "mocha":
+                docker(*common, "ln", "-s", "/deps/node_modules", "node_modules")
+                command = (
+                    "node_modules/.bin/mocha",
+                    *project.get("js_arguments", []),
+                    "--reporter",
+                    "xunit",
+                    "--reporter-option",
+                    "output=/tmp/result.xml",
+                )
+            elif runner == "tap":
+                docker(*common, "ln", "-s", "/deps/node_modules", "node_modules")
+                command = (
+                    "node_modules/.bin/tap",
+                    *project.get("js_arguments", []),
+                    "--no-coverage",
+                    "--reporter=xunit",
+                )
+            elif runner == "pytest":
+                if django:
+                    module = next(
+                        (
+                            name
+                            for name in (
+                                "tests.test_settings",
+                                "tests.settings",
+                                "test_settings",
+                            )
+                            if (source / (name.replace(".", "/") + ".py")).is_file()
+                        ),
+                        project["django_settings"],
+                    )
+                    path = project["workdirs"]["django-test"]
+                    project = {
+                        **project,
+                        "pytest_options": [
+                            "-p",
+                            "pytest_django.plugin",
+                            *(
+                                part
+                                for name in fixture_plugins(source)
+                                for part in ("-p", name)
+                            ),
+                            "--ds=" + module,
+                            "-o",
+                            "addopts=",
+                            "--continue-on-collection-errors",
+                        ],
+                    }
+                    config = source / "tests/conftest.py"
+                    if (
+                        config.is_file()
+                        and re.search(
+                            r"""addoption\(\s*["']--sqlite["']""",
+                            config.read_text(errors="replace"),
+                        )
+                        and any(
+                            "--sqlite" in doc.read_text(errors="replace")
+                            for doc in (source / "docs").rglob("*")
+                            if doc.is_file() and doc.suffix in (".rst", ".md")
+                        )
+                    ):
+                        project["pytest_options"].append("--sqlite")
+                        common = (
+                            "exec",
+                            "-e",
+                            "DATABASE_ENGINE=django.db.backends.sqlite3",
+                            "-e",
+                            "DATABASE_NAME=:memory:",
+                            *common[1:],
+                        )
+                    common = (
+                        "exec",
+                        "-e",
+                        "SECRET_KEY=ephemeral-test-only",
+                        *(
+                            value
+                            for k, v in project.get("django_bindings", {}).items()
+                            if v in {"hosts", "secret"}
+                            and re.fullmatch(
+                                r"[A-Z][A-Z0-9_]*(SECRET_KEY|ALLOWED_HOSTS)", k
+                            )
+                            for value in (
+                                "-e",
+                                k
+                                + "="
+                                + (
+                                    "testserver,localhost"
+                                    if v == "hosts"
+                                    else "ephemeral-test-only"
+                                ),
+                            )
+                        ),
+                        "-e",
+                        "ALLOWED_HOSTS=testserver,localhost",
+                        *common[1:],
+                    )
+                if (
+                    not django
+                    and (source / "src").is_dir()
+                    and "wheel" in project["runners"]
+                ):
+                    # Several src-layout packages resolve their version via distribution metadata.
+                    install = [
+                        "python",
+                        "-P",
+                        "-m",
+                        "pip",
+                        "install",
+                        "--disable-pip-version-check",
+                        "--no-build-isolation",
+                        "--no-index",
+                        "--no-deps",
+                        "--target",
+                        "/tmp/installed",
+                        ".",
+                    ]
+                    ready = docker(*common, *install, check=False, timeout=60)
+                    preparation.append(
+                        dict(command=install, exit_code=ready.returncode)
+                    )
+                common = (
+                    "exec",
+                    "-e",
+                    "PYTHONPATH=/runner:/tmp/project:/tmp/project/src:/tmp/installed"
+                    + (":/tmp/project/" + path if django else ""),
+                    *common[1:],
+                )
+                command = (
+                    "python",
+                    "-P",
+                    "-m",
+                    "pytest",
+                    "-q",
+                    *project.get("pytest_options", []),
+                    "-rX",
+                    "-p",
+                    "yz_subtests",
+                    "--junitxml=/tmp/result.xml",
+                )
+            else:
+                if node_suite is not None:
+                    docker(*common, "ln", "-s", "/deps/node_modules", "node_modules")
+                    if project.get("runners", {}).get("npm-build") == image:
+                        proc = docker(
+                            *common,
+                            "npm",
+                            "--offline",
+                            "--no-audit",
+                            "run",
+                            "build",
+                            timeout=210 if isinstance(node_suite, dict) else 90,
+                            check=False,
+                        )
+                        require(not proc.returncode, "隔离测试前构建未完成")
+                        preparation.append(
+                            dict(
+                                exit_code=0,
+                                command=[
+                                    "npm",
+                                    "--offline",
+                                    "--no-audit",
+                                    "run",
+                                    "build",
+                                ],
+                            )
+                        )
+                if isinstance(node_suite, dict):
+                    entry = source / node_suite["executable"]
+                    require(
+                        entry.resolve().is_relative_to(source.resolve())
+                        and entry.is_file()
+                        and not entry.is_symlink(),
+                        "测试入口缺失或不属于固定快照",
+                    )
+                    command = (
+                        "env",
+                        *node_suite["env"],
+                        "node",
+                        node_suite["executable"],
+                        *node_suite["flags"],
+                        "--test-reporter=junit",
+                    )
+                else:
+                    command = (
+                        "node",
+                        "--test",
+                        "--test-reporter=junit",
+                        "--test-reporter-destination=/tmp/result.xml",
+                        *(node_suite or []),
+                    )
+            if runner == "mocha":
+                # The test suite may print arbitrary text. Keep it separate from xUnit.
+                proc = docker(*common, *command, timeout=180, check=False)
+            elif runner == "tap":
+                proc = docker(
+                    *common,
+                    "sh",
+                    "-c",
+                    '"$@" >/tmp/result.xml',
+                    "test",
+                    *command,
+                    timeout=180,
+                    check=False,
+                )
+            elif isinstance(node_suite, dict):
+                # A multi-phase wrapper writes the documents sequentially to stdout.
+                proc = docker(
+                    *common,
+                    "sh",
+                    "-c",
+                    '"$@" >/tmp/result.xml 2>/tmp/test.stderr',
+                    "node-tests",
+                    *command,
+                    timeout=520,
+                    check=False,
+                )
+            elif runner == "pytest":
+                proc = docker(
+                    *common,
+                    "sh",
+                    "-c",
+                    '"$@" >/tmp/pytest.log 2>&1',
+                    "test",
+                    *command,
+                    timeout=720 if django else 90,
+                    check=False,
+                )
+                events = docker(
+                    "exec",
+                    container,
+                    "head",
+                    "-c",
+                    "2048",
+                    "/tmp/subtest-events.json",
+                    capture=True,
+                    check=False,
+                ).stdout
+                summary_tail = docker(
+                    "exec",
+                    container,
+                    "tail",
+                    "-c",
+                    "2048",
+                    "/tmp/pytest.log",
+                    capture=True,
+                    check=False,
+                ).stdout
+                summary = docker(
+                    "exec",
+                    container,
+                    "grep",
+                    "^XPASS ",
+                    "/tmp/pytest.log",
+                    capture=True,
+                    check=False,
+                )
+                xpass = [
+                    Redactor()(m[1])[:220]
+                    for m in re.finditer(
+                        r"^XPASS (.+?)(?: - |$)",
+                        summary.stdout.decode(errors="replace"),
+                        re.M,
+                    )
+                ]
+            else:
+                proc = docker(
+                    *common,
+                    *command,
+                    timeout=720 if django else 275 if php or runner == "vitest" else 90,
+                    check=False,
+                )
+            xml = docker(
+                "exec",
+                container,
+                "sh",
+                "-c",
+                "test -f /tmp/result.xml && test ! -L /tmp/result.xml && cat /tmp/result.xml",
+                capture=True,
+                check=False,
+                timeout=60,
+            )
+            require(
+                not xml.returncode and xml.stdout,
+                "未取得完整 JUnit，退出码 " + str(proc.returncode),
+            )
+    from .node_report import node_reports
+
+    report = (
+        node_reports(xml.stdout, proc.returncode)
+        if isinstance(node_suite, dict)
+        else jest_report(xml.stdout)
+        if runner == "jest"
+        else checked_junit(xml.stdout, events, summary_tail, proc.returncode)
+    )
+    # Native reports are project-controlled. Keep counts, identities and a fingerprint,
+    # never stdout, stack traces or user-controlled test data in the public archive.
+    tests = report["tests"]
+    redactor = Redactor()
+    excluded = []
+    for item in tests:
+        if item["status"] == "failed" and re.search(
+            r"RuntimeError: can.t start new thread|OSError: \[Errno (?:12|24|28)\]",
+            item["detail"],
+        ):
+            item.update(status="error", detail="运行资源不足，需复核执行环境")
+            continue
+        first = item["detail"].split("\n", 1)[0]
+        reason = re.fullmatch(r"([A-Z][A-Z0-9_]*) not set", first)
+        exception = re.search(
+            r"\b([a-zA-Z_][\w.]*?(?:Error|Exception)):", item["detail"]
+        )
+        item["detail"] = first if reason else exception[1] if exception else ""
+        if item["status"] == "failed" and item["detail"] in {
+            "FileNotFoundError",
+            "ModuleNotFoundError",
+            "ImportError",
+        }:
+            item.update(status="error", raw_status="failed")
+        if item.get("expected_failure"):
+            item["detail"] = "pytest 标记为预期失败（XFAIL）"
+        if item["status"] == "skipped" and reason and reason[1] in external:
+            excluded.append(item)
+        item["name"] = redactor(item["name"])[:220]
+        item["suite"] = redactor(item["suite"])[:160]
+    tests = report["tests"] = [t for t in tests if t not in excluded]
+    report["excluded"] = excluded
+    failed = sum(t["status"] == "failed" for t in tests)
+    report.update(
+        workdir=subdir,
+        complete=(
+            bool(tests)
+            and report.get("complete", True)
+            and report.get("node_exit_consistent", True)
+            and not any(p["exit_code"] for p in preparation)
+            and proc.returncode == int(bool(failed))
+            and all(t["status"] in ("passed", "failed") for t in tests)
+        ),
+        metrics={"tests.failed": failed},
+        preparation=preparation,
+        deselected=int(m[1])
+        if (m := re.search(rb"(\d+) deselected", summary_tail))
+        else 0,
+        unexpected_passes=xpass,
+        junit_sha256=hashlib.sha256(xml.stdout).hexdigest(),
+        exit_code=proc.returncode,
+        command=list(command),
+        image=image,
+    )
+    return report
+
+
+def go_report(raw, code, command, image):
+    """Only terminal leaves count. Retain parent output when it may be an independent failure."""
+    tests = []
+    closed = {}
+    observed = set()
+    opened = set()
+    started = set()
+    active_parent = {}
+    diagnostic = set()
+    packages = {}
+    package_failures = set()
+    opt_in = {}
+    causes = {}
+    expected = {}
+    observed_delta = {}
+    fingerprints = {}
+    valid = True
+    redact = Redactor()
+    for line in raw.splitlines():
+        try:
+            row = json.loads(line)
+            action = row["Action"]
+            pkg = row["Package"]
+            name = row.get("Test")
+            if (
+                not isinstance(pkg, str)
+                or not pkg
+                or (name is not None and (not isinstance(name, str) or not name))
+                or not isinstance(row.get("Output", ""), str)
+                or action
+                not in (
+                    "start",
+                    "run",
+                    "pause",
+                    "cont",
+                    "pass",
+                    "bench",
+                    "fail",
+                    "output",
+                    "skip",
+                )
+            ):
+                valid = False
+                continue
+            observed.add(pkg)
+            key = (pkg, name)
+            if action == "run" and name:
+                if key in opened or key in closed:
+                    valid = False
+                # Slash-delimited inputs may themselves contain slashes. A
+                # completed sibling cannot be a parent of a subsequently run case.
+                parent = name
+                while "/" in parent:
+                    parent = parent.rsplit("/", 1)[0]
+                    if (pkg, parent) in opened:
+                        active_parent[key] = (pkg, parent)
+                        break
+                opened.add(key)
+                started.add(key)
+        except (ValueError, KeyError, TypeError):
+            valid = False
+            continue
+        if action == "output" and isinstance(row.get("Output"), str):
+            key = (pkg, name)
+            value = row["Output"]
+            fingerprints.setdefault(key, hashlib.sha256()).update(value.encode())
+            if match := re.fullmatch(
+                r"\s*(expected|actual)\s*:\s*(true|false|[1-5][0-9]{2})\s*", value
+            ):
+                if match[1] == "expected":
+                    expected[key] = match[2]
+                elif (
+                    key in expected
+                    and expected[key] != match[2]
+                    and expected[key].isdigit() == match[2].isdigit()
+                ):
+                    observed_delta.setdefault(key, []).append(
+                        [expected.pop(key), match[2]]
+                    )
+            elif key in expected:
+                del expected[key]
+            if value.strip() and not re.match(
+                r"^\s*(?:=== (?:RUN|PAUSE|CONT|NAME)|--- (?:PASS|FAIL|SKIP):)", value
+            ):
+                diagnostic.add(key)
+            for pattern, reason in [
+                (
+                    r"(?i)no such host|temporary failure in name resolution|network is unreachable|dial (?:tcp|udp).*lookup |no available DNS|could not resolve host|could not contact DNS",
+                    "DNS 或网络不可用",
+                ),
+                (
+                    r"(?i)executable file not found|command not found|cannot find package",
+                    "缺少工具或依赖",
+                ),
+                (
+                    r"(?i)no space left on device|cannot allocate memory|failed to create new OS thread",
+                    "资源不足",
+                ),
+            ]:
+                if re.search(pattern, value):
+                    causes[key] = reason
+        if action == "output" and (
+            m := re.search(
+                r"\bset ([A-Z][A-Z_0-9]{1,99})=1 to run\b", row.get("Output", ""), re.I
+            )
+        ):
+            opt_in[pkg, row.get("Test")] = "需显式启用 " + m[1]
+        if action not in ("skip", "fail", "pass"):
+            continue
+        if not name:
+            if pkg in packages:
+                valid = False
+                continue
+            packages[pkg] = action
+        else:
+            if key in closed:
+                valid = False
+                continue
+            opened.discard(key)
+            if action == "fail":
+                package_failures.add(pkg)
+            tests.append(
+                dict(
+                    id="go-" + str(len(tests) + 1),
+                    name=redact(row["Test"])[:220],
+                    suite=redact(pkg)[:160],
+                    status={"pass": "passed", "fail": "failed", "skip": "skipped"}[
+                        action
+                    ],
+                    detail=opt_in.get((pkg, row["Test"]), "")
+                    if action == "skip"
+                    else "",
+                )
+            )
+            closed[key] = tests[-1]
+            if action == "fail":
+                if key in fingerprints:
+                    tests[-1]["output_sha256"] = fingerprints[key].hexdigest()
+                if key in observed_delta:
+                    tests[-1]["observed_deltas"] = observed_delta[key]
+                    tests[-1]["detail"] = "、".join(
+                        "期望 " + x + "，实际 " + y for x, y in observed_delta[key]
+                    )[:240]
+                if key in causes:
+                    tests[-1].update(
+                        raw_status="failed", status="error", detail=causes[key]
+                    )
+    children = {}
+    for pkg, name in closed:
+        key = (pkg, name)
+        if key in started:
+            if key in active_parent:
+                children.setdefault(active_parent[key], []).append(closed[key])
+            continue
+        # Some report producers only emit terminal events. Without a
+        # matching run, a later terminal prefix is the only usable evidence.
+        parent = name
+        while "/" in parent:
+            parent = parent.rsplit("/", 1)[0]
+            if (pkg, parent) in closed and int(closed[pkg, parent]["id"][3:]) > int(
+                closed[key]["id"][3:]
+            ):
+                children.setdefault((pkg, parent), []).append(closed[pkg, name])
+                break
+    parents = []
+    index = {t["id"]: i for i, t in enumerate(tests)}
+    for key, nested in children.items():
+        t = closed[key]
+        raw_status = t.get("raw_status", t["status"])
+        bad = any(row.get("raw_status", row["status"]) == "failed" for row in nested)
+        if any(index[child["id"]] >= index[t["id"]] for child in nested) or (
+            bad and raw_status != "failed"
+        ):
+            valid = False
+            continue
+        if raw_status == "passed" or (
+            raw_status == "failed" and bad and key not in diagnostic
+        ):
+            parents.append(dict(**t, children=[item["id"] for item in nested]))
+    omitted = {row["id"] for row in parents}
+    tests = [row for row in tests if row["id"] not in omitted]
+    valid = valid and not opened and observed == set(packages)
+    package_errors = [
+        dict(
+            suite=redact(pkg)[:160],
+            status="error",
+            raw_status="failed",
+            detail=causes.get((pkg, None), "包级执行失败，缺少对应的失败用例"),
+            output_sha256=fingerprints[pkg, None].hexdigest()
+            if (pkg, None) in fingerprints
+            else None,
+        )
+        for pkg, terminal in packages.items()
+        if terminal == "fail" and pkg not in package_failures
+    ]
+    failed = sum(t["status"] == "failed" for t in tests)
+    complete = bool(
+        tests
+        and packages
+        and valid
+        and code == int(bool(failed))
+        and {k for k, v in packages.items() if v == "fail"} == package_failures
+        and not any(t["status"] in {"skipped", "error"} for t in tests)
+    )
+    return dict(
+        format="go-test-json",
+        event_contract="terminal-v1",
+        event_count=len(closed),
+        events_consistent=valid,
+        package_errors=package_errors,
+        parents=parents,
+        tests=tests,
+        packages=packages,
+        complete=complete,
+        metrics={"tests.failed": failed},
+        exit_code=code,
+        command=command,
+        image=image,
+        output_sha256=hashlib.sha256(raw).hexdigest(),
+    )
+
+
+def jest_report(raw):
+    from .formats import base, test
+
+    data = json.loads(raw)
+    out = base("jest")
+    mapping = {
+        "passed": "passed",
+        "failed": "failed",
+        "pending": "skipped",
+        "todo": "skipped",
+        "disabled": "skipped",
+    }
+    suites = data["testResults"]
+    require(
+        isinstance(suites, list)
+        and len(suites) == data.get("numTotalTestSuites", len(suites)),
+        "Jest 套件清单不完整",
+    )
+    issues = []
+    for idx, suite in enumerate(suites):
+        rows = suite["assertionResults"]
+        require(isinstance(rows, list), "Jest 断言清单无效")
+        if not rows or (
+            suite.get("status") == "failed"
+            and not any(t["status"] == "failed" for t in rows)
+        ):
+            # A setup error is not a failed assertion. Keep all other suites,
+            # without leaking captured stdout, file names or stack traces.
+            msg = str(suite.get("message") or "")
+            category = "unclassified"
+            for pat, label in [
+                (
+                    r"Cannot find module|MODULE_NOT_FOUND|Could not locate module",
+                    "module_resolution",
+                ),
+                (
+                    r"SyntaxError|unexpected token|Cannot use import statement",
+                    "transform",
+                ),
+                (r"TypeError|ReferenceError", "initialization"),
+                (r"ECONNREFUSED|ENOTFOUND", "service"),
+                (r"ENOMEM|ENOSPC|EAGAIN", "resource"),
+            ]:
+                if re.search(pat, msg, re.I):
+                    category = label
+                    break
+            issues.append(
+                dict(
+                    index=idx,
+                    source_sha256=hashlib.sha256(
+                        str(suite.get("name", "")).encode()
+                    ).hexdigest(),
+                    message_sha256=hashlib.sha256(msg.encode()).hexdigest(),
+                    reason=category,
+                )
+            )
+        for row in suite["assertionResults"]:
+            require(row["status"] in mapping, "未知 Jest 状态")
+            out["tests"].append(
+                test(
+                    row["fullName"],
+                    mapping[row["status"]],
+                    row.get("duration"),
+                    suite=suite["name"],
+                )
+            )
+    require(
+        len(out["tests"]) == data["numTotalTests"]
+        and all(
+            sum(t["status"] == state for t in out["tests"]) == data[key]
+            for state, key in [
+                ("passed", "numPassedTests"),
+                ("failed", "numFailedTests"),
+            ]
+        )
+        and all(
+            type(data[k]) is int and data[k] >= 0
+            for k in ("numTotalTests", "numPassedTests", "numFailedTests")
+        ),
+        "Jest 逐项与汇总不符",
+    )
+    runtime = data.get("numRuntimeErrorTestSuites", 0)
+    require(type(runtime) is int and 0 <= runtime <= len(suites), "Jest 套件异常数无效")
+    out["jest_suites"] = dict(
+        total=len(suites),
+        issues=issues,
+        runtime=runtime,
+        success=data.get("success") is True,
+        assertions=len(out["tests"]),
+    )
+    out["complete"] = bool(
+        suites
+        and out["tests"]
+        and not runtime
+        and not issues
+        and data.get("success") is (data["numFailedTests"] == 0)
+    )
+    return out
+
+
+def checked_junit(raw, events, summary, exit_code):
+    counts = json.loads(events or b"{}")
+    if not counts:
+        return junit(raw)
+    require(
+        isinstance(counts, dict)
+        and set(counts) == {"passed"}
+        and type(counts["passed"]) is int
+        and counts["passed"] > 0
+        and exit_code in (0, 1),
+        "存在未通过的子测试或不完整的子测试事件",
+    )
+    root = xml_data(raw)
+    suites = list(root.iter("testsuite"))
+    require(
+        len(suites) == 1 and suites[0].get("name") == "pytest",
+        "子测试需要单个 pytest 测试套件",
+    )
+    suite = suites[0]
+    rows = len(suite.findall("testcase"))
+    expected = rows + counts["passed"]
+    failures = len(suite.findall("testcase/failure"))
+    errors = len(suite.findall("testcase/error"))
+    skipped = len(suite.findall("testcase/skipped"))
+    passed = rows - failures - errors - skipped
+    line = summary.decode(errors="replace").strip().splitlines()[-1:] or [""]
+    counters = {
+        k.rstrip("s"): int(n)
+        for n, k in re.findall(
+            r"\b(\d+) (failed|errors?|skipped|passed|subtests? passed)\b", line[0]
+        )
+    }
+    require(
+        int(suite.attrib["tests"]) == expected
+        and exit_code == int(bool(failures or errors))
+        and counters.get("failed", 0) == failures
+        and counters.get("error", 0) == errors
+        and counters.get("skipped", 0) == skipped
+        and counters.get("passed", 0) == passed
+        and counters.get("subtests passed", counters.get("subtest passed"))
+        == counts["passed"],
+        "pytest 主测试、子测试事件与汇总不一致",
+    )
+    out = junit(raw, passed_subtests=counts["passed"])
+    out.update(
+        subtests=counts,
+        subtest_events_sha256=hashlib.sha256(events).hexdigest(),
+        junit_total=expected,
+    )
+    return out

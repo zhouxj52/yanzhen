@@ -1,0 +1,754 @@
+"""Framework conventions for isolated web applications. No host evaluation of project code."""
+
+import hashlib
+import json
+import re
+import subprocess
+import tempfile
+import tomllib
+from pathlib import Path
+
+from packaging.requirements import Requirement
+
+from ..settings import ROOT
+from .formats import require
+from .runtime import diagnostic, python_tag, settings_module
+from .sandbox import call, local, read
+
+
+def django_root(root):
+    options = [p.parent for p in root.rglob("manage.py") if settings_module(p.parent)]
+    return min(options, key=lambda p: (len(p.parts), str(p))) if options else None
+
+
+def django_deps(root, *, runtime=False, version=None):
+    spec = tomllib.loads(read(root / "pyproject.toml"))
+    proj = spec.get("project", {})
+    lines = list(proj.get("dependencies", []))
+    if not lines:
+        from .restoration import poetry
+
+        lines = poetry(root)
+    if lines:
+        lines.extend(spec.get("build-system", {}).get("requires", []))
+        for table in [
+            proj.get("optional-dependencies", {}),
+            spec.get("dependency-groups", {}),
+        ]:
+            for key in (
+                ["test", "tests", "testing"]
+                if runtime
+                else ["test", "tests", "testing", "e2e"]
+            ):
+                for v in table.get(key, []):
+                    if not isinstance(v, str):
+                        continue
+                    # A runtime may need project extras, but no static analysis or packaging tools.
+                    if runtime and re.match(
+                        r"(?i)^(?:vdt\.|tox\b|black\b|pylint\b|isort\b|coverage\b|ruff\b|mypy\b|types-|django-stubs\b)",
+                        v,
+                    ):
+                        continue
+                    lines.append(v)
+    else:
+        visited = set()
+
+        def include(p):
+            p = p.resolve()
+            require(
+                p.is_relative_to(root.resolve()) and p.is_file(), "依赖引用超出快照"
+            )
+            if p in visited:
+                return
+            visited.add(p)
+            for value in read(p).splitlines():
+                v = value.split("#", 1)[0].strip()
+                if re.fullmatch(
+                    r"(?:-i|--index-url)\s+https://(?:pypi\.python\.org|pypi\.org)/simple/?",
+                    v,
+                ):
+                    continue
+                if v.startswith("-r "):
+                    include(p.parent / v[3:].strip())
+                elif v:
+                    lines.append(v)
+
+        for p in [root / "requirements.txt", root / "requirements-dev.txt"]:
+            if p.is_file() and (not runtime or p.name == "requirements.txt"):
+                include(p)
+    require(lines, "未找到静态依赖声明")
+    if runtime:
+        # The isolated server uses Django runserver. Production WSGI process
+        # managers are not a substitute for runtime application dependencies.
+        managers = {"uwsgi", "gunicorn", "waitress"}
+        if not any(
+            re.search(
+                r"(?m)^\s*(?:import|from)\s+(?:gunicorn|uwsgi|waitress)\b", read(f)
+            )
+            for f in root.rglob("*.py")
+        ):
+            lines = [x for x in lines if Requirement(x).name.lower() not in managers]
+        lines = [
+            x
+            for x in lines
+            if Requirement(x).name.lower()
+            not in {
+                "coverage",
+                "pytest-cov",
+                "flake8",
+                "black",
+                "mypy",
+                "ruff",
+                "isort",
+            }
+        ]
+        # Some legacy build and test plugins import pkg_resources at runtime.
+        requirements = [Requirement(x) for x in lines]
+        if any(
+            x.name == "setuptools" and x.specifier.contains("80.9.0")
+            for x in requirements
+        ):
+            lines.append("setuptools<81")
+        versions = re.findall(
+            r"(?im)^\s*django\d+:\s*(django[><=][^\s]+)", read(root / "tox.ini")
+        )
+        if versions:
+            lines.append(version or versions[-1])
+    lines.extend(["pytest", "pytest-django"])
+    for line in lines:
+        require(
+            "\n" not in line
+            and "\r" not in line
+            and not Requirement(line).url
+            and not line.rstrip().endswith("\\"),
+            "不支持动态依赖或自定义源",
+        )
+    return ("\n".join(dict.fromkeys(lines)) + "\n").encode()
+
+
+def framework_image(root, stack, record, *, runtime=False, version=None, tools=True):
+    recipe = (ROOT / "scripts" / "fusion-runner" / ("Dockerfile." + stack)).read_bytes()
+    files = {"Dockerfile": recipe}
+    manifest = b""
+    if stack == "django":
+        manifest = django_deps(root, runtime=runtime, version=version)
+        files["requirements.txt"] = manifest
+        version_tag = python_tag(root)
+        if version_tag != "3.12":
+            from .sandbox import obtain
+
+            tag = "python:" + version_tag + "-slim"
+            image_id, base = obtain(tag, ["mirror.gcr.io/library/" + tag])
+            recipe = (
+                "FROM " + base + "\n# " + image_id + "\n"
+            ).encode() + recipe.split(b"\n", 1)[1]
+            files["Dockerfile"] = recipe
+        record.append(
+            dict(
+                stack=stack,
+                source="resolution",
+                python=version_tag,
+                profile="runtime" if runtime else "full",
+                manifest_sha256=hashlib.sha256(manifest).hexdigest(),
+                selected=[Requirement(v).name for v in manifest.decode().splitlines()],
+            )
+        )
+    if stack == "django" and re.search(rb"(?im)^playwright(?:[ =>~<]|$)", manifest):
+        recipe = recipe.replace(
+            b"USER 65534:65534",
+            b"ENV PLAYWRIGHT_BROWSERS_PATH=/opt/browsers\nRUN apt-get -o Acquire::Retries=2 update && apt-get install -y --no-install-recommends libatomic1 && python -m playwright install --with-deps --only-shell chromium\nUSER 65534:65534",
+        )
+        files["Dockerfile"] = recipe
+    if stack == "django" and (root / "uv.lock").is_file():
+        from .locked_python import extend
+
+        arch = call(
+            "image",
+            "inspect",
+            "--format",
+            "{{.Architecture}}",
+            recipe.splitlines()[0].decode().split()[1],
+            check=False,
+        )
+        if not arch:
+            arch = call("version", "--format", "{{.Server.Arch}}")
+        required = {
+            "python-magic": "libmagic1",
+            "scikit-learn": "libgomp1",
+            "python-gnupg": "gnupg",
+            "pillow": "libjpeg62-turbo",
+        }
+        libs = sorted(
+            {
+                required[Requirement(v).name]
+                for v in manifest.decode().splitlines()
+                if Requirement(v).name in required
+            }
+        )
+        if libs:
+            files["Dockerfile"] = recipe.replace(
+                b"libpq5 libcurl4 ca-certificates",
+                b"libpq5 libcurl4 ca-certificates " + " ".join(libs).encode(),
+            )
+            record.append(dict(stack=stack, source="shared-libraries", packages=libs))
+        extend(files, root, version_tag, arch, record)
+        recipe = files["Dockerfile"]
+    if stack == "django":
+        from .configuration import system_packages
+
+        packages = system_packages(root) if tools else []
+        if packages:
+            # Keep Python wheels cached independently from the system utilities.
+            recipe = recipe.replace(
+                b"USER 65534:65534",
+                (
+                    'RUN for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do if test -f "$f"; then sed -i \'s|http://deb.debian.org|https://deb.debian.org|g\' "$f"; fi; done && apt-get -o Acquire::Retries=3 update && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends '
+                    + " ".join(packages)
+                    + " && rm -rf /var/lib/apt/lists/*\nUSER 65534:65534"
+                ).encode(),
+            )
+            files["Dockerfile"] = recipe
+            record.append(dict(stack=stack, source="declared-tools", packages=packages))
+    key = hashlib.sha256(
+        recipe + manifest + files.get("constraints.txt", b"")
+    ).hexdigest()
+    tag = "yz-deps:" + stack + "-" + key[:12]
+    image = local(tag)
+    origin = "cached"
+    if not image:
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, data in files.items():
+                (Path(tmp) / name).write_bytes(data)
+            try:
+                build = subprocess.run(
+                    [
+                        "docker",
+                        "build",
+                        "--progress=plain",
+                        "--pull=false",
+                        "-t",
+                        tag,
+                        tmp,
+                    ],
+                    capture_output=True,
+                    timeout=1500 if "constraints.txt" in files else 480,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError("框架依赖构建超时") from exc
+            if build.returncode:
+                reason = diagnostic(build.stderr)
+                record.append(
+                    dict(
+                        stack=stack,
+                        source="blocked",
+                        manifest=key,
+                        exit=build.returncode,
+                        reason=reason,
+                        diagnostic_sha256=hashlib.sha256(build.stderr).hexdigest(),
+                    )
+                )
+                if stack == "django" and packages:
+                    record.append(
+                        dict(
+                            stack=stack,
+                            source="omitted-tools",
+                            packages=packages,
+                            reason=reason,
+                        )
+                    )
+                    return framework_image(
+                        root,
+                        stack,
+                        record,
+                        runtime=runtime,
+                        version=version,
+                        tools=False,
+                    )
+                raise ValueError("框架构建未完成 " + reason)
+            image = local(tag)
+            require(image, "框架环境构建失败")
+        origin = "built"
+    record.append(
+        dict(stack=stack, manifest=key, image=image, source=origin, files=list(files))
+    )
+    return image
+
+
+def stage_static(sb):
+    """Transfer only new browser assets from an offline build to the ephemeral service.
+    No checkout, manifest, application source or original static file is overwritten.
+    """
+    from ..verifyagent.source_runner import workspace, docker
+
+    record = sb.info["static_builds"] = []
+    for runner, rel in sb.project.get("workdirs", {}).items():
+        if not runner.startswith("npm-build"):
+            continue
+        root = sb.root / rel
+        image = sb.project["runners"].get(runner)
+        if image and (root / "angular.json").is_file():
+            from .assets import angular_bundle, frontend_assets
+
+            try:
+                bundle = angular_bundle(sb.root, rel)
+                if bundle:
+                    frontend_assets(sb, rel, image, bundle)
+                    continue
+            except (TypeError, ValueError, AttributeError, KeyError, OSError):
+                sb.issues.append("未能解析前端交付声明 " + rel)
+                continue
+        lock = next(
+            (
+                v
+                for v in ("package-lock.json", "pnpm-lock.yaml")
+                if (root / v).is_file()
+            ),
+            None,
+        )
+        if (
+            not image
+            or not lock
+            or not (rel == "." or any(p.is_dir() for p in root.rglob("static")))
+        ):
+            continue
+        row = dict(workdir=rel, image=image, files=[], state="blocked")
+        record.append(row)
+        try:
+            with workspace(
+                sb.root, image, compile_tools=True, node_compile=True
+            ) as handle:
+                args = ("exec", "-w", "/tmp/project/" + rel, handle)
+                cmd = (
+                    ["pnpm", "--config.verify-deps-before-run=false", "run", "build"]
+                    if lock == "pnpm-lock.yaml"
+                    else ["npm", "--offline", "run", "build"]
+                )
+                row["command"] = cmd
+                result = docker(
+                    *args,
+                    "sh",
+                    "-ec",
+                    'cmp "/deps/$1" "$1"; shift; cp -R /deps/node_modules .; exec "$@"',
+                    "run",
+                    lock,
+                    *cmd,
+                    capture=True,
+                    timeout=180,
+                    check=False,
+                )
+                row.update(
+                    exit_code=result.returncode,
+                    output_sha256=hashlib.sha256(result.stdout).hexdigest(),
+                )
+                require(not result.returncode, "离线资源构建失败")
+                paths = docker(
+                    *args,
+                    "find",
+                    ".",
+                    "-name",
+                    "node_modules",
+                    "-prune",
+                    "-o",
+                    "-type",
+                    "f",
+                    "-print0",
+                    capture=True,
+                ).stdout
+                for raw in sorted(paths.split(b"\0")):
+                    path = Path(raw.decode())
+                    if "static" not in path.parts or path.suffix.lower() not in {
+                        ".js",
+                        ".css",
+                        ".mjs",
+                        ".woff",
+                        ".woff2",
+                        ".png",
+                        ".webp",
+                        ".jpg",
+                        ".svg",
+                    }:
+                        continue
+                    dest = root / path
+                    if (
+                        dest.exists()
+                        or dest.is_symlink()
+                        or not dest.resolve().is_relative_to(root.resolve())
+                    ):
+                        continue
+                    data = docker(*args, "cat", "--", str(path), capture=True).stdout
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with dest.open("xb") as f:
+                        f.write(data)
+                    row["files"].append(
+                        dict(
+                            path=dest.relative_to(sb.root).as_posix(),
+                            sha256=hashlib.sha256(data).hexdigest(),
+                        )
+                    )
+                row["state"] = "ready"
+        except (ValueError, OSError) as exc:
+            row["error"] = type(exc).__name__
+            sb.issues.append("静态资源未完整交付 " + rel)
+
+
+def serve_django(sb, app):
+    stage_static(sb)
+    module = (None, settings_module(app))
+    require(module[1], "无法绑定静态 Django 设置模块")
+    rel = app.relative_to(sb.root).as_posix()
+    require(re.fullmatch(r"[\w./-]+", rel), "管理命令路径不合法")
+    deps = sb.info["dependencies"]
+    versions = re.findall(
+        r"(?im)^\s*django\d+:\s*(django[><=][^\s]+)", read(sb.root / "tox.ini")
+    )
+    attempts = sb.info["attempts"] = []
+    options = [
+        (True, None),
+        (False, None),
+        *((True, v) for v in reversed(versions[:-1])),
+    ]
+
+    # Prefer an already provisioned image when an offline dependency set is present.
+    def cached(pair):
+        runtime, version = pair
+        try:
+            deps = django_deps(sb.root, runtime=runtime, version=version)
+            recipe = (ROOT / "scripts/fusion-runner/Dockerfile.django").read_bytes()
+            if re.search(rb"(?im)^playwright(?:[ =>~<]|$)", deps):
+                return True  # Attempt the declared browser group before falling back.
+            return bool(
+                local(
+                    "yz-deps:django-" + hashlib.sha256(recipe + deps).hexdigest()[:12]
+                )
+            )
+        except ValueError:
+            return False
+
+    for runtime, version in sorted(options, key=lambda p: not cached(p)):
+        attempt = dict(
+            dependencies="runtime" if runtime else "full",
+            version=version or (versions[-1] if versions and runtime else "declared"),
+        )
+        attempts.append(attempt)
+        try:
+            image = framework_image(
+                sb.root, "django", deps, runtime=runtime, version=version
+            )
+            if any(x.get("source") == "omitted-tools" for x in deps):
+                sb.issues.append("系统工具安装失败，保留可执行的框架检查")
+            attempt["image"] = image
+            if any(a.get("image") == image for a in attempts[:-1]):
+                attempt["result"] = "already attempted"
+                continue
+            attempt["settings"] = module[1]
+            if runtime:
+                try:
+                    full = django_deps(sb.root)
+                    selected = django_deps(sb.root, runtime=True, version=version)
+                    attempt["omitted"] = sorted(
+                        set(Requirement(v).name for v in full.decode().splitlines())
+                        - set(
+                            Requirement(v).name for v in selected.decode().splitlines()
+                        )
+                    )
+                except ValueError:
+                    attempt["full_unresolved"] = True
+            launch(sb, image, rel, module)
+            attempt["result"] = "ready"
+            return
+        except ValueError as exc:
+            attempt.update(
+                result="blocked", reason=str(exc)[:180], diagnostics=sb.diagnostics()
+            )
+            from ..verifyagent.projects import MANAGED_ORIGINS
+
+            MANAGED_ORIGINS.discard(sb.origin)
+            for k, ident in reversed(list(sb.services.items())):
+                require(call("rm", "-fv", ident, check=False), "无法释放失败的服务")
+                del sb.services[k]
+            while len(sb.networks) > 1:
+                require(
+                    call("network", "rm", sb.networks[-1], check=False),
+                    "无法清理备用网络",
+                )
+                sb.networks.pop()
+            sb.info["services"].clear()
+            sb.sessions.clear()
+    raise ValueError("框架运行环境不可用，见环境尝试记录")
+
+
+def launch(sb, image, rel, module):
+    runners = sb.project["runners"]
+    for k in ["undetected", "pytest"]:
+        runners.pop(k, None)
+    if "wheel" in runners:
+        runners["wheel"] = image
+    runners["django-test"] = image
+    sb.project["workdirs"]["django-test"] = rel
+    sb.project["django_settings"] = module[1]
+    project = sb.project
+    docs = [
+        *(sb.root / ".github/workflows").glob("*.y*ml"),
+        *sb.root.glob("README*"),
+        sb.root / "tox.ini",
+    ]
+    basis = next(
+        (p for p in docs if re.search(r"\bmanage\.py\s+test\b", read(p))), None
+    )
+    if basis and rel == ".":
+        project["django_command"] = basis.relative_to(sb.root).as_posix()
+    from .configuration import django_variables
+
+    bindings = django_variables(sb.root / rel, module[1])
+    data = {"secret": sb.secret, "hosts": "127.0.0.1,localhost"}
+    if "redis" in bindings.values():
+        try:
+            sb.infrastructure("redis", ("redis", "7.4-alpine"))
+            data["redis"] = "redis://redis:6379/0"
+        except ValueError:
+            sb.issues.append("缓存服务未准备好")
+    sb.info["bindings"] = [
+        dict(variable=k, kind=v) for k, v in bindings.items() if v in data
+    ]
+    project["django_bindings"] = bindings
+    env = dict(
+        PYTHONPATH="/tmp/project:/tmp/project/src",
+        ALLOWED_HOSTS="127.0.0.1,localhost",
+        SECRET_KEY=sb.secret,
+        DJANGO_SETTINGS_MODULE=module[1],
+    )
+    env.update({k: data[v] for k, v in bindings.items() if v in data})
+    runner = ROOT / "scripts/fusion-runner/prepare_django.py"
+    ident = sb.start(
+        "application",
+        image,
+        [
+            "-ec",
+            'cp -R /source /tmp/project; cd "/tmp/project/$1"; python /runner.py; exec python manage.py runserver --noreload 0.0.0.0:8000',
+            "runner",
+            rel,
+        ],
+        env,
+        source=True,
+        entry="/bin/sh",
+        extras=["--mount", f"type=bind,source={runner},target=/runner.py,readonly"],
+    )
+    sb.primary = ("application", 8000)
+    sb.info["services"][-1].update(entry=rel + "/manage.py runserver", port=8000)
+    sb.gateway()
+    data = call("exec", ident, "cat", "/tmp/.fixtures")
+    import json
+
+    state = json.loads(data)
+    sb.project["runtime_directories"] = state.get("directories", [])
+    sessions = state.pop("sessions")
+    for name, pair in sessions.items():
+        if (
+            re.fullmatch(r"admin|owner|staff|user|member\d+|group\d+", name)
+            and len(pair) == 2
+            and all(isinstance(x, str) and re.fullmatch(r"[\w.:=-]+", x) for x in pair)
+        ):
+            sb.sessions[name] = pair
+    require(
+        len({pair[1] for pair in sb.sessions.values()}) == len(sb.sessions),
+        "测试身份未隔离",
+    )
+    sb.headers = {}
+    for actor, row in state.pop("csrf", {}).items():
+        if actor not in sb.sessions or not isinstance(row, list) or len(row) != 3:
+            continue
+        cookie, value, token = row
+        if not (
+            re.fullmatch(r"[\w.-]+", cookie)
+            and re.fullmatch("[A-Za-z0-9]{32}", value)
+            and re.fullmatch("[A-Za-z0-9]{64}", token)
+        ):
+            continue
+        session_id, session = sb.sessions[actor]
+        if session_id != cookie:
+            sb.sessions[actor] = {session_id: session, cookie: value}
+            sb.headers[actor] = {"X-CSRFToken": token}
+    sb.info["state"] = dict(framework="django", roles=list(sb.sessions), **state)
+    sb.issues.extend("测试身份准备失败 " + x for x in state["issues"])
+
+
+def php_entry(root):
+    """Do not expose the checkout when the front controller is in a public directory."""
+    main = read(root / "index.php")
+    redirects = re.findall(
+        r"""(?i)\bheader\s*\(\s*['"]location:\s*/?([A-Za-z0-9_-]+)/['"]""", main
+    )
+    if len(redirects) == 1 and (root / redirects[0] / "index.php").is_file():
+        return redirects[0]
+    if (root / "index.php").is_file():
+        return "."
+    dirs = [
+        p
+        for p in ("public", "web", "www", "htdocs", "webroot")
+        if (root / p / "index.php").is_file()
+    ]
+    return dirs[0] if len(dirs) == 1 and (root / "composer.json").is_file() else None
+
+
+def php_dependencies(root):
+    """A platform-only composer.json needs PHP extensions, not a vendor tree."""
+    if (root / "vendor/autoload.php").is_file():
+        return "bundled"
+    if not (root / "composer.json").is_file():
+        return "standalone"
+    spec = json.loads(read(root / "composer.json"))
+    require(
+        isinstance(spec, dict) and isinstance(spec.get("require", {}), dict),
+        "Composer 声明异常",
+    )
+    libs = [
+        k
+        for k in spec.get("require", {})
+        if not re.fullmatch(r"php(?:-\w+)?|(?:ext|lib)-[\w-]+", k)
+    ]
+    require(
+        not libs
+        and not spec.get("autoload")
+        and not any(
+            re.search(
+                r"""(?:require|include)(?:_once)?\b[^\n;]*vendor/autoload\.php""",
+                read(f),
+            )
+            for f in root.rglob("*.php")
+            if not {"test", "tests", "docs", "vendor"} & set(f.relative_to(root).parts)
+        ),
+        "未准备 Composer 应用依赖",
+    )
+    return "platform"
+
+
+def php_suites(root):
+    explicit = sorted((root / "tests").glob("*.sqlite.xml"))
+    candidates = explicit or [
+        next(
+            (
+                root / n
+                for n in ("phpunit.xml", "phpunit.xml.dist", "phpunit.dist.xml")
+                if (root / n).is_file()
+            ),
+            None,
+        )
+    ]
+    result = {}
+    for path in candidates:
+        if (
+            not path
+            or not re.fullmatch(r"[\w.-]+", path.name)
+            or "<phpunit" not in read(path)
+        ):
+            continue
+        key = "phpunit-" + hashlib.sha256(path.name.encode()).hexdigest()[:12]
+        result[key] = path.relative_to(root).as_posix()
+    return result
+
+
+def serve_php(sb):
+    from . import composer
+
+    vendor = ""
+    install = ""
+    template = ""
+    destination = ""
+    project = sb.root
+    if (
+        (project / "composer.lock").is_file()
+        and (project / "composer.json").is_file()
+        and not (project / "vendor/autoload.php").is_file()
+    ):
+        image, vendor = composer.replay(project, sb.info["dependencies"])
+        install = composer.MOUNT
+    else:
+        image = framework_image(sb.root, "php", sb.info["dependencies"])
+    entry = php_entry(sb.root)
+    require(entry is not None, "缺少唯一 PHP 公开入口")
+    suites = php_suites(sb.root)
+    if suites and vendor:
+        sb.issues.append("隔离环境仅还原 Composer 运行时依赖，未安装开发套件")
+        suites = {}
+    if suites:
+        sb.project["runners"].pop("undetected", None)
+        sb.project["php_suites"] = suites
+        sb.project["runners"].update(dict.fromkeys(suites, image))
+    configs = []
+    for path in sb.root.glob("*-sample.php"):
+        if re.fullmatch(r"[\w-]+-sample.php", path.name):
+            text = read(path)
+            for key in ("DB_HOST", "DB_NAME", "DB_USER", "DB_PASSWORD"):
+                if not re.search(r"define\(\s*['\"]" + key + r"['\"]\s*,", text):
+                    break
+            else:
+                configs.append(path)
+    require(len(configs) <= 1, "存在多个数据库配置模板")
+    extras = []
+    if configs:
+        sample = configs[0]
+        name = sample.name.replace("-sample.php", ".php")
+        require(not (sb.root / name).exists(), "已有数据库配置，未替换")
+        sb.infrastructure("database", ("mariadb", "10.6"))
+        text = read(sample)
+        for key, v in {
+            "DB_HOST": "database",
+            "DB_NAME": "test",
+            "DB_USER": "runner",
+            "DB_PASSWORD": sb.secret,
+        }.items():
+            text, count = re.subn(
+                r"""(define\(\s*['"]""" + key + r"""['"]\s*,\s*)['"][^'"]*['"]""",
+                r"\1'" + v + "'",
+                text,
+            )
+            require(count == 1, "无法绑定数据库参数")
+        temp = sb.root.parent / name
+        temp.write_text(text)
+        # Ephemeral environment config only, outside the source snapshot.
+        extras = ["--mount", f"type=bind,source={temp},target=/config,readonly"]
+    else:
+        name = ""
+        if not vendor:
+            sb.info["dependencies"].append(
+                dict(stack="php", source=php_dependencies(sb.root))
+            )
+        binding = composer.sample_copy(sb.root)
+        if binding:
+            template, destination = binding["source"], binding["destination"]
+            sb.info["configuration_template"] = binding
+    sb.start(
+        "application",
+        image,
+        [
+            "-ec",
+            "cp -R /source /tmp/project; cd /tmp/project; "
+            'if [ -n "$1" ]; then cp /config "$1"; fi; '
+            'if [ -n "$4" ]; then test ! -e "$5"; cp -- "$4" "$5"; fi; '
+            + install
+            + 'mkdir -m700 /tmp/runner-sessions; exec php -d session.save_path=/tmp/runner-sessions -S 0.0.0.0:8080 -t "./$2"',
+            "runner",
+            name,
+            entry,
+            vendor,
+            template,
+            destination,
+        ],
+        source=True,
+        entry="/bin/sh",
+        extras=extras,
+    )
+    sb.primary = ("application", 8080)
+    sb.info["services"][-1].update(entry=str(Path(entry) / "index.php"), port=8080)
+    sb.gateway()
+    state = dict(framework="php", roles=[], paths=[])
+    sb.info["state"] = state
+    if configs:
+        import httpx
+
+        from .web_discovery import Installer
+
+        with httpx.Client(
+            base_url=sb.origin, trust_env=False, follow_redirects=False, timeout=30
+        ) as client:
+            Installer.setup(sb, state, client)
