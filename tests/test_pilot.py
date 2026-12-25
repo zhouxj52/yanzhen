@@ -38,13 +38,21 @@ class Decisions:
 
 
 async def site(
-    decisions, broken=False, source=True, api=False, delayed=False, signin=False
+    decisions,
+    broken=False,
+    source=True,
+    api=False,
+    delayed=False,
+    signin=False,
+    refuse=False,
 ):
     values = []
     app = web.Application()
 
     async def home(req):
         if req.method == "POST":
+            if refuse:
+                raise web.HTTPUnprocessableEntity()
             assert req.cookies["identity"] == "private_cookie_A"
             values.append((await req.post())["title"])
             raise web.HTTPSeeOther("/")
@@ -348,3 +356,35 @@ def test_missing_identity_retains_obstacle_without_synthetic_login():
     assert not records and not decisions.calls
     assert j["batches"][0]["stop"] == "identity_required"
     assert j["batches"][0]["obstacle"]["view"]["identity_prompt"] is True
+
+
+def test_failed_write_is_not_a_query_target():
+    j, values = asyncio.run(site(Decisions([("create", "")]), refuse=True))
+    first, second = j["steps"]
+    assert first["http"] == 422 and first["status"] == "blocked"
+    assert first["write_unconfirmed"] and first["marker"] and not values
+    assert all(c.get("slot") != "R1" for c in second["choices"])
+    assert "R1" not in second["before"]["counts"]
+    assert not any(c["kind"] == "create" for c in second["choices"])
+
+
+def test_batch_timeout_with_unknown_call(monkeypatch):
+    class Interrupted(Decisions):
+        async def complete(self, task, data, schema):
+            self.calls.append({"underlying_call": {"outcome": "unknown"}})
+            raise asyncio.CancelledError()
+
+    original = pilot.Explorer.explore
+
+    async def deadline(self, group, journal):
+        try:
+            return await original(self, group, journal)
+        except asyncio.CancelledError as exc:
+            raise TimeoutError from exc
+
+    monkeypatch.setattr(pilot.Explorer, "explore", deadline)
+    monkeypatch.setattr(pilot, "chunks", lambda groups: [list(groups)] * 2)
+    j, values = asyncio.run(site(Interrupted([])))
+    assert not values and len(j["batches"]) == 1
+    assert j["batches"][0]["stop"] == "model_unknown"
+    assert len(j["steps"]) == 1 and j["steps"][0]["status"] == "blocked"

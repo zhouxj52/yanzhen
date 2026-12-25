@@ -716,6 +716,9 @@ class Explorer:
                             "path": act.get("path", after["path"]),
                             "count": count,
                         }
+            except asyncio.CancelledError:
+                row.update(status="blocked", reason="操作中断，未确认终态")
+                raise
             except Exception as exc:  # noqa: BLE001 - isolate a tool failure, keep its receipt
                 reason = type(exc).__name__
                 if (
@@ -734,6 +737,11 @@ class Explorer:
                     if leaf.get("outcome") == "unknown":
                         return "model_unknown"
             finally:
+                # Keep the attempted marker in the journal but do not offer an
+                # unconfirmed object as a future query or readback target.
+                if row.get("marker") and row["status"] != "executed":
+                    self.markers.pop(row["action"]["slot"], None)
+                    row["write_unconfirmed"] = True
                 row.update(duration_ms=round((time.monotonic() - started) * 1000))
                 self.save()
             history.append(
@@ -771,11 +779,16 @@ class Explorer:
             for group in chunks(goals(self.discovery, self.policy)):
                 batch = {"goals": [x["id"] for x in group], "stop": "pending"}
                 j["batches"].append(batch)
+                prior_calls = len(self.model.calls)
                 try:
                     async with asyncio.timeout(900):
                         batch["stop"] = await self.explore(group, j)
                 except Exception as exc:  # noqa: BLE001 - do not drop independent batches
                     batch.update(stop="interrupted", error=type(exc).__name__)
+                    if len(self.model.calls) > prior_calls:
+                        leaf = self.model.calls[-1].get("underlying_call") or {}
+                        if leaf.get("outcome") == "unknown":
+                            batch["stop"] = "model_unknown"
                 if batch["stop"] == "model_unknown":
                     break
         finally:
