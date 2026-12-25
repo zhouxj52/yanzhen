@@ -583,6 +583,44 @@ function routeSummary(ledgers) {
         ).join("\n")) + '</pre></details>').join("") + '</details>';
   }).join("");
 }
+function recoveryPanel(s) {
+  const env=s.automation?.environment, attempts=env?.recovery || [];
+  const cmd=s.automation?.command, result=s.command_result;
+  const methods={declared_config:"部署模板",ci_sqlite:"CI 测试配置",source_wheel:"离线构建依赖",staged_node:"发布清单",workspace_node:"工作区服务",wizard:"首次安装",listen:"监听端口",entry:"服务入口"};
+  const states={planning:"模型研判中",unavailable:"选择无效或无响应",selected:"执行中",declined:"未采用",ready:"入口有响应",verified:"身份已核对",blocked:"未就绪"};
+  const labels={baseline:"初始集合",create:"创建记录",find:"按标记查询",miss:"无匹配对照",list:"重新读取集合"};
+  const trialStatus={pass:"两轮一致",review:"结果有差异",blocked:"证据不足"};
+  let html="";
+  const publication=s.automation?.publication, run=s.publication_result;
+  if(publication?.contract){
+    const selected=publication.selection;
+    const option=publication.options[selected.choice-1];
+    const phase={before:"发布前",after:"发布后",repeat:"新会话复读"};
+    const status={pass:"两次读回一致",review:"结果有差异",blocked:"证据不足"};
+    html+=card("发布与匿名订阅",'<div class="basis"><b>'+esc(selected.title)+'</b><p>'+esc(option.basis.path+" · "+option.basis.line+" · "+option.basis.quote)+'</p><p>'+
+      esc(option.actor+" → 匿名读者 · "+(status[run?.verdict]||"等待执行"))+'</p>'+
+      (run?.reads||[]).map(r=>'<p>'+esc([phase[r.phase],r.kind.toUpperCase(),"HTTP "+r.http,"新标题 "+(r.matched??"—"),"无匹配对照 "+(r.negative??"—")].join(" · "))+'</p>').join("")+
+      details("模型选择与订阅回执",{selected,option,run})+'</div>');
+  }
+  if(attempts.length || env?.ready?.partial) {
+    html+=card("环境恢复",'<div class="basis">'+
+      (env.ready?.partial?'<p>首页异常，仅确认 '+esc(env.ready.probe)+' 可响应</p>':'')+
+      attempts.map(t=>{
+        const opt=t.options?.[(t.selection?.choice||0)-1];
+        return '<details><summary>'+esc([methods[opt?.kind]||"恢复评估",states[t.state]||t.state,t.response?.status && "HTTP "+t.response.status].filter(Boolean).join(" · "))+
+          '</summary><p>'+esc(t.selection?.purpose || t.error || "")+'</p>'+details("失败现场、候选配置与回执",t)+'</details>';
+      }).join("")+'</div>');
+  }
+  if (cmd) {
+    const name=cmd.selection?.title||"命令行用例";
+    html+=card("命令行业务验证", '<div class="basis"><p>'+esc(name)+' · '+esc(result?(s.status==="running"?"执行中":trialStatus[result.verdict]):cmd.contract?"待执行":"未绑定")+'</p>'+
+      '<p class="muted">独立记录，不能据此判定整个项目可交付。</p>'+
+      details("需求原文与冻结步骤",cmd)+
+      (result?.trials||[]).map((t,i)=>'<details><summary>第 '+(i+1)+' 轮 · '+t.records.length+' 步</summary>'+
+        t.records.map(r=>details([labels[r.op],r.status==="running"?"执行中":r.exit===0?"进程正常":"进程异常",r.observation?.count!=null?"匹配 "+r.observation.count+" 条":"",r.duration_ms!=null?seconds(r.duration_ms):""].filter(Boolean).join(" · "),r)).join("")+'</details>').join("")+'</div>');
+  }
+  return html;
+}
 function explorationPanel(s) {
   const j=s.pilot;
   if (!j) return "";
@@ -596,7 +634,7 @@ function explorationPanel(s) {
     steps.map((r,i)=>'<details><summary>'+esc([i+1,r.actor,labels[r.action?.kind],r.action?.label || r.action?.field || r.action?.actor,status[r.status]].filter(Boolean).join(" · "))+
     '</summary><p>'+esc(r.move?.purpose || r.reason || "")+'</p>'+
     details("依据、候选操作与前后状态",r)+'</details>').join("")+
-    details("分组与停止原因",j.batches)+details("同一对象读回",reads)+details("检索对照",j.contrasts || [])+'</div>');
+    details("分组与停止原因",j.batches)+details("同一对象读回",reads)+details("检索对照",j.contrasts || [])+(j.replays?.length?details("独立会话复读 · "+j.replays.filter(r=>r.state==="reobserved").length+" / "+j.replays.length+" 一致",j.replays):"")+'</div>');
 }
 function provenance(s) {
   const a = s.automation,
@@ -733,6 +771,7 @@ function flow(s, checks) {
     : "";
   return (
     results +
+    recoveryPanel(s) +
     explorationPanel(s) +
     provenance(s) +
     (actions ? card("业务操作", actions) : "") +
@@ -832,6 +871,7 @@ function findings(s, checks) {
 }
 function evidence(s, checks) {
   return (
+    recoveryPanel(s) +
     explorationPanel(s) +
     provenance(s) +
     card(

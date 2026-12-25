@@ -329,11 +329,12 @@ class Job:
             from . import blueprints
 
             from . import recovery
+
             def progress():
                 self.state["model"] = self.flow_model.usage()
                 save(self.state)
 
-            async def read_basis():
+            async def inventory():
                 # The input is the immutable intake snapshot, never the build workspace.
                 self.scope = await self.thread(
                     Scope, folder(self.project["id"]) / "source"
@@ -347,10 +348,13 @@ class Job:
                 except Exception as exc:
                     self.gap("api-contracts", type(exc).__name__, kind="coverage")
 
-
                 progress()
+
+            async def read_basis():
                 try:
-                    await exploration.interpret(self.scope, self.flow_model, progress, executable=ready)
+                    await exploration.interpret(
+                        self.scope, self.flow_model, progress, executable=ready
+                    )
                 except Exception as exc:
                     self.gap("reading", type(exc).__name__, kind="generation")
                 finally:
@@ -364,32 +368,59 @@ class Job:
                         for b in discovery.get("reading", [])
                         if b["state"] != "read" or b.get("rejected")
                     ]
-                if ready or any(i["required"] for i in discovery.get("obligations", [])):
+                if ready or any(
+                    i["required"] for i in discovery.get("obligations", [])
+                ):
                     await blueprints.plan(self.scope, self.flow_model, progress)
                 else:
-                    discovery["draft_status"]="environment_blocked"
+                    discovery["draft_status"] = "environment_blocked"
                 progress()
 
             # Environment failures are independent of the repository's own tests.
             # Only the frozen snapshot (never observations) supplies expected behaviour.
             await self.acquire_host()
+
+            async def environment():
+                try:
+                    await recovery.restore(
+                        self.sandbox, self.flow_model, self.thread, progress
+                    )
+                    await recovery.onboard(self.sandbox, self.flow_model, progress)
+                except Exception as exc:
+                    self.gap("environment", reason(exc), kind="environment")
+                finally:
+                    for issue in self.sandbox.issues:
+                        self.gap("environment", issue, kind="environment")
+                    progress()
+
+            # The inventory only consumes the immutable source; the isolated environment
+            # uses a separate disposable copy. Await both even if one channel fails.
+            async def independent_inventory():
+                try:
+                    await inventory()
+                except Exception as exc:
+                    self.gap("inventory", type(exc).__name__, kind="coverage")
+
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(environment())
+                tasks.create_task(independent_inventory())
+            ready = bool(
+                self.sandbox.origin
+                and self.sandbox.origin in MANAGED_ORIGINS
+                and self.sandbox.info.get("ready")
+            )
             try:
-                await recovery.restore(self.sandbox,self.flow_model,self.thread,progress)
-                await recovery.onboard(self.sandbox,self.flow_model,progress)
-            except Exception as exc:
-                self.gap("environment",reason(exc),kind="environment")
-            finally:
-                for issue in self.sandbox.issues:
-                    self.gap("environment",issue,kind="environment")
-                progress()
-            ready = bool(self.sandbox.origin and self.sandbox.origin in MANAGED_ORIGINS and self.sandbox.info.get("ready"))
-            try:
-                await read_basis()
+                if self.scope and "obligations" in self.scope.report:
+                    await read_basis()
             except Exception as exc:
                 self.gap("reading", type(exc).__name__, kind="generation")
                 progress()
             if not ready:
-                self.gap("environment","没有可验证的业务服务，保留原生检查和未绑定要求",kind="environment")
+                self.gap(
+                    "environment",
+                    "没有可验证的业务服务，保留原生检查和未绑定要求",
+                    kind="environment",
+                )
                 return
             if not self.scope:
                 raise ValueError("独立材料清单无法读取")
@@ -495,10 +526,17 @@ class Job:
                 self.gap("conflict", issue["reason"], kind="authority")
             if not self.sandbox.library:
                 from . import command_flow
+
                 try:
                     await command_flow.plan(self, progress)
                 except Exception as exc:
-                    self.gap("command-plan",type(exc).__name__,kind="planning")
+                    self.gap("command-plan", type(exc).__name__, kind="planning")
+                if self.target and self.target.identities:
+                    from . import syndication
+                    try:
+                        await syndication.plan(self, progress)
+                    except Exception as exc:
+                        self.gap("publication-plan", type(exc).__name__, kind="planning")
                 a["mandate"] = exploration.mandate(self.scope.report)
             self.state["model"] = self.flow_model.usage()
             text, catalog = self.scope.finish()
@@ -593,7 +631,7 @@ class Job:
         # Source files and server-side repository paths are not model input.
         if self.auto:
             if not self.target or not self.req.catalog:
-                if self.state["automation"].get("command",{}).get("contract"):
+                if any(self.state["automation"].get(k, {}).get("contract") for k in ("command","publication")):
                     return
                 self.gap(
                     "design",
@@ -739,8 +777,15 @@ class Job:
             plan["automation"] = self.state["automation"]
             plan["batches"] = b.discovery.get("batches", []) if b else []
             plan["feedback_version"] = 3
-            if self.target and self.sandbox and not self.sandbox.library and self.scope and self.sandbox.origin:
+            if (
+                self.target
+                and self.sandbox
+                and not self.sandbox.library
+                and self.scope
+                and self.sandbox.origin
+            ):
                 from .pilot import mandate
+
                 plan["pilot"] = mandate(self.scope.report, self.target)
         self.state.update(plan=plan, digest=digest(plan))
         self.state["design_review"] = []
@@ -912,22 +957,41 @@ class Job:
             save(self.state)
 
     async def business(self):
-        if self.auto and self.state["plan"]["automation"].get("command",{}).get("contract"):
+        if self.auto and self.state["plan"]["automation"].get("command", {}).get(
+            "contract"
+        ):
             from . import command_flow
+
             try:
                 await command_flow.run(self, lambda: save(self.state))
             except Exception as exc:
-                self.gap("command",type(exc).__name__,kind="execution")
+                self.gap("command", type(exc).__name__, kind="execution")
         try:
             await self.frozen_business()
         finally:
+            if (self.auto and not asyncio.current_task().cancelling()
+                and self.state.get("plan",{}).get("automation",{}).get("publication",{}).get("contract")):
+                from . import syndication
+                try:
+                    await syndication.run(self, lambda: save(self.state))
+                except Exception as exc:
+                    self.gap("publication", type(exc).__name__, kind="execution")
             # Keep exploratory writes out of frozen checks and their original readbacks.
-            if self.auto and self.state.get("plan", {}).get("pilot") and not asyncio.current_task().cancelling():
+            if (
+                self.auto
+                and self.state.get("plan", {}).get("pilot")
+                and not asyncio.current_task().cancelling()
+            ):
                 from . import pilot
+
                 try:
                     await pilot.run(self, lambda: save(self.state))
                 except Exception as exc:
-                    self.gap("pilot", type(exc).__name__+" "+failure_frame(exc), kind="planning")
+                    self.gap(
+                        "pilot",
+                        type(exc).__name__ + " " + failure_frame(exc),
+                        kind="planning",
+                    )
 
     async def frozen_business(self):
         if self.auto:
@@ -936,7 +1000,7 @@ class Job:
             except Exception as exc:
                 self.gap("adaptive", type(exc).__name__, kind="planning")
         if not self.bundle or not self.bundle.frozen:
-            if not self.state.get("command_result"):
+            if not self.state.get("command_result") and not self.state.get("plan",{}).get("automation",{}).get("publication",{}).get("contract"):
                 self.gap("business", "缺少可执行且已冻结的标准")
             return
         request = RunInput(

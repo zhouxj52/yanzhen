@@ -82,6 +82,10 @@ _ENGINEERING = re.compile(
 def reading_priority(path, title, raw):
     if FORMAL.search(path) or path.endswith(".feature"):
         return "specified"
+    if (re.search(r"(?i)(?:^|[_/-])(?:test[-_]plan|acceptance[-_]checklist)(?:[_./-]|$)",path)
+        and re.search(r"(?im)^[-*] +\[[ x]\] +(?:expected\b|预期)",raw)
+        and _ACTION.search(raw)):
+        return "behaviour"
     if technical(raw) and not _ENDPOINT.search(raw) and not _USER_ACT.search(raw):
         return "background"
     if (

@@ -2155,6 +2155,8 @@ def verify_pilot(s, p):
                     )
                 )
     check(reads == j["readbacks"], "同一对象读回证据不一致")
+    if policy.get("readback_version")==1:
+        verify_replays(j)
     if policy["version"] >= 2:
         check("contrasts" in j, "缺少探索对照记录")
     if "contrasts" in j:
@@ -2209,7 +2211,389 @@ def verify_pilot(s, p):
         check(contrasts == j["contrasts"], "对照观察不一致")
 
 
+def verify_replays(j):
+    seen = set()
+    edges = []
+    for edge in j["readbacks"]:
+        read_step = j["steps"][edge["read"] - 1]
+        act = read_step["action"]
+        key = (
+            edge["slot"],
+            edge["reader"],
+            read_step["after"]["path"],
+            act.get("field"),
+            act.get("resource"),
+            act["kind"] == "search",
+        )
+        if key not in seen:
+            seen.add(key)
+            edges.append(edge)
+    check([r["edge"] for r in j["replays"]] == edges, "新会话读回目录不符")
+    markers = {r["marker"] for r in j["steps"] if "marker" in r}
+    for r in j["replays"]:
+        edge = r["edge"]
+        slot = edge["slot"]
+        read_step = j["steps"][edge["read"] - 1]
+        act = read_step["action"]
+        channel = "api" if act["kind"] == "read_api" else "browser"
+        check(
+            r["channel"] == channel
+            and r["path"] == read_step["after"]["path"]
+            and re.fullmatch(r"qa-[a-f0-9]{16}", r["control"])
+            and r["control"] not in markers,
+            "读回通道或反例无效",
+        )
+        markers.add(r["control"])
+        if r["state"] == "blocked":
+            check(bool(r.get("error")), "未保留读回受阻原因")
+            continue
+        obs = r["observations"]
+        if channel == "api":
+            check(
+                len(obs) == 1
+                and obs[0]["http"] == 200
+                and re.fullmatch("[a-f0-9]{64}", obs[0]["payload_digest"]),
+                "接口复读失败",
+            )
+            counts = [obs[0]["api_counts"]]
+        else:
+            search = act["kind"] == "search" and act["slot"] == slot
+            check(
+                len(obs) == (4 if search else 1)
+                and all(
+                    x["actor"] == edge["reader"] and x["path"] == r["path"] for x in obs
+                ),
+                "浏览器读回身份或页面不符",
+            )
+            if search:
+                check(
+                    [x["query"] for x in obs[1:]]
+                    == [j["steps"][edge["write"] - 1]["marker"], r["control"], ""],
+                    "查询反例未按原对象复核",
+                )
+            counts = [x["counts"] for x in obs]
+        check(
+            all(
+                set(c) == {slot, "absent"}
+                and all(type(n) is int and n >= 0 for n in c.values())
+                for c in counts
+            ),
+            "缺少反例计数",
+        )
+        expected = [
+            {slot: v, "absent": 0} for v in ([1, 1, 0, 1] if len(counts) == 4 else [1])
+        ]
+        check(
+            r["state"] == ("reobserved" if counts == expected else "review"),
+            "复读结论不符",
+        )
+
+
+def verify_recovery(s, p):
+    a = p.get("automation") or {}
+    env = a.get("environment") or {}
+    history = env.get("recovery", [])
+    calls = s.get("model", {}).get("calls", [])
+    receipts = s.get("design_review", [])
+    cmd = a.get("command")
+    for task, rows in (
+        ("restore_environment", history),
+        ("command_journey", [cmd] if cmd else []),
+    ):
+        check(
+            [r["call"] for r in rows]
+            == [i for i, c in enumerate(calls, 1) if c["task"] == task],
+            "恢复或命令行规划记录不完整",
+        )
+        for row in rows:
+            if "selection" not in row:
+                check(
+                    not row.get("contract")
+                    and row.get("state", "unavailable") == "unavailable",
+                    "缺少选择依据",
+                )
+                continue
+            selection = row["selection"]
+            model_choice(calls, receipts, task, row["call"], selection)
+            i = selection["choice"]
+            check(type(i) is int and 0 <= i <= len(row["options"]), "模型编号越界")
+            if task == "restore_environment":
+                check(
+                    bool(i)
+                    == (row["state"] in ("ready", "verified", "selected", "blocked")),
+                    "恢复方式与选择不符",
+                )
+                if row["state"] == "ready":
+                    check(
+                        row["response"] == env["ready"]
+                        and env["recovered"]
+                        == {
+                            "kind": row["options"][i - 1]["kind"],
+                            "parity": "unverified",
+                        },
+                        "恢复响应与配置不符",
+                    )
+                if row["state"] == "verified":
+                    check(
+                        row["result"] == env["onboarding"]["state"] == "verified",
+                        "缺少身份验证",
+                    )
+    result = s.get("command_result")
+    if not cmd or "contract" not in cmd:
+        check(result is None, "未获授权的命令行结果")
+        return
+    choice = cmd["selection"]["choice"]
+    check(choice > 0, "模型未授权命令行流程")
+    opt = cmd["options"][choice - 1]
+    steps = cmd["selection"]["steps"]
+    oracle = {"baseline": 0, "find": 1, "miss": 0, "list": 1}
+    contract = {
+        "source": p["project"]["source_sha256"],
+        "selection": digest(cmd["selection"]),
+        "binding": digest(opt),
+        "steps": steps,
+        "oracle": oracle,
+        "repetitions": 2,
+    }
+    check(
+        cmd["contract"] == contract
+        and steps[:2] == ["baseline", "create"]
+        and sorted(steps[2:]) == ["find", "list", "miss"]
+        and len(opt["basis"]) == 2
+        and all(
+            x["quote"].strip() and re.fullmatch("[a-f0-9]{64}", x["sha256"])
+            for x in opt["basis"]
+        ),
+        "命令行依据或步骤不完整",
+    )
+    check(
+        result
+        and result["contract"] == digest(contract)
+        and result["parent"] == digest(p)
+        and s["approval"]["approved"]
+        and s["approval"]["digest"] == digest(p),
+        "命令行运行与授权不符",
+    )
+    trials = result["trials"]
+    check(
+        len(trials) <= 2 and len({t["home"] for t in trials}) == len(trials),
+        "复用工作目录",
+    )
+    markers = set()
+    complete = len(trials) == 2
+    matched = True
+    profile = opt["profile"]
+    for trial in trials:
+        marker, absent = trial["marker"], trial["absent"]
+        for m in (marker, absent):
+            check(
+                m not in markers and re.fullmatch("qa[0-9a-f]{20}", m), "重复的测试值"
+            )
+            markers.add(m)
+        value = ("https://example.invalid/" if profile["web"] else "") + marker
+        records = trial["records"]
+        check([r["op"] for r in records] == steps[: len(records)], "操作与计划不同")
+        complete &= len(records) == 5
+        fields = {}
+        for r in records:
+            op = r["op"]
+            args = (
+                profile["write"]
+                if op == "create"
+                else profile["read"]
+                + (profile["search"] if op in ("find", "miss") else [])
+            )
+            check(len(args) == len(r["args"]), "缺少命令参数")
+            for arg, actual in zip(args, r["args"]):
+                check(
+                    re.fullmatch("record[0-9a-f]{12}", actual)
+                    if arg == "{title}"
+                    else actual
+                    == {
+                        "{value}": value,
+                        "{query}": absent if op == "miss" else marker,
+                    }.get(arg, arg),
+                    "命令参数不匹配",
+                )
+            if r["status"] != "completed":
+                complete = False
+                continue
+            check(
+                all(
+                    re.fullmatch("[a-f0-9]{64}", r[k])
+                    for k in ("stdout_sha256", "stderr_sha256")
+                )
+                and type(r["exit"]) is int,
+                "命令行回执不完整",
+            )
+            if r["exit"] != 0:
+                complete = False
+                continue
+            if op == "create":
+                continue
+            obs = r["observation"]
+            if obs["kind"] == "unreadable":
+                complete = False
+                continue
+            if obs["kind"] == "empty":
+                check(
+                    re.fullmatch(
+                        r"(?i)(?:no (?:matching )?[\w -]{1,60} (?:found|yet|available)|no results|nothing found)[.!]?",
+                        obs["text"],
+                    )
+                    and not re.search(
+                        "(?i)error|exception|permission|denied|invalid|access|credentials|warning|fail",
+                        obs["text"],
+                    )
+                    and obs["count"] == 0
+                    and "total" not in obs,
+                    "空结果无效",
+                )
+            else:
+                check(
+                    obs["kind"] == "rows"
+                    and type(obs["count"]) is int
+                    and len(obs["fields"]) == obs["count"] <= obs["total"]
+                    and all(
+                        row and set(row.values()) == {value} for row in obs["fields"]
+                    ),
+                    "读回投影无效",
+                )
+                fields[op] = obs["fields"]
+            ok = obs["count"] == obs.get("total", 0) == oracle[op]
+            if op == "baseline":
+                complete &= ok
+            matched &= ok
+        matched &= fields.get("find") == fields.get("list")
+    check(
+        result["verdict"]
+        == ("blocked" if not complete else "pass" if matched else "review"),
+        "命令行判定与读回冲突",
+    )
+
+
+def verify_publication(s, p):
+    row = (p.get("automation") or {}).get("publication")
+    result = s.get("publication_result")
+    calls = s.get("model", {}).get("calls", [])
+    indices = [i for i, c in enumerate(calls, 1) if c["task"] == "publication_plan"]
+    if not row:
+        check(not indices and result is None, "发布计划缺失")
+        return
+    check(indices == [row["call"]], "发布规划请求不符")
+    sel = row.get("selection")
+    if sel:
+        model_choice(calls, s["design_review"], "publication_plan", row["call"], sel)
+    if not row.get("contract"):
+        check(result is None, "未获授权的发布结果")
+        return
+    check(
+        sel and type(sel["choice"]) is int and 0 < sel["choice"] <= len(row["options"]),
+        "无有效发布选择",
+    )
+    opt = row["options"][sel["choice"] - 1]
+    ref = opt["basis"]
+    check(
+        ref["quote"].strip()
+        and re.fullmatch("[a-f0-9]{64}", ref["sha256"])
+        and ref["line"] > 0
+        and ref["line"] <= ref["end"],
+        "缺少发布依据",
+    )
+    check(
+        opt["feeds"]
+        and set(opt["feeds"]) <= {"rss", "atom"}
+        and sorted(sel["order"]) == sorted(opt["feeds"])
+        and opt["actor"] != "anonymous",
+        "未覆盖订阅与身份",
+    )
+    contract = {
+        "source": p["project"]["source_sha256"],
+        "binding": digest(opt),
+        "selection": digest(sel),
+        "actor": opt["actor"],
+        "reader": "anonymous",
+        "order": sel["order"],
+        "counts": [0, 1, 1],
+        "negative": [0, 0, 0],
+    }
+    check(
+        row["contract"] == contract
+        and result
+        and result["contract"] == digest(contract)
+        and result["parent"] == digest(p)
+        and s["approval"]["approved"]
+        and s["approval"]["digest"] == digest(p),
+        "发布计划与授权不符",
+    )
+    m, n = result["marker"], result["control"]
+    check(
+        m != n and all(re.fullmatch("qa-[0-9a-f]{20}", v) for v in (m, n)),
+        "对照标记冲突",
+    )
+    expected = [
+        (phase, kind)
+        for phase in ("before", "after", "repeat")
+        for kind in sel["order"]
+    ]
+    rows = result["reads"]
+    check(
+        [(r["phase"], r["kind"]) for r in rows] == expected[: len(rows)],
+        "订阅回执顺序错误",
+    )
+    complete = len(rows) == len(expected)
+    correct = True
+    for r in rows:
+        check(
+            r["actor"] == "anonymous"
+            and r["path"] == opt["feeds"][r["kind"]]
+            and re.fullmatch("[a-f0-9]{64}", r["digest"]),
+            "读回地址或身份不符",
+        )
+        if "matches" not in r:
+            complete = False
+            continue
+        items = r["matches"]
+        hashes = r["title_digests"]
+        check(
+            len(hashes) == r["total"]
+            and all(re.fullmatch("[a-f0-9]{64}", h) for h in hashes)
+            and hashes.count(digest(m)) == r["matched"]
+            and hashes.count(digest(n)) == r["negative"],
+            "订阅标题摘要不符",
+        )
+        check(
+            r["http"] == 200
+            and type(items) is list
+            and set(items) <= {m, n}
+            and r["total"] >= len(items)
+            and r["matched"] == items.count(m)
+            and r["negative"] == items.count(n),
+            "读回计数不符",
+        )
+        if r["phase"] == "before":
+            if items:
+                complete = False
+        elif items != [m]:
+            correct = False
+    w = result.get("write")
+    if w:
+        check(
+            w["actor"] == opt["actor"]
+            and w["path"] == opt["editor"]
+            and len(rows) >= len(sel["order"])
+            and all(r.get("matches") == [] for r in rows[: len(sel["order"])]),
+            "写入回执不符",
+        )
+    received = w and w["state"] == "received" and 200 <= w["http"] < 400
+    check(received or len(rows) <= len(sel["order"]), "没有提交回执")
+    verdict = ("pass" if correct else "review") if complete and received else "blocked"
+    check(result["verdict"] == verdict, "发布结论不符")
+
+
 def verify_inventory(s, p):
+    verify_publication(s,p)
+    verify_recovery(s,p)
     verify_pilot(s, p)
     from collections import Counter
 
@@ -3105,14 +3489,15 @@ def review(path, source=None):
         "结果契约不符",
     )
     verify_inventory(s, p)
+    scoped_observations={k:r["verdict"] for k in ("command","publication") if (r:=s.get(k+"_result"))}
     scope_check = verify_projection(s, f)
     if "web.zip" not in f:
         summary = verify_native_only(s, p, f)
         return dict(
-            id=s["id"], decision="inconclusive", verified=False, native_review=summary
+            id=s["id"], decision="inconclusive", verified=False, native_review=summary, scoped_observations=scoped_observations
         )
     verdicts = verify_web(f["web.zip"], p, s)
-    extra = {"requirement_review": scope_check}
+    extra = {"requirement_review": scope_check, "scoped_observations":scoped_observations}
     if source is not None:
         with zipfile.ZipFile(BytesIO(f["web.zip"])) as web:
             extra["snapshot"] = verify_source(

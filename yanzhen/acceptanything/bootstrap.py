@@ -183,12 +183,24 @@ def strategy(path, text, fields, *, started, created, join, root_login=False):
         kind = field["type"]
         if kind == "password":
             values.append((field, "password"))
-        elif kind == "text" and started and not created and re.search(
-            r"(?i)(?:^|[^a-z])(?:full[_-]?name|display[_-]?name|site[_-]?title|title)(?:$|[^a-z])", field["name"]
+        elif (
+            kind == "text"
+            and started
+            and not created
+            and re.search(
+                r"(?i)(?:^|[^a-z])(?:full[_-]?name|display[_-]?name|site[_-]?title|title)(?:$|[^a-z])",
+                field["name"],
+            )
         ):
             values.append((field, "name"))
-        elif kind == "text" and started and not created and re.search(
-            r"(?i)(?:^|[^a-z])(?:superuser|admin[_-]?user)(?:$|[^a-z])", field["name"]
+        elif (
+            kind == "text"
+            and started
+            and not created
+            and re.search(
+                r"(?i)(?:^|[^a-z])(?:superuser|admin[_-]?user)(?:$|[^a-z])",
+                field["name"],
+            )
         ):
             if "account" in names:
                 return
@@ -344,7 +356,9 @@ async def drive(page, origin, values, evidence, network):
     created = bool(network.get("provisioned"))
     visited = set()
     deadline = time.monotonic() + 85
-    await page.goto(origin + network.get("entry","/"), wait_until="domcontentloaded", timeout=15000)
+    await page.goto(
+        origin + network.get("entry", "/"), wait_until="domcontentloaded", timeout=15000
+    )
     while time.monotonic() < deadline:
         text = await read_page(page)
         if (join or created) and not await page.locator("form:visible").count():
@@ -445,14 +459,34 @@ async def drive(page, origin, values, evidence, network):
                 join=join,
                 root_login=root_login,
             )
-            if (not plan and started and not created and re.fullmatch(r"/(?:setup|install)(?:\.php)?/?",path,re.I)
-                and control_path(action)==path and not any(x["visible"] and x["type"] not in ("submit","hidden") for x in controls)
-                and not re.search(r"(?i)terms of|i agree|accept.*license|使用条款",text)):
-                label=await form.locator("input[type=submit],button").evaluate_all("xs=>xs.map(x=>x.value||x.innerText)")
-                if len(label)==1 and re.match(r"(?i)^\s*(?:next|start|continue|begin|let.s go|开始|下一步)\b",label[0]):
-                    plan="language",[]
+            if (
+                not plan
+                and started
+                and not created
+                and re.fullmatch(r"/(?:setup|install)(?:\.php)?/?", path, re.I)
+                and control_path(action) == path
+                and not any(
+                    x["visible"] and x["type"] not in ("submit", "hidden")
+                    for x in controls
+                )
+                and not re.search(
+                    r"(?i)terms of|i agree|accept.*license|使用条款", text
+                )
+            ):
+                label = await form.locator("input[type=submit],button").evaluate_all(
+                    "xs=>xs.map(x=>x.value||x.innerText)"
+                )
+                if len(label) == 1 and re.match(
+                    r"(?i)^\s*(?:next|start|continue|begin|let.s go|开始|下一步)\b",
+                    label[0],
+                ):
+                    plan = "language", []
             if plan:
-                if plan[0] == "account" and not (started or join or re.search("(?i)signup|register|sign[-_]?up", path)):
+                if plan[0] == "account" and not (
+                    started
+                    or join
+                    or re.search("(?i)signup|register|sign[-_]?up", path)
+                ):
                     continue
                 if root_login and plan[0] != "login":
                     continue
@@ -487,8 +521,16 @@ async def drive(page, origin, values, evidence, network):
             submit_to = urljoin(
                 page.url, await buttons.first.get_attribute("formaction") or action
             )
-            if (not local(origin, submit_to) or DANGEROUS.search(submit_to)
-                or (kind=="language" and not fields and (await form.get_attribute("method") or "get").lower()=="post" and not AUTH_PATH.search(control_path(submit_to)))):
+            if (
+                not local(origin, submit_to)
+                or DANGEROUS.search(submit_to)
+                or (
+                    kind == "language"
+                    and not fields
+                    and (await form.get_attribute("method") or "get").lower() == "post"
+                    and not AUTH_PATH.search(control_path(submit_to))
+                )
+            ):
                 return "unverified_destination"
             if network.get("prefer_email"):
                 fields = [
@@ -500,6 +542,34 @@ async def drive(page, origin, values, evidence, network):
                     )
                     for f, val in fields
                 ]
+            if (
+                kind == "account"
+                and started
+                and re.fullmatch(r"/(?:setup|install)(?:\.php)?/?", path, re.I)
+            ):
+                # Only replace the local wildcard URL offered by a first-run
+                # form. Never edit hidden controls or a configured public host.
+                for x in controls:
+                    if (
+                        x["type"] not in ("url", "text")
+                        or not x["visible"]
+                        or x["disabled"]
+                    ):
+                        continue
+                    control = form.locator("input,textarea,select").nth(x["n"])
+                    if not re.fullmatch(
+                        r"(?i)www|(?:base|site|app)[_-]?url",
+                        await control.get_attribute("name") or "",
+                    ):
+                        continue
+                    if (
+                        re.fullmatch(
+                            r"http://0\.0\.0\.0:8080/?", await control.input_value()
+                        )
+                        and await control.is_editable()
+                    ):
+                        await control.fill(origin + "/")
+                        evidence["public_origin"] = "gateway"
             stage = dict(
                 operation=kind,
                 path=path,
@@ -543,7 +613,7 @@ async def drive(page, origin, values, evidence, network):
             await buttons.first.click()
             if kind == "account":
                 created = True
-                network["provisioned"]=True
+                network["provisioned"] = True
                 join = False
             stage["completed"] = True
             delay = 30 if kind == "database" else 6
@@ -565,10 +635,24 @@ async def drive(page, origin, values, evidence, network):
                 except Exception:
                     break
             continue
-        if created and started and not any(r["operation"] in ("login","return_home") for r in evidence["steps"]) and not SESSION.search(text):
-            evidence["steps"].append(dict(operation="return_home",path=path,before=digest(text),completed=True))
-            network["phase"]="inspect"
-            await page.goto(origin+"/",wait_until="domcontentloaded",timeout=15000)
+        if (
+            created
+            and started
+            and not any(
+                r["operation"] in ("login", "return_home") for r in evidence["steps"]
+            )
+            and not SESSION.search(text)
+        ):
+            evidence["steps"].append(
+                dict(
+                    operation="return_home",
+                    path=path,
+                    before=digest(text),
+                    completed=True,
+                )
+            )
+            network["phase"] = "inspect"
+            await page.goto(origin + "/", wait_until="domcontentloaded", timeout=15000)
             continue
         if created and (values["account"] in text or SESSION.search(text)):
             return "candidate"
@@ -590,9 +674,11 @@ async def drive(page, origin, values, evidence, network):
             kind = "register"
             if candidate:
                 join = True
-            elif not any(x["operation"]=="find_registration" for x in evidence["steps"]):
-                candidate = await link(page,SIGN_IN,origin)
-                kind="find_registration"
+            elif not any(
+                x["operation"] == "find_registration" for x in evidence["steps"]
+            ):
+                candidate = await link(page, SIGN_IN, origin)
+                kind = "find_registration"
         else:
             candidate = None
         if not candidate:
@@ -710,7 +796,7 @@ async def prepare(sb, *, entry="/"):
     evidence = sb.info["onboarding"] = dict(
         version=1, state="not_started", steps=[], requests={}, denied=0
     )
-    network = {"phase": "inspect", "entry":entry}
+    network = {"phase": "inspect", "entry": entry}
     from .fixtures import synthetic, bootstrap_cli
 
     try:

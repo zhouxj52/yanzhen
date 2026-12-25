@@ -172,13 +172,18 @@ def sample_data():
     return records
 
 
+import runpy
+
 samples = sample_data()
+if Path("/declared_data.py").is_file():
+    samples += runpy.run_path("/declared_data.py")["load"](Path("/tmp/project"),call_command,transaction)
 actors = {}
 issues = []
 for role in ("admin", "staff", "owner", "user"):
     try:
         with transaction.atomic():
-            actors[role] = create_user(role)
+            actor = create_user(role)
+        actors[role] = actor
     except Exception as exc:
         issues.append(role + " " + type(exc).__name__)
 # Materialize existing migration-defined roles. Never add permissions to a group.

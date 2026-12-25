@@ -158,6 +158,9 @@ def test_cross_session_control(broken):
     ], j
     assert [s["after"]["counts"]["R1"] for s in j["steps"][4:7]] == [1, int(broken), 1]
     assert pilot.summarize(j["steps"])[0]["cross_session"]
+    assert j["replays"][0]["state"] == "reobserved"
+    contrast = next(r for r in j["replays"] if len(r["observations"]) == 4)
+    assert contrast["state"] == ("review" if broken else "reobserved")
     assert pilot.contrasts(j["steps"])[0]["observation"] == (
         "review" if broken else "contrast_observed"
     )
@@ -228,6 +231,7 @@ def test_review_rejects_rewritten_choice():
         "effect": "observation-only",
         "steps": [row],
         "readbacks": [],
+        "replays": [],
         "contrasts": [],
         "batches": [{"goals": ["explore"]}],
         "usage": {"calls": [call]},
@@ -325,6 +329,8 @@ def test_api_does_not_wait_for_ui(monkeypatch):
     )
     assert j["steps"][0]["after"]["counts"] == {}
     assert pilot.summarize(j["steps"])[0]["cross_session"]
+    assert j["replays"][0]["state"] == "reobserved"
+    assert j["replays"][0]["channel"] == "api"
     assert all(a["kind"] in pilot.INDEPENDENT for s in j["steps"] for a in s["choices"])
 
 

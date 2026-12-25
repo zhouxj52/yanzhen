@@ -40,6 +40,7 @@ def mandate(discovery, target):
     """Bind the goal inventory and actor pool before any exploration."""
     return {
         "version": 2,
+        "readback_version": 1,
         "effect": "observation-only",
         "target": target.id,
         "actors": list(dict.fromkeys([*target.identities, "anonymous"])),
@@ -378,7 +379,10 @@ class Explorer:
                     )
                 )
             elif o["kind"] == "search":
-                menu.extend(dict(o, slot=k) for k in [*self.markers, "absent", "clear"])
+                menu.extend(
+                    dict(o, slot=k)
+                    for k in dict.fromkeys([*self.markers, "absent", "clear"])
+                )
             else:
                 menu.append(o)
         return menu
@@ -592,10 +596,18 @@ class Explorer:
                     "browser_error表示页面无法核实，独立的接口仍可使用。写入后的HTTP响应不能替代单独读回。不要重复无效操作。不要把页面打开当成目标完成。没有可推进的操作或已取得充分证据才选choice=0结束本组。"
                     "history中显示受阻的写入不可当作已创建。核实同一对象的持久化、不同身份可见性时，要针对原有对象查找独立证据。若只能反复打开已经访问的页面则停止。"
                     "evidence为本次已取得的对象、检索对照及读回。identity_prompt表示出现身份表单，不尝试登录，换用已有会话或其他入口。"
+                    "只选择 goals 和 choices 当前显示的编号，选编号前先核实目标是否依赖未取得的账号或对象。"
+                    "以一个可以读回的完整目标为先，选择业务路径和验证动作，遇到阻碍可换身份、入口或目标。"
+                    "先有真实写入回执再核对记录。没有 writes 时不能声称已创建。若先前工具编号无效，改用本轮可见编号。"
                     "goal和choice填对应数字，purpose用中文简述本步操作目的或具体停止原因，不下结论。"
                 ),
                 "goals": {str(i): x for i, x in enumerate(group, 1)},
                 "now": before,
+                "actors": self.policy["actors"],
+                "available": {
+                    "goal": list(range(1, len(group) + 1)),
+                    "choice": list(range(len(public) + 1)),
+                },
                 "objects": json.loads(json.dumps(self.last_read)),
                 "history": history[-10:],
                 "choices": {str(i): o for i, o in enumerate(public, 1)},
@@ -774,6 +786,107 @@ class Explorer:
             if stale >= 3:
                 return "no_progress"
 
+    async def replay(self, j):
+        """Open clean clients per distinct reader/path. Never repeat a write."""
+        replays = j["replays"] = []
+        seen = set()
+        for edge in summarize(j["steps"]):
+            read = j["steps"][edge["read"] - 1]
+            write = j["steps"][edge["write"] - 1]
+            act = read["action"]
+            api = act["kind"] == "read_api"
+            path = read["after"]["path"]
+            key = (
+                edge["slot"],
+                edge["reader"],
+                path,
+                act.get("field"),
+                act.get("resource"),
+                act["kind"] == "search",
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            self.lease()
+            slot = edge["slot"]
+            trial = {
+                "edge": edge,
+                "channel": "api" if api else "browser",
+                "path": path,
+                "control": "qa-" + secrets.token_hex(8),
+                "state": "blocked",
+                "observations": [],
+            }
+            replays.append(trial)
+            reader = Explorer(
+                self.target,
+                self.discovery,
+                self.policy,
+                self.model,
+                self.lease,
+                self.save,
+            )
+            reader.actor = edge["reader"]
+            reader.markers = {slot: write["marker"], "absent": trial["control"]}
+            try:
+                async with asyncio.timeout(65):
+                    require(
+                        path_ok(path) and not DENY.search(path) and safe(path),
+                        "读回地址不可用",
+                    )
+                    if api:
+                        require(
+                            act in list(api_options(self.discovery, reader.actor)),
+                            "未绑定读取接口",
+                        )
+                        receipt = {}
+                        await reader.execute(None, act, receipt)
+                        trial["observations"].append(receipt)
+                        positive = receipt["api_counts"]
+                    else:
+                        page = await reader.tool.page(reader.actor)
+                        response = await page.goto(
+                            reader.tool.policy.validate(path),
+                            wait_until="domcontentloaded",
+                        )
+                        require(
+                            response
+                            and response.status == 200
+                            and urlsplit(page.url).path == path,
+                            "读回页面不可用",
+                        )
+                        view, menu = await reader.ui_snapshot()
+                        trial["observations"].append(view)
+                        positive = view["counts"]
+                        if act["kind"] == "search" and act["slot"] == slot:
+                            for query in (slot, "absent", "clear"):
+                                self.lease()
+                                matches = [
+                                    o
+                                    for o in menu
+                                    if self.public([o])[0] == dict(act, slot=query)
+                                ]
+                                require(len(matches) == 1, "查询控件有歧义")
+                                row = {}
+                                await reader.execute(page, matches[0], row)
+                                view, menu = await reader.ui_snapshot()
+                                require(view["path"] == path, "读回路径变化")
+                                trial["observations"].append(
+                                    dict(view, query=row["query"])
+                                )
+                        require(not reader.tool.blocks, "读回含受限请求")
+                    stable = positive == {slot: 1, "absent": 0}
+                    if len(trial["observations"]) == 4:
+                        stable &= [r["counts"] for r in trial["observations"][1:]] == [
+                            {slot: n, "absent": 0} for n in [1, 0, 1]
+                        ]
+                    trial["state"] = "reobserved" if stable else "review"
+            except Exception as exc:  # noqa: BLE001 - retain failed reads independently
+                trial["error"] = type(exc).__name__
+            finally:
+                await reader.tool.close()
+                self.save()
+
     async def run(self, j):
         try:
             for group in chunks(goals(self.discovery, self.policy)):
@@ -793,6 +906,7 @@ class Explorer:
                     break
         finally:
             await self.tool.close()
+        await self.replay(j)
 
 
 async def run(job, save):

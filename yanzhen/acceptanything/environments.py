@@ -126,7 +126,9 @@ def django_deps(root, *, runtime=False, version=None):
     return ("\n".join(dict.fromkeys(lines)) + "\n").encode()
 
 
-def framework_image(root, stack, record, *, runtime=False, version=None, tools=True):
+def framework_image(
+    root, stack, record, *, runtime=False, version=None, tools=True, pin=None
+):
     recipe = (ROOT / "scripts" / "fusion-runner" / ("Dockerfile." + stack)).read_bytes()
     files = {"Dockerfile": recipe}
     manifest = b""
@@ -209,8 +211,15 @@ def framework_image(root, stack, record, *, runtime=False, version=None, tools=T
             )
             files["Dockerfile"] = recipe
             record.append(dict(stack=stack, source="declared-tools", packages=packages))
+    if pin:
+        from .source_wheels import prepare
+
+        recipe = files["Dockerfile"] = prepare(files, recipe, pin, record)
     key = hashlib.sha256(
-        recipe + manifest + files.get("constraints.txt", b"")
+        recipe
+        + (b"".join(hashlib.sha256(files[key]).digest() for key in sorted(files) if key.startswith("release")) if pin else b"")
+        + manifest
+        + files.get("constraints.txt", b"")
     ).hexdigest()
     tag = "yz-deps:" + stack + "-" + key[:12]
     image = local(tag)
@@ -263,6 +272,7 @@ def framework_image(root, stack, record, *, runtime=False, version=None, tools=T
                         runtime=runtime,
                         version=version,
                         tools=False,
+                        pin=pin,
                     )
                 raise ValueError("框架构建未完成 " + reason)
             image = local(tag)
@@ -546,7 +556,8 @@ def launch(sb, image, rel, module):
         env,
         source=True,
         entry="/bin/sh",
-        extras=["--mount", f"type=bind,source={runner},target=/runner.py,readonly"],
+        extras=["--mount", f"type=bind,source={runner},target=/runner.py,readonly",
+                "--mount",f"type=bind,source={runner.with_name('declared_data.py')},target=/declared_data.py,readonly"],
     )
     sb.primary = ("application", 8000)
     sb.info["services"][-1].update(entry=rel + "/manage.py runserver", port=8000)
