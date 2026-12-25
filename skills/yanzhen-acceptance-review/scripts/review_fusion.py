@@ -1757,6 +1757,22 @@ def verify_reading(s, d):
     calls = s.get("model", {}).get("calls", [])
     receipts = s.get("design_review", [])
     batches = d["reading"]
+    handoff=d.get("handoff")
+    ids=[i for i,c in enumerate(calls,1) if c["task"]=="environment_handoff"]
+    check(ids==([handoff["call"]] if handoff else []),"离线诊断记录不完整")
+    if handoff:
+        options=[[{k:r[k] for k in ("path","line","version")} for r in b["sources"]] for b in batches]
+        check(options==handoff["options"] and digest(handoff["request"])==handoff["input_digest"] and
+              handoff["request"]["documents"]=={str(i):sorted({r["path"] for r in group}) for i,group in enumerate(options,1)},"离线诊断选材变化")
+        answer=handoff.get("selection")
+        if answer:
+            model_choice(calls,receipts,"environment_handoff",ids[0],answer)
+            chosen=answer["batches"]
+            check(len(chosen)==len(set(chosen)) and all(type(i) is int and 1<=i<=len(batches) for i in chosen)
+                  and handoff["state"]==("selected" if chosen else "declined"),"离线诊断编号不符")
+            check(all(batches[i-1].get("reason")!="environment_unavailable" for i in chosen),"选中批次未尝试")
+        else:
+            check(handoff["state"]=="unavailable","诊断无依据")
     check(
         [b["call"] for b in batches if "call" in b]
         == [

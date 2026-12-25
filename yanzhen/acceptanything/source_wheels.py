@@ -1,4 +1,4 @@
-"""Recover pinned pure Python distributions that publish only a source archive.
+"""Recover pinned Python distributions that publish only a source archive.
 
 Never import a target or evaluate its build scripts on the host. The only online
 steps fetch an exact PyPI distribution and the platform's build toolchain.
@@ -16,23 +16,91 @@ from packaging.utils import canonicalize_name
 from .formats import require
 
 
+def _metadata(name, version):
+    with httpx.Client(timeout=15, follow_redirects=False) as client:
+        result = client.get(
+            f"https://pypi.org/pypi/{name}/{version}/json"
+        ).raise_for_status()
+        return result.json()["info"], hashlib.sha256(result.content).hexdigest()
+
+
+def authority(manifest, pin):
+    """An exact dependency edge must be activated by a declared extra on the target."""
+    if not re.fullmatch(r"[A-Za-z0-9][\w.-]*==[0-9][\w.+-]*", pin):
+        return None
+    name, version = pin.split("==")
+    requirements = [
+        Requirement(line) for line in manifest.decode().splitlines() if line.strip()
+    ]
+    if any(str(r) == pin for r in requirements):
+        return {}
+    for parent in requirements:
+        if (
+            not parent.extras
+            or parent.url
+            or parent.marker
+            or len(parent.specifier) != 1
+        ):
+            continue
+        spec = next(iter(parent.specifier))
+        if spec.operator != "==" or not re.fullmatch(r"[0-9][\w.+-]*", spec.version):
+            continue
+        try:
+            info, sha = _metadata(parent.name, spec.version)
+            if (
+                canonicalize_name(info["name"]) != canonicalize_name(parent.name)
+                or info["version"] != spec.version
+            ):
+                continue
+            for value in info.get("requires_dist") or []:
+                child = Requirement(value)
+                if (
+                    child.url
+                    or child.extras
+                    or canonicalize_name(child.name) != canonicalize_name(name)
+                    or str(child.specifier) != "==" + version
+                    or not child.marker
+                ):
+                    continue
+                marker = str(child.marker)
+                if "extra" not in marker or re.search(
+                    r"\b(?:os_name|sys_platform|platform_\w+|python_\w+)\b", marker
+                ):
+                    continue
+                for extra in sorted(parent.extras):
+                    if child.marker.evaluate(
+                        {"extra": extra, "implementation_name": "cpython"}
+                    ) and not child.marker.evaluate(
+                        {"extra": "", "implementation_name": "cpython"}
+                    ):
+                        return dict(
+                            parent=str(parent),
+                            extra=extra,
+                            metadata_sha256=sha,
+                            edge=str(child),
+                        )
+        except (httpx.HTTPError, TypeError, ValueError, KeyError):
+            continue
+    return None
+
+
 def missing(root, observations):
     from .environments import django_deps
 
     if (root / "uv.lock").exists():
         return []
     manifest = django_deps(root, runtime=True)
-    pins = {str(Requirement(line)) for line in manifest.decode().splitlines()}
     choices = {}
     for row in observations:
         match = re.fullmatch(
             r"(?:框架构建未完成 )?缺少可安装发行包 ([A-Za-z0-9][\w.-]*==[0-9][\w.+-]*)",
             row.get("reason", ""),
         )
-        if match and match[1] in pins:
+        if match and (proof := authority(manifest, match[1])) is not None:
             pin = match[1]
             choices[pin] = {
                 "kind": "source_wheel",
+                **proof,
                 "requirement": pin,
                 "manifest": hashlib.sha256(manifest).hexdigest(),
             }
@@ -68,11 +136,8 @@ def select(metadata, pin):
 
 
 def archive(files, pin, record):
-    require(
-        re.fullmatch(r"[A-Za-z0-9][\w.-]*==[0-9][\w.+-]*", pin)
-        and pin in files["requirements.txt"].decode().splitlines(),
-        "未声明的依赖",
-    )
+    proof = authority(files["requirements.txt"], pin)
+    require(proof is not None, "未声明的依赖")
     name, version = pin.split("==")
     with httpx.Client(
         timeout=45, follow_redirects=False, transport=httpx.HTTPTransport(retries=3)
@@ -93,6 +158,7 @@ def archive(files, pin, record):
         {
             "stack": "django",
             "source": "pypi-sdist",
+            **proof,
             "filename": file["filename"],
             "sha256": checksum,
             "pin": pin,
@@ -112,6 +178,16 @@ USER 65534:65534
 ENV HOME=/tmp
 """
     )
+    if any(
+        re.match(rb"(?i)psycopg(?:2)?(?:\[|[=~<>])", x)
+        for x in files["requirements.txt"].splitlines()
+    ):
+        # The compiler and PostgreSQL headers never enter the runtime image.
+        prefix = prefix.replace(
+            b"USER 65534:65534",
+            b"""RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources && apt-get -o Acquire::Retries=2 update && apt-get install -y --no-install-recommends build-essential libpq-dev && rm -rf /var/lib/apt/lists/*
+USER 65534:65534""",
+        )
     for i, pin in enumerate(pins):
         raw, filename = archive(files, pin, record)
         name = f"release{i}" + (".zip" if filename.endswith(".zip") else ".tar.gz")

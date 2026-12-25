@@ -324,6 +324,11 @@ def execute(project, runner, external=(), assets=None):
         from .assets import angular_bundle, member_build
 
         subdir = project.get("workdirs", {}).get(task, ".")
+        if runner.startswith("npm-build") or runner in {"node-test","jest","vitest"}:
+            manifest=source / subdir / "package.json"
+            if manifest.is_file():
+                package=json.loads(manifest.read_bytes())
+                require(not str(package.get("packageManager","")).startswith("yarn@") and not (manifest.parent / "yarn.lock").exists(),"Yarn 依赖未还原，无法等价执行")
         distributed = runner.startswith("npm-build") and member_build(source, subdir)
         angular = runner.startswith("npm-build") and bool(
             angular_bundle(source, subdir)

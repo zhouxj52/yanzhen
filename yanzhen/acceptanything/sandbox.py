@@ -115,6 +115,8 @@ def dependency_files(root, kind):
         return mod + b"\0" + lock, {"go.mod": mod, "go.sum": lock}
     package = (root / "package.json").read_bytes()
     data = json.loads(package)
+    require(not str(data.get("packageManager","")).startswith("yarn@") and not (root / "yarn.lock").is_file(),
+            "缺少 Yarn 离线安装器，不使用 npm 替代")
     workspace_lock = (root / "pnpm-lock.yaml").is_file() and (
         root / "pnpm-workspace.yaml"
     ).is_file()

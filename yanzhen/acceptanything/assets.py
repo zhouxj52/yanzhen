@@ -13,6 +13,18 @@ from .formats import require
 
 def workspace_settings(ws, table):
     """Restore lock resolution policy. Never take lifecycle scripts or registry settings."""
+    # These values concern writing manifests, notifications or lifecycle commands.
+    # The installer is frozen and always disables lifecycle scripts.
+    if isinstance(ws, dict):
+        ws = ws.copy()
+        for key, expected in {
+            "savePrefix": "",
+            "updateNotifier": False,
+            "ignoreScripts": True,
+            "verifyDepsBeforeRun": False,
+        }.items():
+            if key in ws and type(ws[key]) is type(expected) and ws[key] == expected:
+                del ws[key]
     supported = {
         "autoInstallPeers",
         "allowBuilds",

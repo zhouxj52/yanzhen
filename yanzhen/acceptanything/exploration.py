@@ -320,13 +320,19 @@ def reading_groups(rows):
             yield batch
 
 
-async def interpret(scope, model, save=lambda: None, *, executable=True, previous=None):
+async def interpret(scope, model, save=lambda: None, *, executable=True, previous=None, blocked_facts=None):
     report = scope.report
     claims = report["semantics"] = []
     batches = report["reading"] = []
     unknown_material = set()
     report["reading_version"] = 2
-    for group in reading_groups(blocks(scope)):
+    groups = reading_groups(blocks(scope))
+    selected=set()
+    if not executable and blocked_facts is not None:
+        from .triage import handoff
+        groups=list(groups)
+        selected=await handoff(report,groups,blocked_facts,model,save)
+    for batch_id,group in enumerate(groups,1):
         receipt = dict(
             sources=[
                 dict(
@@ -356,7 +362,7 @@ async def interpret(scope, model, save=lambda: None, *, executable=True, previou
                 receipt.update(state="unavailable", error="invalid_checkpoint")
                 continue
         else:
-            if not executable and not any(
+            if not executable and batch_id not in selected and not any(
                 v.get("item") or FORMAL.search(v["path"]) for v in group.values()
             ):
                 receipt.update(state="deferred", reason="environment_unavailable")

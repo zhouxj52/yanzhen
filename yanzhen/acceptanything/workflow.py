@@ -364,8 +364,10 @@ class Job:
                     except Exception as exc:
                         self.gap("checkpoint","历史证据无法复用 "+type(exc).__name__,kind="coverage")
                 try:
+                    from .triage import inventory as deployment_facts
                     await exploration.interpret(
-                        self.scope, self.flow_model, progress, executable=ready,previous=previous
+                        self.scope, self.flow_model, progress, executable=ready,previous=previous,
+                        blocked_facts=None if ready else deployment_facts(self.sandbox),
                     )
                 except Exception as exc:
                     self.gap("reading", type(exc).__name__, kind="generation")
@@ -380,7 +382,7 @@ class Job:
                         for b in discovery.get("reading", [])
                         if b["state"] != "read" or b.get("rejected")
                     ]
-                if ready or any(
+                if ready or discovery.get("semantics") or any(
                     i["required"] for i in discovery.get("obligations", [])
                 ):
                     await blueprints.plan(self.scope, self.flow_model, progress)

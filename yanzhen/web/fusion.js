@@ -586,11 +586,16 @@ function routeSummary(ledgers) {
 function recoveryPanel(s) {
   const env=s.automation?.environment, attempts=env?.recovery || [];
   const cmd=s.automation?.command, result=s.command_result;
-  const methods={composer_runtime:"PHP 运行时选版",declared_config:"部署模板",ci_sqlite:"CI 测试配置",source_wheel:"离线构建依赖",staged_node:"发布清单",workspace_node:"工作区服务",wizard:"首次安装",listen:"监听端口",entry:"服务入口"};
+  const methods={go_module:"独立 Go 模块",composer_runtime:"PHP 运行时选版",declared_config:"部署模板",ci_sqlite:"CI 测试配置",source_wheel:"离线构建依赖",staged_node:"发布清单",workspace_node:"工作区服务",wizard:"首次安装",listen:"监听端口",entry:"服务入口"};
   const states={planning:"模型研判中",unavailable:"选择无效或无响应",selected:"执行中",declined:"未采用",ready:"入口有响应",verified:"身份已核对",blocked:"未就绪"};
   const labels={baseline:"初始集合",create:"创建记录",find:"按标记查询",miss:"无匹配对照",list:"重新读取集合"};
   const trialStatus={pass:"两轮一致",review:"结果有差异",blocked:"证据不足"};
   let html="";
+  const handoff=s.automation?.discovery?.handoff;
+  if(handoff?.selection){
+    const h=handoff.selection;
+    html+=card("环境受阻 · 模型研判",'<div class="basis"><p>'+esc(h.diagnosis)+'</p><p>待核对 · '+esc(h.next_evidence)+'</p><p>选读 '+h.batches.length+' 批材料 · 尚未执行</p></div>');
+  }
   const saved=s.automation?.discovery?.reading?.filter(b=>b.checkpoint)||[];
   if(saved.length){
     html+=card("原文续读",'<div class="basis"><p>沿用 '+saved.length+' 批已核对原文 · 本次重新执行</p>'+
