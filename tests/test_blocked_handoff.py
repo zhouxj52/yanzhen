@@ -116,3 +116,16 @@ def test_only_inert_workspace_settings():
     ) == assets.workspace_settings({}, {})
     with pytest.raises(ValueError):
         assets.workspace_settings({"ignoreScripts": False}, {})
+
+
+def test_diagnosis_reveals_category_but_not_raw_errors(tmp_path):
+    sb = SimpleNamespace(
+        root=tmp_path,
+        info={},
+        issues=["private_component 没有静态 Python 依赖声明", "unrelated host output"],
+    )
+    facts = triage.inventory(sb)
+    assert facts["dependencies"] == [
+        {"stage": "install", "tool": "Python", "failure": "没有静态 Python 依赖声明"}
+    ]
+    assert "private_component" not in str(facts) and "unrelated" not in str(facts)

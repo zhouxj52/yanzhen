@@ -186,7 +186,12 @@ def retry(sb, option):
     if option["kind"] == "go_module":
         from .sandbox import deps
 
-        image = deps(sb.root, "go", sb.info["dependencies"], public=True)
+        image = deps(
+            sb.root,
+            "go",
+            sb.info["dependencies"],
+            public=sb.project.get("provenance", {}).get("anonymous") is True,
+        )
         sb.go("application", sb.root, image)
         sb.gateway()
     elif option["kind"] == "source_wheel":
@@ -337,6 +342,29 @@ def dependency_evidence(records):
     return rows
 
 
+def installation_context(sb):
+    # Do not pass arbitrary errors, repository URLs or stack traces to a model.
+    facts = dependency_evidence(sb.info.get("dependencies", []))
+    for message, tool in (
+        ("没有静态 Python 依赖声明", "Python"),
+        ("缺少 Yarn 离线安装器，不使用 npm 替代", "Yarn"),
+        ("不支持的 pnpm 工作区配置", "pnpm"),
+        ("Go 服务需要唯一 main 入口和 EXPOSE 端口", "Go"),
+    ):
+        if any(
+            isinstance(x, str) and x.endswith(message)
+            for x in getattr(sb, "issues", ())
+        ):
+            facts.append(
+                dict(
+                    stage="entry" if tool == "Go" else "install",
+                    tool=tool,
+                    failure=message,
+                )
+            )
+    return facts
+
+
 async def restore(sb, model, thread, save):
     history = sb.info["recovery"] = []
     try:
@@ -351,7 +379,7 @@ async def restore(sb, model, thread, save):
                 "diagnostics": await thread(sb.diagnostics),
                 "processes": await thread(sb.liveness),
             }
-            facts = dependency_evidence(sb.info.get("dependencies", []))
+            facts = installation_context(sb)
             if facts:
                 observed["dependency_failures"] = facts
             listener = await thread(listener_evidence, sb)

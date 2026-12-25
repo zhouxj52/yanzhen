@@ -1764,6 +1764,8 @@ def verify_reading(s, d):
         options=[[{k:r[k] for k in ("path","line","version")} for r in b["sources"]] for b in batches]
         check(options==handoff["options"] and digest(handoff["request"])==handoff["input_digest"] and
               handoff["request"]["documents"]=={str(i):sorted({r["path"] for r in group}) for i,group in enumerate(options,1)},"离线诊断选材变化")
+        if "previews" in handoff["request"]:
+            check(handoff["request"]["previews"]=={str(i):b["sources"][0]["text"][:140] for i,b in enumerate(batches,1)},"离线预览与原文不符")
         answer=handoff.get("selection")
         if answer:
             model_choice(calls,receipts,"environment_handoff",ids[0],answer)
