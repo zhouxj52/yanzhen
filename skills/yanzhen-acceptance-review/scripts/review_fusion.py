@@ -1799,12 +1799,29 @@ def verify_reading(s, d):
                 "模型未完成读取仍宣称取得原文",
             )
             continue
-        n = batch["call"]
-        leaf = calls[n - 1].get("underlying_call") or {}
-        records = [r for r in receipts if r["metadata"] == leaf]
-        check(len(records) == 1, "原文读取回执缺失")
-        raw = records[0]["unvalidated_model_candidate"]
-        model_choice(calls, receipts, "interpret_requirements", n, raw)
+        if "checkpoint" in batch:
+            prior = batch["checkpoint"]
+            metadata = prior["record"]["metadata"]
+            check(
+                "call" not in batch
+                and prior["parent"] == s["request"]["resume_reading"]
+                and re.fullmatch("[a-f0-9]{64}", prior["archive"])
+                and prior["runtime"] == "openjiuwen"
+                and metadata["task"] == "interpret_requirements"
+                and metadata["status"] == "completed"
+                and metadata["request_sent"]
+                and type(prior["call"]) is int
+                and prior["call"] > 0,
+                "历史阅读回执不符",
+            )
+            raw = prior["record"]["unvalidated_model_candidate"]
+        else:
+            n = batch["call"]
+            leaf = calls[n - 1].get("underlying_call") or {}
+            records = [r for r in receipts if r["metadata"] == leaf]
+            check(len(records) == 1, "原文读取回执缺失")
+            raw = records[0]["unvalidated_model_candidate"]
+            model_choice(calls, receipts, "interpret_requirements", n, raw)
         picks = raw["claims"]
         selected = batch["selected"]
         check(
@@ -2289,7 +2306,75 @@ def verify_replays(j):
         )
 
 
+def verify_assembly(s, p):
+    env = (p.get("automation") or {}).get("environment") or {}
+    row = env.get("assembly")
+    calls = s.get("model", {}).get("calls", [])
+    idx = [i for i, c in enumerate(calls, 1) if c["task"] == "assemble_environment"]
+    if row is None:
+        check(not idx, "缺少服务编排记录")
+        return
+    check(idx == [row["call"]], "服务编排记录不完整")
+    sel = row.get("selection")
+    if sel:
+        model_choice(
+            calls, s["design_review"], "assemble_environment", row["call"], sel
+        )
+    if row.get("state") == "unavailable":
+        check(not row.get("binding"), "服务编排记录不符")
+        return
+    if row["state"] == "declined":
+        check(
+            sel
+            and sel["backend"] == sel["frontend"] == ""
+            and not sel["infrastructure"]
+            and not row.get("binding"),
+            "模型未放弃组合",
+        )
+        return
+    check(
+        sel and sel["backend"] and row["state"] in ("ready", "blocked"), "未核实的组合"
+    )
+    ids = (
+        [sel["backend"]]
+        + ([sel["frontend"]] if sel["frontend"] else [])
+        + sel["infrastructure"]
+    )
+    catalog = {
+        n["role"]
+        + ":"
+        + (n["name"] if n["role"] == "infrastructure" else n["directory"]): n
+        for n in row["components"]
+    }
+    check(
+        len(catalog) == len(row["components"])
+        and len(set(ids)) == len(ids)
+        and all(k in catalog for k in ids),
+        "组件名称不符",
+    )
+    nodes = [catalog[k] for k in ids]
+    check(
+        [v["role"] for v in nodes]
+        == ["backend"]
+        + (["frontend"] if sel["frontend"] else [])
+        + ["infrastructure"] * len(sel["infrastructure"]),
+        "组件类型不符",
+    )
+    check(
+        row["binding"] == digest([p["project"]["source_sha256"], nodes]), "组件来源不符"
+    )
+    if row["state"] == "ready":
+        names = {v.get("name", "yz-" + v["role"]) for v in nodes}
+        check(
+            names <= {v["name"] for v in env["services"]}
+            and row["response"] == env["ready"]
+            and row["parity"] == "unverified",
+            "选中的服务未全部启动",
+        )
+
+
 def verify_recovery(s, p):
+    verify_assembly(s, p)
     a = p.get("automation") or {}
     env = a.get("environment") or {}
     history = env.get("recovery", [])
@@ -2323,6 +2408,29 @@ def verify_recovery(s, p):
                     == (row["state"] in ("ready", "verified", "selected", "blocked")),
                     "恢复方式与选择不符",
                 )
+                if row.get("builds"):
+                    chosen = row["options"][i-1]
+                    deps = env["dependencies"]
+                    chain = row["builds"]
+                    check(chosen["kind"] == "source_wheel" and chain[0]["requirement"] == chosen["requirement"], "未选择构建策略")
+                    seen = set()
+                    for index, step in enumerate(chain):
+                        pin = step["requirement"]
+                        check(pin not in seen and step["manifest"] == chosen["manifest"], "构建重复或依据变化")
+                        seen.add(pin)
+                        if "end" not in step:
+                            check(index == len(chain)-1 and row["state"]=="blocked" and step["state"]=="blocked","未完成的构建")
+                            break
+                        left, right = step["start"], step["end"]
+                        check(0 <= left <= right <= len(deps), "构建记录范围无效")
+                        records = deps[left:right]
+                        if index+1 < len(chain):
+                            following = chain[index+1]
+                            check(step["state"]=="next" and right==following["start"] and any(x.get("reason")=="缺少可安装发行包 "+following["requirement"] for x in records),"后续构建缺少依据")
+                        elif step["state"]=="ready":
+                            check(records and step.get("image") and step["image"]==records[-1].get("image") and seen == {x["pin"] for x in records if x.get("source")=="pypi-sdist"}, "构建产物不符")
+                        else:
+                            check(step["state"]==row["state"]=="blocked","错误的构建状态")
                 if row["state"] == "ready":
                     check(
                         row["response"] == env["ready"]
@@ -3440,6 +3548,32 @@ def verify_projection(s, f):
     )
 
 
+def scoped_source(source, p, rows):
+    root = Path(source).resolve(strict=True)
+    manifest = {}
+    for item in root.rglob("*"):
+        check(not item.is_symlink(), "快照不接受符号链接")
+        if not item.is_dir():
+            check(item.is_file(), "快照必须为普通文件")
+            raw = item.read_bytes()
+            manifest[item.relative_to(root).as_posix()] = {
+                "size": len(raw),
+                "sha256": sha(raw),
+            }
+    check(
+        sha(json.dumps(manifest, sort_keys=True).encode())
+        == p["project"]["source_sha256"],
+        "源码快照摘要不符",
+    )
+    d = p["automation"]["discovery"]
+    return verify_source(
+        root,
+        manifest,
+        rows,
+        d.get("reading", []) if d.get("reading_version") == 2 else (),
+    )
+
+
 def review(path, source=None):
     m, f = unpack(path)
     s = f["workflow.json"]
@@ -3447,7 +3581,7 @@ def review(path, source=None):
         m["format_version"] == "fusion-v1" and s["id"] == m["id"], "归档类型或编号不符"
     )
     if source is not None:
-        check("web.zip" in f and "automation" in s, "只支持带业务证据的自动验收快照")
+        check("automation" in s and "plan" in s, "需要已冻结的自动验收快照")
     if "plan" not in s:
         check(
             set(f) == {"workflow.json"}
@@ -3489,21 +3623,43 @@ def review(path, source=None):
         "结果契约不符",
     )
     verify_inventory(s, p)
-    scoped_observations={k:r["verdict"] for k in ("command","publication") if (r:=s.get(k+"_result"))}
+    scoped_observations = {
+        k: r["verdict"]
+        for k in ("command", "publication")
+        if (r := s.get(k + "_result"))
+    }
+    references = []
+    for key in ("publication", "command"):
+        option = (p.get("automation") or {}).get(key)
+        if option and option.get("contract"):
+            ref = option["options"][option["selection"]["choice"] - 1]["basis"]
+            references.append({"basis": [ref] if isinstance(ref, dict) else ref})
     scope_check = verify_projection(s, f)
     if "web.zip" not in f:
         summary = verify_native_only(s, p, f)
+        auxiliary = {}
+        if source is not None:
+            check(references, "只支持带业务证据的自动验收快照")
+            auxiliary["snapshot"] = scoped_source(source, p, references)
         return dict(
-            id=s["id"], decision="inconclusive", verified=False, native_review=summary, scoped_observations=scoped_observations
+            id=s["id"],
+            decision="inconclusive",
+            verified=False,
+            native_review=summary,
+            scoped_observations=scoped_observations,
+            **auxiliary,
         )
     verdicts = verify_web(f["web.zip"], p, s)
-    extra = {"requirement_review": scope_check, "scoped_observations":scoped_observations}
+    extra = {
+        "requirement_review": scope_check,
+        "scoped_observations": scoped_observations,
+    }
     if source is not None:
         with zipfile.ZipFile(BytesIO(f["web.zip"])) as web:
             extra["snapshot"] = verify_source(
                 source,
                 read(web.read("source-manifest.json")),
-                s["automation"]["discovery"]["cases"],
+                [*s["automation"]["discovery"]["cases"], *references],
                 s["automation"]["discovery"].get("reading", [])
                 if s["automation"]["discovery"].get("reading_version") == 2
                 else (),

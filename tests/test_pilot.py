@@ -157,6 +157,10 @@ def test_cross_session_control(broken):
         "stop",
     ], j
     assert [s["after"]["counts"]["R1"] for s in j["steps"][4:7]] == [1, int(broken), 1]
+    pending = model.calls[-1]["data"]["pending_checks"]["R1"]
+    assert pending["writer"] == "author"
+    assert pending["observed_by"] == ["reader"]
+    assert pending["searches"] == ["R1", "absent", "clear"]
     assert pilot.summarize(j["steps"])[0]["cross_session"]
     assert j["replays"][0]["state"] == "reobserved"
     contrast = next(r for r in j["replays"] if len(r["observations"]) == 4)
@@ -394,3 +398,23 @@ def test_batch_timeout_with_unknown_call(monkeypatch):
     assert not values and len(j["batches"]) == 1
     assert j["batches"][0]["stop"] == "model_unknown"
     assert len(j["steps"]) == 1 and j["steps"][0]["status"] == "blocked"
+
+
+def test_only_public_navigational_queries_and_observed_links():
+    base = "http://127.0.0.1:18888/"
+    paths = [
+        "/?page=2",
+        "/?u=/list/notes/",
+        "/?page=2&page=3",
+        "/?view=delete",
+        "/?u=//redirect",
+        "/?u=../list",
+        "/?token=abc",
+        "https://elsewhere.test/?page=2",
+        "/?u=add&action=save",
+        "/?id=123456789",
+    ]
+    html = "".join(f'<a href="{url}">List</a>' for url in paths)
+    assert [
+        x["path"] for x in pilot.navigable_routes(html, base, lambda v: v)
+    ] == paths[:2]

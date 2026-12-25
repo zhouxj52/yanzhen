@@ -416,3 +416,47 @@ def declaration(root):
         hashlib.sha256(body).hexdigest(),
         tuple(values),
     )
+
+
+def django_postgres(app, module):
+    """Recognize the default dj_database_url binding without copying its values."""
+    import ast
+
+    source = app.joinpath(*module.split(".")).with_suffix(".py")
+    if not source.is_file() or source.is_symlink():
+        return False
+    try:
+        tree = ast.parse(source.read_bytes())
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    if not any(
+        isinstance(n, ast.Import)
+        and any(a.name == "dj_database_url" and not a.asname for a in n.names)
+        for n in tree.body
+    ):
+        return False
+    for node in tree.body:
+        if (
+            not isinstance(node, ast.Assign)
+            or len(node.targets) != 1
+            or ast.unparse(node.targets[0]) != "DATABASES['default']"
+        ):
+            continue
+        call = node.value
+        if (
+            not isinstance(call, ast.Call)
+            or ast.unparse(call.func) != "dj_database_url.config"
+            or call.args
+            or len(call.keywords) != 1
+            or call.keywords[0].arg != "default"
+        ):
+            continue
+        val = call.keywords[0].value
+        if isinstance(val, ast.JoinedStr) and val.values:
+            val = val.values[0]
+        return (
+            isinstance(val, ast.Constant)
+            and isinstance(val.value, str)
+            and val.value.startswith(("postgres://", "postgresql://"))
+        )
+    return False

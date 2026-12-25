@@ -127,3 +127,38 @@ RUN --network=none python -m pip wheel --disable-pip-version-check --no-index --
         + needle
         + b" --find-links=/wheels",
     )
+
+
+def resolve_image(root, record, option, builds):
+    """Continue a model-selected build only on new pins from the same manifest."""
+    from .environments import framework_image
+
+    pins = []
+    while True:
+        cursor = len(record)
+        pins.append(option["requirement"])
+        step = {
+            "requirement": pins[-1],
+            "manifest": option["manifest"],
+            "start": cursor,
+            "state": "blocked",
+        }
+        builds.append(step)
+        try:
+            image = framework_image(
+                root, "django", record, runtime=True, pin=pins.copy()
+            )
+        except ValueError:
+            step["end"] = len(record)
+            candidates = missing(root, record[cursor:])
+            if (
+                len(candidates) != 1
+                or candidates[0]["requirement"] in pins
+                or candidates[0]["manifest"] != option["manifest"]
+            ):
+                raise
+            step["state"] = "next"
+            option = candidates[0]
+        else:
+            step.update(state="ready", image=image, end=len(record))
+            return image

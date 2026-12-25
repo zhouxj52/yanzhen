@@ -451,3 +451,28 @@ def test_php_resolution_profile_needs_exact_lock_and_real_runtime(tmp_path):
         lock.write_text(json.dumps(data))
         with pytest.raises(ValueError):
             composer.inspect(tmp_path)
+
+
+def test_php_alternatives_use_runtime_bounds_not_simulated_version(tmp_path):
+    php(tmp_path, {"require": {"php": ">=8.2"}}, require={"php": ">=7.4 <8.4"})
+    opts=composer.runtimes(tmp_path)
+    assert [o["series"] for o in opts] == ["83"]
+    assert opts[0]["default"]=="85"
+    with pytest.raises(ValueError,match="未核实"):
+        composer.replay(tmp_path, [],runtime={**opts[0],"series":"82"})
+    php(tmp_path, {"require": {"php": ">=8.4"}}, require={"php": ">=7.4 <8.4"})
+    assert composer.runtimes(tmp_path)==[]
+
+
+def test_only_imported_development_declarations(tmp_path):
+    from yanzhen.acceptanything.environments import django_deps
+    (tmp_path/"pyproject.toml").write_text("""[project]
+dependencies = ["Django>=4", "pillow==11"]
+[dependency-groups]
+dev = ["mock-data==1.1", "formatter==2", "local==1", "pillow==8", "remote @ https://example.org/archive.zip"]
+""")
+    (tmp_path/"sample.py").write_text("from mock_data import Sample\nimport local, pillow, remote\n# import formatter")
+    (tmp_path/"local.py").touch()
+    manifest=django_deps(tmp_path,runtime=True).decode()
+    assert "mock-data==1.1" in manifest and "pillow==11" in manifest
+    assert all(s not in manifest for s in ("local==","pillow==8","formatter","remote"))

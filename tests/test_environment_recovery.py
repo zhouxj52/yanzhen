@@ -310,3 +310,49 @@ def test_replay_rejects_missing_negative_and_wrong_actor():
         changed["replays"][0]["observations"][2][key] = value
         with pytest.raises(ValueError):
             verify["verify_replays"](changed)
+
+
+def test_immutable_source_retry_only_advances_on_new_declared_pins(
+    tmp_path, monkeypatch
+):
+    import pytest
+    from yanzhen.acceptanything import environments, source_wheels
+
+    (tmp_path / "requirements.txt").write_text("First==1.0\nSecond==2.0\n")
+
+    def failure(pin):
+        return {"reason": "缺少可安装发行包 " + pin}
+
+    (option,) = source_wheels.missing(tmp_path, [failure("First==1.0")])
+    calls = []
+
+    def compile_image(root, stack, record, *, runtime, pin):
+        calls.append(pin)
+        record.append(failure("Second==2.0"))
+        raise ValueError("still unavailable")
+
+    monkeypatch.setattr(environments, "framework_image", compile_image)
+    builds = []
+    with pytest.raises(ValueError, match="still unavailable"):
+        source_wheels.resolve_image(tmp_path, [], option, builds)
+    assert calls == [["First==1.0"], ["First==1.0", "Second==2.0"]]
+    assert [x["state"] for x in builds] == ["next", "blocked"]
+    (tmp_path / "requirements.txt").write_text("Second==2.0\n")
+    with pytest.raises(ValueError, match="still unavailable"):
+        source_wheels.resolve_image(tmp_path, [], option, [])
+    assert len(calls) == 3
+
+
+def test_only_declared_default_database_can_receive_temporary_url(tmp_path):
+    from yanzhen.acceptanything.configuration import django_postgres
+
+    path = tmp_path / "settings.py"
+    for value, yes in [
+        ('default=f"postgres://{user}@{host}"', True),
+        ('default="sqlite:///file"', False),
+        ('env="OTHER",default="postgres://localhost"', False),
+    ]:
+        path.write_text(
+            f"import dj_database_url\nDATABASES['default']=dj_database_url.config({value})"
+        )
+        assert django_postgres(tmp_path, "settings") is yes

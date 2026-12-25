@@ -11,7 +11,7 @@ import re
 import secrets
 import time
 from types import SimpleNamespace
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urljoin
 
 from playwright.async_api import Error as BrowserError
 from pydantic import Field
@@ -208,6 +208,94 @@ def contrasts(steps):
     return found
 
 
+def navigable_routes(html, base, redact):
+    """Bounded grammar for non-mutating links with public navigation queries.
+
+    Discard identity and signing parameters, third-party destinations, ambiguous
+    encodings and action endpoints. No model-provided URL is followed.
+    """
+    from bs4 import BeautifulSoup
+
+    doc = BeautifulSoup(html, "html.parser")
+    origin = urlsplit(base)
+    for tag in doc.select("a[href]"):
+        if (
+            tag.has_attr("download")
+            or tag.find_parent(["template", "noscript"])
+            or tag.has_attr("hidden")
+        ):
+            continue
+        try:
+            u = urlsplit(urljoin(base, tag["href"]))
+        except ValueError:
+            continue
+        if (
+            (u.scheme, u.netloc) != (origin.scheme, origin.netloc)
+            or u.fragment
+            or not u.query
+        ):
+            continue
+        dest = u.path + "?" + u.query
+        if not re.fullmatch(
+            r"(?:page|p|u|view|category|tab|section|route|sort|lang|id|type)=[a-zA-Z0-9_./-]+(?:&(?:page|p|view|tab|section|sort|lang|id)=[a-zA-Z0-9_.-]+)*",
+            u.query,
+        ):
+            continue
+        if len({v.split("=")[0] for v in u.query.split("&")}) != len(
+            u.query.split("&")
+        ):
+            continue
+        label = tag.get_text(" ", strip=True)
+        if (
+            not label
+            or not public_label(label, redact)
+            or not path_ok(u.path)
+            or not path_ok("/" + u.query.replace("=/", "=").replace("=", "/").replace("&", "/"))
+        ):
+            continue
+        if (
+            len(dest) > 255
+            or not safe(dest)
+            or redact(dest) != dest
+            or DENY.search(dest + " " + label)
+            or re.search(
+                r"(?i)\.\.|//|[\w-]{22}|\d{7}|secret|key|private|profile|erase|drop|flush|reset|write|edit|create|sign|token|purge|activate|confirm|update|enable|disable|publish|change|cancel|pay|order|submit|download|execute",
+                dest,
+            )
+        ):
+            continue
+        yield {"kind": "open", "path": dest, "label": label}
+
+
+def pending_checks(steps, actors):
+    """Suggest the next missing evidence, without preselecting the next action."""
+    writes = {}
+    for i, r in enumerate(steps, 1):
+        a = r.get("action") or {}
+        if r["status"] == "executed" and a.get("kind") in ("create", "create_api"):
+            writes[a["slot"]] = {
+                "goal": r["goal"],
+                "writer": r["actor"],
+                "write": i,
+                "observed_by": [],
+                "available_readers": list(actors),
+            }
+    for edge in summarize(steps):
+        x = writes[edge["slot"]]
+        if edge["reader"] in x["available_readers"]:
+            x["available_readers"].remove(edge["reader"])
+            x["observed_by"].append(edge["reader"])
+    for slot, record in writes.items():
+        record["searches"] = [
+            r["action"]["slot"]
+            for r in steps[record["write"] :]
+            if r["status"] == "executed"
+            and r["action"]["kind"] == "search"
+            and r["action"]["slot"] in (slot, "absent", "clear")
+        ]
+    return writes
+
+
 def editor(page, row):
     locator = page.get_by_label if row["by"] == "label" else page.get_by_placeholder
     return locator(row["name"], exact=True)
@@ -236,6 +324,8 @@ class Explorer:
         self.uncertain = set()
         self.serial = 0
         self.last_read = {}
+        self.explored = set()
+        self.destinations = {}
 
     async def page(self):
         page = await self.tool.page(self.actor)
@@ -305,7 +395,12 @@ class Explorer:
             for k, m in self.markers.items()
         }
         opts = []
-        for o in candidates(await page.content(), page.url):
+        markup = await page.content()
+        for dest in navigable_routes(markup, page.url, self.tool.redact):
+            self.destinations[dest["path"]] = dest["label"]
+            if self.tool.policy.validate(dest["path"]) != page.url and dest not in opts:
+                opts.append(dest)
+        for o in candidates(markup, page.url):
             if not all(
                 public_label(o.get(key, ""), self.tool.redact)
                 for key in ("label", "path", "field")
@@ -349,6 +444,9 @@ class Explorer:
         if page.url != self.target.base_url:
             opts.append({"kind": "home"})
         opts.append({"kind": "reload"})
+        current = url.path + "?" + url.query
+        if url.query and current in self.destinations:
+            path = current
         state = {"path": path, "counts": counts, "actor": self.actor}
         if await page.locator("input[type=password]:visible").count():
             state["identity_prompt"] = True
@@ -570,6 +668,19 @@ class Explorer:
                     "reason": "当前页面要求身份，未准备可用会话或独立操作",
                 }
                 return "identity_required"
+            # Compare stable business affordances, independent of cosmetic toggles.
+            business = [
+                a
+                for a in self.public(menu)
+                if a["kind"] not in {"switch", "home", "reload", "reveal"}
+            ]
+            context = digest([before, business])
+            menu = [
+                a
+                for a in menu
+                if a["kind"] not in {"switch", "reveal", "reload", "home"}
+                or digest([context, a]) not in self.explored
+            ]
             public = self.public(menu)
             fingerprint = digest([before, public])
             # Prioritize new evidence. Never retry the same ineffective move
@@ -596,6 +707,8 @@ class Explorer:
                     "browser_error表示页面无法核实，独立的接口仍可使用。写入后的HTTP响应不能替代单独读回。不要重复无效操作。不要把页面打开当成目标完成。没有可推进的操作或已取得充分证据才选choice=0结束本组。"
                     "history中显示受阻的写入不可当作已创建。核实同一对象的持久化、不同身份可见性时，要针对原有对象查找独立证据。若只能反复打开已经访问的页面则停止。"
                     "evidence为本次已取得的对象、检索对照及读回。identity_prompt表示出现身份表单，不尝试登录，换用已有会话或其他入口。"
+                    "pending_checks 跟踪真实写入、已读回的角色和可选择的读者。写入后先用新请求重查同一标记。如果读回失败，尝试其他列表或接口。"
+                    "结合独立依据判断还需要哪些角色或反例，未观察到不等于禁止。不要把切换会话或响应码当成读回。"
                     "只选择 goals 和 choices 当前显示的编号，选编号前先核实目标是否依赖未取得的账号或对象。"
                     "以一个可以读回的完整目标为先，选择业务路径和验证动作，遇到阻碍可换身份、入口或目标。"
                     "先有真实写入回执再核对记录。没有 writes 时不能声称已创建。若先前工具编号无效，改用本轮可见编号。"
@@ -608,6 +721,7 @@ class Explorer:
                     "goal": list(range(1, len(group) + 1)),
                     "choice": list(range(len(public) + 1)),
                 },
+                "pending_checks": pending_checks(j["steps"], self.policy["actors"]),
                 "objects": json.loads(json.dumps(self.last_read)),
                 "history": history[-10:],
                 "choices": {str(i): o for i, o in enumerate(public, 1)},
@@ -632,6 +746,7 @@ class Explorer:
                 "batch": [x["id"] for x in group],
                 "input_digest": digest(prompt),
                 "memory": prompt["objects"],
+                "pending_checks": prompt["pending_checks"],
             }
             j["steps"].append(row)
             self.save()
@@ -773,8 +888,11 @@ class Explorer:
             )
             if row.get("action") and row["status"] == "executed":
                 if row["action"]["kind"] in ("create", "create_api"):
+                    self.explored.clear()
                     tried.clear()
                     queries.clear()
+                elif row["action"]["kind"] in {"switch", "reveal", "reload", "home"}:
+                    self.explored.add(digest([context, row["action"]]))
                 elif row["action"]["kind"] == "search":
                     a = row["action"]
                     queries.add((row["actor"], a["path"], a["field"], a["slot"]))
@@ -827,11 +945,14 @@ class Explorer:
                 self.save,
             )
             reader.actor = edge["reader"]
+            reader.destinations = dict(self.destinations)
             reader.markers = {slot: write["marker"], "absent": trial["control"]}
             try:
                 async with asyncio.timeout(65):
                     require(
-                        path_ok(path) and not DENY.search(path) and safe(path),
+                        (path_ok(path) or path in self.destinations)
+                        and not DENY.search(path)
+                        and safe(path),
                         "读回地址不可用",
                     )
                     if api:
@@ -852,7 +973,7 @@ class Explorer:
                         require(
                             response
                             and response.status == 200
-                            and urlsplit(page.url).path == path,
+                            and page.url == reader.tool.policy.validate(path),
                             "读回页面不可用",
                         )
                         view, menu = await reader.ui_snapshot()

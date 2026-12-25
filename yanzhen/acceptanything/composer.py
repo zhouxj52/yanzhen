@@ -223,9 +223,42 @@ def obtain_files(directory, packages):
         )
 
 
-def replay(root, record):
-    from .sandbox import obtain, local
+def runtimes(root):
+    """Use upper bounds to rank fallbacks. Composer still verifies the actual platform."""
+    spec = json.loads((root / "composer.json").read_bytes(), object_pairs_hook=unique)
+    lock = json.loads((root / "composer.lock").read_bytes(), object_pairs_hook=unique)
+    _, default, _ = inspect(root)
+    declarations = [spec, *lock["packages"]]
+    versions = ["85", "84", "83"]
+    evidence = []
+    for pkg in declarations:
+        constraint = pkg.get("require", {}).get("php", "")
+        if not isinstance(constraint, str) or any(ch in constraint for ch in "|,()"):
+            continue
+        for sign, major, minor in re.findall(
+            r"(?:^|\s)(<|>=)(\d)\.(\d)(?:\.0)?(?=\s|$)", constraint
+        ):
+            bound = major + minor
+            versions = [
+                v for v in versions if ((v < bound) if sign == "<" else (v >= bound))
+            ]
+            evidence.append(sign + major + "." + minor)
+    return [
+        {
+            "kind": "composer_runtime",
+            "series": v,
+            "default": default,
+            "bounds": sorted(set(evidence)),
+            "source": hashlib.sha256((root / "composer.lock").read_bytes()).hexdigest(),
+        }
+        for v in versions
+        if v != default
+    ]
+
+
+def replay(root, record, *, runtime=None):
     from .runtime import diagnostic
+    from .sandbox import local, obtain
 
     event = dict(
         stack="php",
@@ -240,6 +273,9 @@ def replay(root, record):
         vendor, series, packages = inspect(root)
     except (KeyError, AttributeError, TypeError) as e:
         raise ValueError("Composer 声明结构无效") from e
+    if runtime is not None:
+        require(runtime in runtimes(root),"未核实的 PHP 版本")
+        series=runtime["series"]
     inputs = {
         f: hashlib.sha256((root / f).read_bytes()).hexdigest()
         for f in ("composer.json", "composer.lock")
@@ -342,7 +378,7 @@ def sample_copy(root):
             extension = re.fullmatch(
                 r"(.+?)[-_](?:example|sample|dist|default|template)\.php",
                 src.name,
-                re.I,
+                re.IGNORECASE,
             )
             if (
                 not extension

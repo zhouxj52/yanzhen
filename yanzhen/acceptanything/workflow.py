@@ -60,10 +60,13 @@ class Submission(Strict):
     )
     isolated: bool = False
     authorized: Literal[True]
+    resume_reading: str | None = Field(default=None, pattern="^[0-9a-f]{32}$")
     parent: str | None = Field(default=None, pattern="^[0-9a-f]{32}$")
 
     @model_validator(mode="after")
     def inputs(self):
+        if self.resume_reading and (self.url or self.parent or self.ref_kind!="commit"):
+            raise ValueError("续读仅适用于固定提交的自动验收")
         if self.brief or self.scope_confirmed:
             if self.url or not obligations.external(self.brief):
                 raise ValueError("独立要求仅适用于仓库自动验收，确认范围时须有必验条目")
@@ -351,9 +354,18 @@ class Job:
                 progress()
 
             async def read_basis():
+                previous={}
+                if self.req.resume_reading:
+                    from .checkpoint import index
+                    try:
+                        old=await self.thread(load,self.req.resume_reading,True)
+                        require(old["request"]["repository"]==self.req.repository and old["request"].get("brief","")==self.req.brief,"仓库或独立依据变化")
+                        previous=index(old,self.project)
+                    except Exception as exc:
+                        self.gap("checkpoint","历史证据无法复用 "+type(exc).__name__,kind="coverage")
                 try:
                     await exploration.interpret(
-                        self.scope, self.flow_model, progress, executable=ready
+                        self.scope, self.flow_model, progress, executable=ready,previous=previous
                     )
                 except Exception as exc:
                     self.gap("reading", type(exc).__name__, kind="generation")

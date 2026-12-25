@@ -997,6 +997,11 @@ class Sandbox:
                 dict(name=n, root=p.relative_to(self.root).as_posix())
                 for n, p, _ in apps
             ]
+        self.launch_apps(apps)
+
+    def launch_apps(self, apps):
+        from .assets import member
+        inputs = self.project["provenance"].get("inputs", {})
         images = {}
 
         def image(path, kind):

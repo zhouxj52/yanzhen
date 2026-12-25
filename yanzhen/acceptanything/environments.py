@@ -21,6 +21,52 @@ def django_root(root):
     return min(options, key=lambda p: (len(p.parts), str(p))) if options else None
 
 
+def imported_extras(root, tables):
+    """Only project-declared development packages with a matching static import."""
+    import ast
+    from packaging.utils import canonicalize_name
+
+    candidates = {}
+    for table in tables:
+        for name in ("dev", "development"):
+            for line in table.get(name, []):
+                if not isinstance(line, str):
+                    continue
+                try:
+                    req = Requirement(line)
+                except ValueError:
+                    continue
+                if not req.url and not req.extras:
+                    candidates.setdefault(canonicalize_name(req.name), set()).add(line)
+    if not candidates:
+        return []
+    used = set()
+    for file in root.rglob("*.py"):
+        if file.is_symlink() or any(
+            p in {"vendor", "node_modules", "examples", "docs", "build", "dist"}
+            or p.startswith(".")
+            for p in file.relative_to(root).parts
+        ):
+            continue
+        try:
+            tree = ast.parse(file.read_bytes())
+        except (SyntaxError, ValueError, RecursionError):
+            continue
+        for node in ast.walk(tree):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [v.name for v in node.names]
+            elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+                names = [node.module]
+            for module in names:
+                top = module.split(".")[0]
+                if not (root / top).exists() and not (root / (top + ".py")).exists():
+                    used.add(canonicalize_name(top))
+    return sorted(
+        next(iter(v)) for k, v in candidates.items() if k in used and len(v) == 1
+    )
+
+
 def django_deps(root, *, runtime=False, version=None):
     spec = tomllib.loads(read(root / "pyproject.toml"))
     proj = spec.get("project", {})
@@ -77,6 +123,17 @@ def django_deps(root, *, runtime=False, version=None):
             if p.is_file() and (not runtime or p.name == "requirements.txt"):
                 include(p)
     require(lines, "未找到静态依赖声明")
+    if proj.get("dependencies"):
+        extra = imported_extras(
+            root,
+            [proj.get("optional-dependencies", {}), spec.get("dependency-groups", {})],
+        )
+        from packaging.utils import canonicalize_name
+
+        existing = {canonicalize_name(Requirement(v).name) for v in lines}
+        lines.extend(
+            x for x in extra if canonicalize_name(Requirement(x).name) not in existing
+        )
     if runtime:
         # The isolated server uses Django runserver. Production WSGI process
         # managers are not a substitute for runtime application dependencies.
@@ -217,7 +274,15 @@ def framework_image(
         recipe = files["Dockerfile"] = prepare(files, recipe, pin, record)
     key = hashlib.sha256(
         recipe
-        + (b"".join(hashlib.sha256(files[key]).digest() for key in sorted(files) if key.startswith("release")) if pin else b"")
+        + (
+            b"".join(
+                hashlib.sha256(files[key]).digest()
+                for key in sorted(files)
+                if key.startswith("release")
+            )
+            if pin
+            else b""
+        )
         + manifest
         + files.get("constraints.txt", b"")
     ).hexdigest()
@@ -507,7 +572,12 @@ def launch(sb, image, rel, module):
     )
     if basis and rel == ".":
         project["django_command"] = basis.relative_to(sb.root).as_posix()
-    from .configuration import django_storage, django_variables, django_test_profile
+    from .configuration import (
+        django_storage,
+        django_variables,
+        django_test_profile,
+        django_postgres,
+    )
 
     if project.get("django_command"):
         profile = django_test_profile(sb.root / rel)
@@ -543,6 +613,15 @@ def launch(sb, image, rel, module):
             "scope": "isolated",
             "parity": "unverified",
         }
+    elif django_postgres(sb.root / rel, module[1]):
+        sb.infrastructure("database", ("postgres", "16-alpine"))
+        env["DATABASE_URL"] = f"postgresql://runner:{sb.secret}@database:5432/test"
+        sb.info["storage_profile"] = {
+            "backend": "postgresql",
+            "variables": ["DATABASE_URL"],
+            "scope": "isolated",
+            "parity": "unverified",
+        }
     runner = ROOT / "scripts/fusion-runner/prepare_django.py"
     ident = sb.start(
         "application",
@@ -556,8 +635,12 @@ def launch(sb, image, rel, module):
         env,
         source=True,
         entry="/bin/sh",
-        extras=["--mount", f"type=bind,source={runner},target=/runner.py,readonly",
-                "--mount",f"type=bind,source={runner.with_name('declared_data.py')},target=/declared_data.py,readonly"],
+        extras=[
+            "--mount",
+            f"type=bind,source={runner},target=/runner.py,readonly",
+            "--mount",
+            f"type=bind,source={runner.with_name('declared_data.py')},target=/declared_data.py,readonly",
+        ],
     )
     sb.primary = ("application", 8000)
     sb.info["services"][-1].update(entry=rel + "/manage.py runserver", port=8000)
@@ -673,7 +756,7 @@ def php_suites(root):
     return result
 
 
-def serve_php(sb):
+def serve_php(sb, *, runtime=None):
     from . import composer
 
     vendor = ""
@@ -686,7 +769,11 @@ def serve_php(sb):
         and (project / "composer.json").is_file()
         and not (project / "vendor/autoload.php").is_file()
     ):
-        image, vendor = composer.replay(project, sb.info["dependencies"])
+        image, vendor = composer.replay(
+            project,
+            sb.info["dependencies"],
+            **({"runtime": runtime} if runtime else {}),
+        )
         install = composer.MOUNT
     else:
         image = framework_image(sb.root, "php", sb.info["dependencies"])

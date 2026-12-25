@@ -586,11 +586,16 @@ function routeSummary(ledgers) {
 function recoveryPanel(s) {
   const env=s.automation?.environment, attempts=env?.recovery || [];
   const cmd=s.automation?.command, result=s.command_result;
-  const methods={declared_config:"部署模板",ci_sqlite:"CI 测试配置",source_wheel:"离线构建依赖",staged_node:"发布清单",workspace_node:"工作区服务",wizard:"首次安装",listen:"监听端口",entry:"服务入口"};
+  const methods={composer_runtime:"PHP 运行时选版",declared_config:"部署模板",ci_sqlite:"CI 测试配置",source_wheel:"离线构建依赖",staged_node:"发布清单",workspace_node:"工作区服务",wizard:"首次安装",listen:"监听端口",entry:"服务入口"};
   const states={planning:"模型研判中",unavailable:"选择无效或无响应",selected:"执行中",declined:"未采用",ready:"入口有响应",verified:"身份已核对",blocked:"未就绪"};
   const labels={baseline:"初始集合",create:"创建记录",find:"按标记查询",miss:"无匹配对照",list:"重新读取集合"};
   const trialStatus={pass:"两轮一致",review:"结果有差异",blocked:"证据不足"};
   let html="";
+  const saved=s.automation?.discovery?.reading?.filter(b=>b.checkpoint)||[];
+  if(saved.length){
+    html+=card("原文续读",'<div class="basis"><p>沿用 '+saved.length+' 批已核对原文 · 本次重新执行</p>'+
+      details("历史任务与证据摘要",saved.map(b=>({job:b.checkpoint.parent,archive:b.checkpoint.archive,call:b.checkpoint.call,accepted:b.accepted})))+'</div>');
+  }
   const publication=s.automation?.publication, run=s.publication_result;
   if(publication?.contract){
     const selected=publication.selection;
@@ -601,6 +606,10 @@ function recoveryPanel(s) {
       esc(option.actor+" → 匿名读者 · "+(status[run?.verdict]||"等待执行"))+'</p>'+
       (run?.reads||[]).map(r=>'<p>'+esc([phase[r.phase],r.kind.toUpperCase(),"HTTP "+r.http,"新标题 "+(r.matched??"—"),"无匹配对照 "+(r.negative??"—")].join(" · "))+'</p>').join("")+
       details("模型选择与订阅回执",{selected,option,run})+'</div>');
+  }
+  if(env?.assembly){
+    const g=env.assembly;
+    html+=card("服务编排",'<div class="basis"><b>'+esc(states[g.state]||g.state)+'</b><p>'+esc(g.selection?.purpose||g.error||"")+'</p>'+details("组件来源与启动回执",g)+'</div>');
   }
   if(attempts.length || env?.ready?.partial) {
     html+=card("环境恢复",'<div class="basis">'+
