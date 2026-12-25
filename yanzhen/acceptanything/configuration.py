@@ -81,6 +81,117 @@ def django_variables(app, module):
     return variables
 
 
+def _databases(file):
+    import ast
+
+    try:
+        result = ast.parse(file.read_text(errors="replace"))
+    except (OSError, SyntaxError, RecursionError):
+        return
+    for node in ast.walk(result):
+        if not (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "DATABASES"
+            and isinstance(node.value, ast.Dict)
+        ):
+            continue
+        for key, v in zip(node.value.keys, node.value.values, strict=True):
+            if (
+                isinstance(key, ast.Constant)
+                and key.value == "default"
+                and isinstance(v, ast.Dict)
+            ):
+                yield {
+                    k.value: x
+                    for k, x in zip(v.keys, v.values, strict=True)
+                    if isinstance(k, ast.Constant) and isinstance(k.value, str)
+                }
+
+
+def django_test_profile(app):
+    """Use a unique self-contained CI test profile, never any workflow commands."""
+    import ast
+    import yaml
+
+    class ProfileLoader(yaml.SafeLoader):
+        # Unrelated workflow triggers may use aliases. Never merge keys,
+        # expand alias graphs or silently overwrite conflicting declarations.
+        def compose_node(self, parent, index):
+            if self.check_event(yaml.AliasEvent):
+                self.get_event()
+                return yaml.ScalarNode("tag:yaml.org,2002:null", "")
+            return super().compose_node(parent, index)
+
+        def construct_mapping(self, node, deep=False):
+            if any(k.tag == "tag:yaml.org,2002:merge" for k, _ in node.value):
+                raise ValueError("merged keys")
+            data = super().construct_mapping(node, deep=deep)
+            if len(data) != len(node.value):
+                raise ValueError("duplicate keys")
+            return data
+
+    choices = {}
+    for workflow in sorted((app / ".github/workflows").glob("*.y*ml")):
+        if workflow.is_symlink():
+            continue
+        try:
+            obj = yaml.load(workflow.read_text(errors="replace"), Loader=ProfileLoader)
+        except (yaml.YAMLError, ValueError, RecursionError):
+            continue
+        if not isinstance(obj, dict) or not isinstance(obj.get("jobs"), dict):
+            continue
+        for job in obj["jobs"].values():
+            if not isinstance(job, dict) or not isinstance(job.get("steps"), list):
+                continue
+            for step in job["steps"]:
+                if not isinstance(step, dict) or not isinstance(step.get("run"), str):
+                    continue
+                if (
+                    not re.search(
+                        r"(?m)^\s*(?:[\w./-]+\s+)*(?:\./)?manage\.py\s+test(?:\s|$)",
+                        step["run"],
+                    )
+                    or "--settings" in step["run"]
+                    or "DJANGO_SETTINGS_MODULE" in step["run"]
+                ):
+                    continue
+                contexts = [item.get("env", {}) for item in (obj, job, step)]
+                if not all(isinstance(item, dict) for item in contexts):
+                    continue
+                module = {k: v for item in contexts for k, v in item.items()}.get(
+                    "DJANGO_SETTINGS_MODULE"
+                )
+                if not isinstance(module, str) or not re.fullmatch(
+                    r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", module
+                ):
+                    continue
+                f = app.joinpath(*module.split(".")).with_suffix(".py")
+                if (
+                    not f.is_file()
+                    or f.is_symlink()
+                    or not f.resolve().is_relative_to(app.resolve())
+                ):
+                    continue
+                rows = list(_databases(f))
+                if (
+                    len(rows) != 1
+                    or not isinstance(rows[0].get("ENGINE"), ast.Constant)
+                    or rows[0]["ENGINE"].value != "django.db.backends.sqlite3"
+                ):
+                    continue
+                choices[module] = workflow.relative_to(app).as_posix()
+    if len(choices) == 1:
+        mod, src = next(iter(choices.items()))
+        return {
+            "module": mod,
+            "source": src,
+            "backend": "sqlite3",
+            "scope": "native-only",
+        }
+
+
 def django_storage(app, module):
     """Bind required Django default storage variables only when a sibling
     configuration explicitly declares SQLite. Never reuse connection values."""
@@ -90,34 +201,8 @@ def django_storage(app, module):
     if not source.is_file() or source.is_symlink():
         return {}
 
-    def databases(file):
-        try:
-            result = ast.parse(file.read_text(errors="replace"))
-        except (OSError, SyntaxError, RecursionError):
-            return
-        for node in ast.walk(result):
-            if not (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-                and node.targets[0].id == "DATABASES"
-                and isinstance(node.value, ast.Dict)
-            ):
-                continue
-            for key, v in zip(node.value.keys, node.value.values, strict=True):
-                if (
-                    isinstance(key, ast.Constant)
-                    and key.value == "default"
-                    and isinstance(v, ast.Dict)
-                ):
-                    yield {
-                        k.value: x
-                        for k, x in zip(v.keys, v.values, strict=True)
-                        if isinstance(k, ast.Constant) and isinstance(k.value, str)
-                    }
-
     candidates = set()
-    for row in databases(source):
+    for row in _databases(source):
         names = []
         for field in ["ENGINE", "NAME"]:
             value = row.get(field)
@@ -142,7 +227,7 @@ def django_storage(app, module):
     for f in sorted(source.parent.glob("*.py")):
         if f.is_symlink():
             continue
-        for row in databases(f):
+        for row in _databases(f):
             engine = row.get("ENGINE")
             if (
                 isinstance(engine, ast.Constant)

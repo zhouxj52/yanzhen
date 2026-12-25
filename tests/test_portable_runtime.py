@@ -434,3 +434,20 @@ def test_preserve_version_wildcard():
     assert runtime.diagnostic(
         b"No matching distribution found for mypkg==2.3.*"
     ).endswith("mypkg==2.3.*")
+
+
+def test_php_resolution_profile_needs_exact_lock_and_real_runtime(tmp_path):
+    profile = {"php": "8.3.12"}
+    php(tmp_path, {"config": {"platform": profile}, "require": {"php": ">=8.3"}})
+    lock = tmp_path / "composer.lock"
+    with pytest.raises(ValueError, match="平台版本"):
+        composer.inspect(tmp_path)
+    data = json.loads(lock.read_text())
+    data["platform-overrides"] = profile
+    lock.write_text(json.dumps(data))
+    assert composer.inspect(tmp_path)[:2] == ("vendor", "85")
+    for override in ({"php": "8.3.11"}, {"ext-curl": False, "php": "8.3.12"}):
+        data["platform-overrides"] = override
+        lock.write_text(json.dumps(data))
+        with pytest.raises(ValueError):
+            composer.inspect(tmp_path)

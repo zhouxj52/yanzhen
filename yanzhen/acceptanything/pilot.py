@@ -248,7 +248,9 @@ class Explorer:
         # Dynamic pages may not have a conventional form. Support editable
         # controls without granting JS-triggered writes or handing out values.
         rows = await page.locator("input,textarea,[contenteditable=true]").evaluate_all("""elements=>elements.flatMap(el=>{
-            if(!el.checkVisibility() || el.disabled || el.readOnly || el.form?.method==='post')return [];
+            if(!el.checkVisibility() || el.disabled || el.readOnly || el.form?.method==='post' ||
+               el.form?.querySelector('input[type=password]') ||
+               ['username','current-password','new-password','one-time-code'].includes(el.autocomplete))return [];
             const type=el.type || 'editor';
             if(!['text','search','textarea','editor'].includes(type))return [];
             const name=el.getAttribute('aria-label')||el.getAttribute('placeholder');
@@ -346,7 +348,13 @@ class Explorer:
         if page.url != self.target.base_url:
             opts.append({"kind": "home"})
         opts.append({"kind": "reload"})
-        return {"path": path, "counts": counts, "actor": self.actor}, self.options(opts)
+        state = {"path": path, "counts": counts, "actor": self.actor}
+        if await page.locator("input[type=password]:visible").count():
+            state["identity_prompt"] = True
+            # Input without a declared form may still be bound to a JS
+            # sign-in handler. Never substitute a generated record for a user.
+            opts = [o for o in opts if o["kind"] not in ("enter", "fill", "create")]
+        return state, self.options(opts)
 
     def options(self, opts):
         opts.extend(api_options(self.discovery, self.actor))
@@ -496,6 +504,11 @@ class Explorer:
                     )
                     r["query"] = marker
                 if kind == "create":
+                    # A script may delay the navigation until after the click
+                    # handler returns. Keep the original single-use form guard.
+                    async with asyncio.timeout(8):
+                        while not tool.form_sent:
+                            await asyncio.sleep(0.1)
                     require(tool.form_sent, "未观察到授权提交")
                     result = await asyncio.wait_for(tool.submission.response(), 8)
                     require(result is not None, "表单回执缺失")
@@ -542,6 +555,17 @@ class Explorer:
                 if a["kind"] != "search"
                 or (self.actor, a["path"], a["field"], a["slot"]) not in queries
             ]
+            if (
+                before.get("identity_prompt")
+                and not self.target.identities
+                and not any(a["kind"] not in ("reload", "home", "reveal") for a in menu)
+            ):
+                j["batches"][-1]["obstacle"] = {
+                    "actor": self.actor,
+                    "view": before,
+                    "reason": "当前页面要求身份，未准备可用会话或独立操作",
+                }
+                return "identity_required"
             public = self.public(menu)
             fingerprint = digest([before, public])
             # Prioritize new evidence. Never retry the same ineffective move
@@ -566,6 +590,8 @@ class Explorer:
                     "从目标中选一个可推进的，逐步操作，依据每次反馈调整。优先通过新建带标记的数据再重新打开列表或读API核对，必要时换身份。"
                     "fill输入测试标记，enter提交本次输入，reveal打开面板，switch换身份。搜索先用实际已创建的R编号，再用absent无匹配、clear清空作对照。counts表示页面精确显示的标记数。"
                     "browser_error表示页面无法核实，独立的接口仍可使用。写入后的HTTP响应不能替代单独读回。不要重复无效操作。不要把页面打开当成目标完成。没有可推进的操作或已取得充分证据才选choice=0结束本组。"
+                    "history中显示受阻的写入不可当作已创建。核实同一对象的持久化、不同身份可见性时，要针对原有对象查找独立证据。若只能反复打开已经访问的页面则停止。"
+                    "evidence为本次已取得的对象、检索对照及读回。identity_prompt表示出现身份表单，不尝试登录，换用已有会话或其他入口。"
                     "goal和choice填对应数字，purpose用中文简述本步操作目的或具体停止原因，不下结论。"
                 ),
                 "goals": {str(i): x for i, x in enumerate(group, 1)},
@@ -573,7 +599,16 @@ class Explorer:
                 "objects": json.loads(json.dumps(self.last_read)),
                 "history": history[-10:],
                 "choices": {str(i): o for i, o in enumerate(public, 1)},
-                "example": {"goal": 1, "choice": 1, "purpose": "本次要核对的行为"},
+                "evidence": {
+                    "writes": [
+                        r["action"]["slot"]
+                        for r in j["steps"]
+                        if r["status"] == "executed"
+                        and r["action"]["kind"] in ("create", "create_api")
+                    ],
+                    "contrasts": contrasts(j["steps"]),
+                    "readbacks": summarize(j["steps"])[-8:],
+                },
             }
             row = {
                 "actor": self.actor,
@@ -723,12 +758,7 @@ class Explorer:
                 elif row["action"]["kind"] == "search":
                     a = row["action"]
                     queries.add((row["actor"], a["path"], a["field"], a["slot"]))
-                elif row["action"]["kind"] not in (
-                    "read_api",
-                    "reload",
-                    "home",
-                    "switch",
-                ):
+                elif row["action"]["kind"] not in ("read_api", "switch"):
                     tried.setdefault(fingerprint, set()).add(digest(row["action"]))
             key = digest([fingerprint, row.get("action")])
             stale = stale + 1 if key in seen or row["status"] == "blocked" else 0

@@ -37,7 +37,9 @@ class Decisions:
         return schema(goal=1, choice=choice, purpose="检查状态")
 
 
-async def site(decisions, broken=False, source=True, api=False):
+async def site(
+    decisions, broken=False, source=True, api=False, delayed=False, signin=False
+):
     values = []
     app = web.Application()
 
@@ -52,6 +54,13 @@ async def site(decisions, broken=False, source=True, api=False):
             "<form action='/'><input name='search'><button>Search</button></form><ul>"
         )
         body += "".join("<li>" + v + "</li>" for v in values if broken or q in v)
+        if signin:
+            return web.Response(
+                text='<input placeholder="Username"><input type="password">',
+                content_type="text/html",
+            )
+        if delayed:
+            body += "<script>const f=document.querySelector('form'); f.onsubmit=e=>{e.preventDefault();setTimeout(()=>f.submit(),430)}</script>"
         return web.Response(text=body + "</ul></main>", content_type="text/html")
 
     async def objects(req):
@@ -74,7 +83,7 @@ async def site(decisions, broken=False, source=True, api=False):
         base_url=base + "/",
         environment="test",
         authorized=True,
-        identities={"author": {}, "reader": {}},
+        identities={} if signin else {"author": {}, "reader": {}},
     )
     bind(
         target,
@@ -323,3 +332,19 @@ def test_query_does_not_repeat_on_url_or_count_change():
             a.get("slot") == "R1" and a["kind"] == "search"
             for a in j["steps"][i]["choices"]
         )
+
+
+def test_async_submit_has_one_receipt():
+    model = Decisions([("create", ""), ("reload", "")])
+    j, values = asyncio.run(site(model, delayed=True))
+    assert len(values) == 1
+    assert j["steps"][0]["status"] == "executed", j
+    assert pilot.summarize(j["steps"])[0]["count"] == 1
+
+
+def test_missing_identity_retains_obstacle_without_synthetic_login():
+    decisions = Decisions([])
+    j, records = asyncio.run(site(decisions, signin=True))
+    assert not records and not decisions.calls
+    assert j["batches"][0]["stop"] == "identity_required"
+    assert j["batches"][0]["obstacle"]["view"]["identity_prompt"] is True

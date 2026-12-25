@@ -365,7 +365,21 @@ def execute(project, runner, external=()):
                     "SETUPTOOLS_SCM_PRETEND_VERSION=" + version,
                     *common[1:],
                 )
-            if django:
+            if direct and project.get("django_test_profile"):
+                from .configuration import django_test_profile
+
+                profile = django_test_profile(source / subdir)
+                require(
+                    profile and profile == project["django_test_profile"],
+                    "自测配置未能在快照中复核",
+                )
+                common = (
+                    "exec",
+                    "-e",
+                    "DJANGO_SETTINGS_MODULE=" + profile["module"],
+                    *common[1:],
+                )
+            elif django:
                 from .configuration import django_storage
 
                 storage = django_storage(source / subdir, project["django_settings"])

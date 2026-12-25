@@ -1515,6 +1515,9 @@ class Sandbox:
         with httpx.Client(
             base_url=self.origin, trust_env=False, timeout=2, follow_redirects=False
         ) as client:
+            observations = self.info.setdefault("readiness_history", [])
+            history = {}
+            observations.append(history)
             for _ in range(
                 600
                 if any(
@@ -1531,6 +1534,8 @@ class Sandbox:
                         # A server rendering a missing frontend for unknown paths
                         # may still expose an API. Check both services independently.
                         response = client.get("/api/")
+                    code = str(response.status_code)
+                    history[code] = history.get(code, 0) + 1
                     if response.status_code < 500 and (
                         not self.ui or client.get("/").status_code == 200
                     ):
@@ -1542,8 +1547,9 @@ class Sandbox:
                         )
                         MANAGED_ORIGINS.add(self.origin)
                         return
-                except httpx.HTTPError:
-                    pass
+                except httpx.HTTPError as exc:
+                    code = type(exc).__name__
+                    history[code] = history.get(code, 0) + 1
                 if self.primary and not call(
                     "inspect",
                     "--format",

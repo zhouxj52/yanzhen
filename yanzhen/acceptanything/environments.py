@@ -497,7 +497,13 @@ def launch(sb, image, rel, module):
     )
     if basis and rel == ".":
         project["django_command"] = basis.relative_to(sb.root).as_posix()
-    from .configuration import django_storage, django_variables
+    from .configuration import django_storage, django_variables, django_test_profile
+
+    if project.get("django_command"):
+        profile = django_test_profile(sb.root / rel)
+        if profile:
+            project["django_test_profile"] = profile
+            sb.info["native_profile"] = profile
 
     bindings = django_variables(sb.root / rel, module[1])
     data = {"secret": sb.secret, "hosts": "127.0.0.1,localhost"}

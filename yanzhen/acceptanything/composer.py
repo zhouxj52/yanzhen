@@ -38,11 +38,30 @@ def inspect(root):
         "Composer 锁文件不完整",
     )
     cfg = spec.get("config", {})
+    require(isinstance(cfg, dict), "Composer 配置必须是对象")
+    require(
+        not any(
+            isinstance(pkg, dict) and pkg.get("type") == "composer-plugin"
+            for pkg in lock["packages"]
+        ),
+        "Composer 运行时包含安装插件，隔离还原不执行项目插件",
+    )
+    if "platform" in cfg or "platform-overrides" in lock:
+        profile = cfg.get("platform")
+        require(
+            isinstance(profile, dict)
+            and set(profile) == {"php"}
+            and isinstance(profile.get("php"), str)
+            and re.fullmatch(r"8\.[0-9]\.[0-9]{1,3}", profile["php"])
+            and profile == lock.get("platform-overrides"),
+            "Composer PHP 平台版本与锁不符或含扩展模拟",
+        )
     require(
         isinstance(cfg, dict)
         and set(cfg)
         <= {
             "vendor-dir",
+            "platform",
             "allow-plugins",
             "platform-check",
             "optimize-autoloader",
@@ -226,6 +245,15 @@ def replay(root, record):
         for f in ("composer.json", "composer.lock")
     }
     event.update(vendor=vendor, series=series, inputs=inputs, count=len(packages))
+    profile = json.loads((root / "composer.lock").read_bytes()).get(
+        "platform-overrides"
+    )
+    if profile:
+        # Resolution metadata is not evidence of actual platform compatibility.
+        # The offline image still has to pass check-platform-reqs --no-dev.
+        event.update(
+            locked_php=profile["php"], runtime_check="check-platform-reqs --no-dev"
+        )
     base, tag = obtain("composer:2", ["mirror.gcr.io/library/composer:2"])
     spec = (ROOT / "scripts" / "fusion-runner" / "Dockerfile.composer").read_text()
     recipe = (
