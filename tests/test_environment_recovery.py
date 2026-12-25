@@ -366,3 +366,20 @@ def test_listener_observation_only_classifies_declared_port():
     assert recovery.declared_binding(rows, 8080) == ["loopback"]
     assert recovery.declared_binding(rows, 8081) == ["wildcard"]
     assert recovery.declared_binding(rows, 80) == []
+
+
+def test_dependency_failure_is_visible_before_service_exists():
+    record = dict(
+        state="blocked",
+        source="composer-lock",
+        series="82",
+        reason="运行时版本或扩展不满足",
+        diagnostic_sha256="a" * 64,
+        distributions=["private"],
+        output="private",
+    )
+    evidence = recovery.dependency_evidence(
+        [record, dict(record, state="ready"), dict(record, reason="private")]
+    )
+    assert len(evidence) == 1 and evidence[0]["attempted_php"] == "8.2"
+    assert "private" not in str(evidence)
