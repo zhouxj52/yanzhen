@@ -293,7 +293,7 @@ def ground(scope, claim, group):
     return record
 
 
-async def interpret(scope, model, save=lambda: None):
+async def interpret(scope, model, save=lambda: None, *, executable=True):
     report = scope.report
     claims = report["semantics"] = []
     batches = report["reading"] = []
@@ -314,6 +314,9 @@ async def interpret(scope, model, save=lambda: None):
             state="pending",
         )
         batches.append(receipt)
+        if not executable and not any(v.get("item") or FORMAL.search(v["path"]) for v in group.values()):
+            receipt.update(state="deferred", reason="environment_unavailable")
+            continue
         save()
         # A lost response quarantines only the identical request material.
         # Later paragraphs in a long document remain independent.

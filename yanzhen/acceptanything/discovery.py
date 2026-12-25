@@ -40,7 +40,7 @@ def documents(root):
             DOC.fullmatch(name)
             or name.endswith(".feature")
             or re.fullmatch(
-                r"(?i)(?:.*/)?(?:docs?/[^#]+\.(?:md|rst|txt)|readme\.(?:md|rst|html))",
+                r"(?i)(?:.*/)?(?:docs?/[^#]+\.(?:md|rst|txt)|readme(?:\.(?:md|rst|html|txt))?)",
                 name,
             )
         ) and path.is_file():

@@ -21,6 +21,8 @@ def workspace_settings(ws, table):
         "packages",
         "overrides",
         "minimumReleaseAge",
+        "strictDepBuilds",
+        "minimumReleaseAgeExclude",
         "blockExoticSubdeps",
         "trustPolicy",
         "trustPolicyExclude",
@@ -31,10 +33,12 @@ def workspace_settings(ws, table):
         and ws.get("packages", ["."]) == ["."],
         "不支持的 pnpm 工作区配置",
     )
+    require(type(ws.get("strictDepBuilds",True)) is bool and isinstance(ws.get("minimumReleaseAgeExclude",[]),list)
+            and all(isinstance(x,str) and re.fullmatch(r"(?:@[\w.-]+/)?[\w.-]+@\d+\.\d+\.\d+",x) for x in ws.get("minimumReleaseAgeExclude",[])),"工作区构建策略无效")
     safe = {
         k: v
         for k, v in ws.items()
-        if k not in ("allowBuilds", "onlyBuiltDependencies", "ignoredBuiltDependencies")
+        if k not in ("allowBuilds", "onlyBuiltDependencies", "ignoredBuiltDependencies","strictDepBuilds","minimumReleaseAgeExclude")
     }
     for key in ("autoInstallPeers", "blockExoticSubdeps"):
         require(type(safe.get(key, False)) is bool, "仅接受明确的布尔选项")

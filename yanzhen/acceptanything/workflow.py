@@ -328,6 +328,11 @@ class Job:
             from ..verifyagent.projects import folder
             from . import blueprints
 
+            from . import recovery
+            def progress():
+                self.state["model"] = self.flow_model.usage()
+                save(self.state)
+
             async def read_basis():
                 # The input is the immutable intake snapshot, never the build workspace.
                 self.scope = await self.thread(
@@ -342,13 +347,10 @@ class Job:
                 except Exception as exc:
                     self.gap("api-contracts", type(exc).__name__, kind="coverage")
 
-                def progress():
-                    self.state["model"] = self.flow_model.usage()
-                    save(self.state)
 
                 progress()
                 try:
-                    await exploration.interpret(self.scope, self.flow_model, progress)
+                    await exploration.interpret(self.scope, self.flow_model, progress, executable=ready)
                 except Exception as exc:
                     self.gap("reading", type(exc).__name__, kind="generation")
                 finally:
@@ -362,25 +364,33 @@ class Job:
                         for b in discovery.get("reading", [])
                         if b["state"] != "read" or b.get("rejected")
                     ]
-                await blueprints.plan(self.scope, self.flow_model, progress)
+                if ready or any(i["required"] for i in discovery.get("obligations", [])):
+                    await blueprints.plan(self.scope, self.flow_model, progress)
+                else:
+                    discovery["draft_status"]="environment_blocked"
                 progress()
 
-            # No idle services while long model batches are in flight. Independent
-            # jobs may read and plan concurrently, even from different API workers.
+            # Environment failures are independent of the repository's own tests.
+            # Only the frozen snapshot (never observations) supplies expected behaviour.
+            await self.acquire_host()
+            try:
+                await recovery.restore(self.sandbox,self.flow_model,self.thread,progress)
+                await recovery.onboard(self.sandbox,self.flow_model,progress)
+            except Exception as exc:
+                self.gap("environment",reason(exc),kind="environment")
+            finally:
+                for issue in self.sandbox.issues:
+                    self.gap("environment",issue,kind="environment")
+                progress()
+            ready = bool(self.sandbox.origin and self.sandbox.origin in MANAGED_ORIGINS and self.sandbox.info.get("ready"))
             try:
                 await read_basis()
             except Exception as exc:
                 self.gap("reading", type(exc).__name__, kind="generation")
-                self.state["model"] = self.flow_model.usage()
-            await self.acquire_host()
-            try:
-                await self.thread(self.sandbox.prepare)
-                from .bootstrap import prepare as provision_first_run
-
-                await provision_first_run(self.sandbox)
-            finally:
-                for issue in self.sandbox.issues:
-                    self.gap("environment", issue, kind="environment")
+                progress()
+            if not ready:
+                self.gap("environment","没有可验证的业务服务，保留原生检查和未绑定要求",kind="environment")
+                return
             if not self.scope:
                 raise ValueError("独立材料清单无法读取")
             self.target = Target(
@@ -484,6 +494,11 @@ class Job:
             for issue in self.scope.report.get("conflicts", []):
                 self.gap("conflict", issue["reason"], kind="authority")
             if not self.sandbox.library:
+                from . import command_flow
+                try:
+                    await command_flow.plan(self, progress)
+                except Exception as exc:
+                    self.gap("command-plan",type(exc).__name__,kind="planning")
                 a["mandate"] = exploration.mandate(self.scope.report)
             self.state["model"] = self.flow_model.usage()
             text, catalog = self.scope.finish()
@@ -578,6 +593,8 @@ class Job:
         # Source files and server-side repository paths are not model input.
         if self.auto:
             if not self.target or not self.req.catalog:
+                if self.state["automation"].get("command",{}).get("contract"):
+                    return
                 self.gap(
                     "design",
                     "缺少可绑定的业务操作或独立依据，草案不计入已执行用例",
@@ -895,6 +912,12 @@ class Job:
             save(self.state)
 
     async def business(self):
+        if self.auto and self.state["plan"]["automation"].get("command",{}).get("contract"):
+            from . import command_flow
+            try:
+                await command_flow.run(self, lambda: save(self.state))
+            except Exception as exc:
+                self.gap("command",type(exc).__name__,kind="execution")
         try:
             await self.frozen_business()
         finally:
@@ -913,7 +936,8 @@ class Job:
             except Exception as exc:
                 self.gap("adaptive", type(exc).__name__, kind="planning")
         if not self.bundle or not self.bundle.frozen:
-            self.gap("business", "缺少可执行且已冻结的标准")
+            if not self.state.get("command_result"):
+                self.gap("business", "缺少可执行且已冻结的标准")
             return
         request = RunInput(
             bundle_id=self.bundle.id,

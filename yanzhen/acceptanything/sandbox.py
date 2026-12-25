@@ -115,11 +115,12 @@ def dependency_files(root, kind):
         return mod + b"\0" + lock, {"go.mod": mod, "go.sum": lock}
     package = (root / "package.json").read_bytes()
     data = json.loads(package)
+    workspace_lock=(root/"pnpm-lock.yaml").is_file() and (root/"pnpm-workspace.yaml").is_file()
     for group in ("dependencies", "devDependencies", "optionalDependencies"):
         for name, value in data.get(group, {}).items():
             require(
                 re.fullmatch(r"(?:@[\w.-]+/)?[\w.-]+", name)
-                and re.fullmatch(r"[\w.^~<>=*| +_-]+", value),
+                and (re.fullmatch(r"[\w.^~<>=*| +_-]+", value) or (workspace_lock and re.fullmatch(r"link:[\w-]+(?:/[\w-]+)*",value))),
                 "仅支持 npm 公共仓库版本依赖",
             )
     files = {"package.json": package}
@@ -161,6 +162,7 @@ def dependency_files(root, kind):
             not re.search(rb"(?i)(?<![\w.-])(?:link|workspace):[^\s]", lock),
             "根工作区存在本地依赖",
         )
+        require(not any(str(v).startswith("link:") for g in pnpm.GROUPS for v in data.get(g,{}).values()),"缺少链接的成员")
         if (root / "pnpm-workspace.yaml").is_file():
             workspace = checked_yaml(root / "pnpm-workspace.yaml")
             from .assets import workspace_settings
@@ -235,7 +237,7 @@ def deps(root, kind, record, *, public=False, npm=None):
         if not version and "pnpm-lock.yaml" in files:
             from .pnpm import manager
 
-            if manager(data).startswith("pnpm@11."):
+            if manager(data).startswith(("pnpm@11.","pnpm@12.")):
                 version = "24"
         if not version and "pnpm-workspace.yaml" in files:
             declared = set(
@@ -1431,6 +1433,14 @@ class Sandbox:
             cli = cli_schema(path, program)
             if cli:
                 self.info["identity_cli"] = cli
+        profile = getattr(self,"recovery_profile",None)
+        if profile:
+            from .recovery import go_profile
+            require(not setup and profile==go_profile(path),"配置来源变更")
+            values=dict(listener="0.0.0.0",temporary=self.secret,ipv6_off="-")
+            env.update({k:values[v] for k,v in profile["fields"].items()})
+            env.update(YZ_TEMPLATE=profile["source"],YZ_DEST=profile["destination"])
+            setup='test ! -e "/tmp/$YZ_DEST" && cp -- "/source/$YZ_TEMPLATE" "/tmp/$YZ_DEST" || exit 1; '
         self.start(
             name,
             image,
@@ -1481,6 +1491,8 @@ class Sandbox:
                 + api
                 + "; proxy_set_header Host $http_host; }"
             )
+        # Map only this container's wildcard listener to the approved loopback gateway.
+        front = front.replace("proxy_pass "+api+";", "proxy_pass "+api+"; proxy_redirect http://0.0.0.0:"+str(main[1])+"/ http://$http_host/; proxy_redirect default;")
         path = self.root.parent / "default.conf"
         front = front.replace(
             "proxy_pass ",
@@ -1536,6 +1548,23 @@ class Sandbox:
                         response = client.get("/api/")
                     code = str(response.status_code)
                     history[code] = history.get(code, 0) + 1
+                    if response.status_code == 500 and history[code] == 3 and self.primary and not self.ui:
+                        for path in ("/api/", "/api/v1/", "/api/v2/", "/health", "/healthz", "/admin/login/"):
+                            try:
+                                probe = client.get(path)
+                            except httpx.HTTPError:
+                                continue
+                            self.info.setdefault("fallback_probes", []).append(
+                                dict(path=path, status=probe.status_code)
+                            )
+                            if probe.status_code == 200 and probe.content.strip():
+                                self.info["ready"] = dict(
+                                    probe=path, status=200, partial=True,
+                                    application=self.primary[0], ui=None,
+                                )
+                                self.issues.append("首页 HTTP 500，仅确认备用入口可响应 " + path)
+                                MANAGED_ORIGINS.add(self.origin)
+                                return
                     if response.status_code < 500 and (
                         not self.ui or client.get("/").status_code == 200
                     ):

@@ -15,7 +15,7 @@ from .formats import require
 
 NAME = r"(?:@[A-Za-z0-9_-][\w.-]*/)?[A-Za-z0-9_-][\w.-]*"
 GROUPS = ("dependencies", "optionalDependencies", "devDependencies")
-VERSION = r"(?:9|10|11)\.\d+\.\d+"
+VERSION = r"(?:9|10|11|12)\.\d+\.\d+"
 
 
 class Loader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
@@ -114,7 +114,7 @@ def load(lock, package):
         pinned = info["packageManagerDependencies"]
         version = executable.split("@")[-1]
         require(
-            executable.startswith("pnpm@11.")
+            executable.startswith(("pnpm@11.","pnpm@12."))
             and set(pinned) <= {"pnpm", "@pnpm/exe"}
             and "pnpm" in pinned
             and all(
@@ -154,10 +154,15 @@ def check_manifest(table, rel, pkg, lookup):
             require(
                 re.fullmatch(NAME, key) and isinstance(val, str), "工作区依赖格式无效"
             )
-            if val.startswith("workspace:"):
+            if val.startswith("link:"):
+                locked=table["importers"][rel].get(group,{}).get(key,{})
+                require(key in lookup and lookup[key] not in (".",rel) and safe_member(lookup[key])
+                        and val=="link:"+posixpath.relpath(lookup[key],rel)
+                        and locked.get("specifier")==val and locked.get("version")==val,"工作区链接与成员名或锁不符")
+            elif val.startswith("workspace:"):
                 locked = table["importers"][rel].get(group, {}).get(key, {})
                 require(
-                    re.fullmatch(r"workspace:[\w.^~<>=*| +_-]+", val)
+                    (re.fullmatch(r"workspace:[\w.^~<>=*| +_-]+", val) or key in lookup and val=="workspace:"+posixpath.relpath(lookup[key],rel))
                     and locked.get("specifier") == val
                     and key in lookup
                     and lookup[key] != rel
@@ -187,7 +192,7 @@ def check_manifest(table, rel, pkg, lookup):
                 v.get("specifier", "")
             ).startswith("workspace:"):
                 require(
-                    str(pkg.get(group, {}).get(key, "")).startswith("workspace:"),
+                    str(pkg.get(group, {}).get(key, "")).startswith(("workspace:","link:")),
                     "锁中存在未授权的成员链接",
                 )
 
@@ -235,6 +240,13 @@ def assemble(root, ws, table, files, package):
             )
         if key:
             names[key] = name
+    for rel,cfg in configs.items():
+        for group in GROUPS:
+            for key,value in cfg.get(group,{}).items():
+                if isinstance(value,str) and value.startswith('link:'):
+                    target=posixpath.normpath(posixpath.join(rel,value[5:]))
+                    if safe_member(target) and target in configs and not configs[target].get('name'):
+                        require(names.setdefault(key,target)==target,"未命名成员别名冲突")
     for name, cfg in configs.items():
         check_manifest(table, name, cfg, names)
     normalized = dict(ws, packages=["."])
@@ -325,11 +337,16 @@ def build_order(files, target):
         require(rel not in visiting, "成员构建依赖存在循环")
         visiting.add(rel)
         m = members[rel]
+        for g in GROUPS:
+            for k,v in m.get(g,{}).items():
+                if v.startswith("link:"):
+                    child=posixpath.normpath(posixpath.join(rel,v[5:]))
+                    require(child in members and members[child].get("name",k)==k and lookup.setdefault(k,child)==child,"链接成员未核实")
         names = {
             k
             for g in GROUPS
             for k, v in m.get(g, {}).items()
-            if v.startswith("workspace:")
+            if v.startswith(("workspace:","link:"))
         }
         require(names <= lookup.keys(), "依赖须绑定到唯一可构建的成员")
         children = {lookup[k] for k in names}
