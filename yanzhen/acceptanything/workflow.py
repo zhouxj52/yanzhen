@@ -367,7 +367,7 @@ class Job:
                     from .triage import inventory as deployment_facts
                     await exploration.interpret(
                         self.scope, self.flow_model, progress, executable=ready,previous=previous,
-                        blocked_facts=None if ready else deployment_facts(self.sandbox),
+                        blocked_facts=None if ready else await self.thread(deployment_facts,self.sandbox),
                     )
                 except Exception as exc:
                     self.gap("reading", type(exc).__name__, kind="generation")

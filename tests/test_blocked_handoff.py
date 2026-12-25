@@ -129,3 +129,29 @@ def test_diagnosis_reveals_category_but_not_raw_errors(tmp_path):
         {"stage": "install", "tool": "Python", "failure": "没有静态 Python 依赖声明"}
     ]
     assert "private_component" not in str(facts) and "unrelated" not in str(facts)
+
+
+def test_successful_image_does_not_hide_failed_service(tmp_path):
+    info = dict(
+        services=[{"name": "app"}],
+        dependencies=[dict(source="blocked", reason="缺少可安装发行包 driver==1")],
+        recovery=[
+            dict(
+                state="blocked",
+                builds=[
+                    dict(state="ready", requirement="driver==1", image="sha256:abc")
+                ],
+            )
+        ],
+    )
+    sb = SimpleNamespace(
+        root=tmp_path,
+        info=info,
+        liveness=lambda: [dict(running=False)],
+        diagnostics=lambda: [],
+    )
+    facts = triage.inventory(sb)
+    assert not facts["dependencies"] and facts["resolved_packages"] == ["driver==1"]
+    assert not facts["processes"][0]["running"] and not facts["serving"]
+    info["recovery"][0]["builds"][0]["state"] = "blocked"
+    assert triage.inventory(sb)["dependencies"][0]["tool"] == "pip"

@@ -41,6 +41,30 @@ def inventory(sb):
         attempts=[r["state"] for r in sb.info.get("recovery", [])],
         serving=False,
     )
+    builds = [step for r in sb.info.get("recovery", []) for step in r.get("builds", [])]
+    # An image receipt supersedes an earlier "missing distribution" during install.
+    # It never proves that a service subsequently started.
+    if builds and builds[-1].get("state") == "ready" and builds[-1].get("image"):
+        completed = {
+            step["requirement"] for step in builds if step["state"] in ("ready", "next")
+        }
+        facts["resolved_packages"] = sorted(completed)
+        facts["dependencies"] = [
+            x
+            for x in facts["dependencies"]
+            if not any(
+                x.get("failure") == "缺少可安装发行包 " + pin for pin in completed
+            )
+        ]
+    if sb.info.get("services"):
+        for key, fn in (("processes", sb.liveness), ("diagnostics", sb.diagnostics)):
+            try:
+                observation = fn()
+                if safe(str(observation)):
+                    facts[key] = observation
+            except (OSError, ValueError, RuntimeError):
+                facts[key] = None
+        facts["http"] = (sb.info.get("readiness_history") or [{}])[-1]
     try:
         data = json.loads(read(sb.root / "package.json"))
         manager = data.get("packageManager") if isinstance(data, dict) else None
