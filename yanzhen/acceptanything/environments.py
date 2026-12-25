@@ -497,7 +497,7 @@ def launch(sb, image, rel, module):
     )
     if basis and rel == ".":
         project["django_command"] = basis.relative_to(sb.root).as_posix()
-    from .configuration import django_variables
+    from .configuration import django_storage, django_variables
 
     bindings = django_variables(sb.root / rel, module[1])
     data = {"secret": sb.secret, "hosts": "127.0.0.1,localhost"}
@@ -518,6 +518,15 @@ def launch(sb, image, rel, module):
         DJANGO_SETTINGS_MODULE=module[1],
     )
     env.update({k: data[v] for k, v in bindings.items() if v in data})
+    storage = django_storage(sb.root / rel, module[1])
+    if storage:
+        env.update(storage)
+        sb.info["storage_profile"] = {
+            "backend": "sqlite3",
+            "variables": sorted(storage),
+            "scope": "isolated",
+            "parity": "unverified",
+        }
     runner = ROOT / "scripts/fusion-runner/prepare_django.py"
     ident = sb.start(
         "application",

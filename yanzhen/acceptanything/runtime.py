@@ -113,15 +113,65 @@ def container_recipes(root):
     return [p for p in main if p.is_file() and not p.is_symlink()]
 
 
+def final_stage(recipe):
+    # Do not expand variables or commands via a shell. A different build stage
+    # may publish its own listener unrelated to the runtime image.
+    return re.split(r"(?im)^[ \t]*FROM[ \t]+[^\n]*", text(recipe))[-1].splitlines()
+
+
 def port_hints(root):
     options = set()
     for path in container_recipes(root):
-        for line in re.findall(r"(?im)^\s*EXPOSE[ \t]+([^#\n]+)", text(path)):
-            for field in line.split():
-                port = re.fullmatch(r"(\d+)(?:/tcp)?", field)
-                if port and 1024 <= int(port[1]) <= 65535:
-                    options.add(int(port[1]))
+        constants = {}
+        for line in final_stage(path):
+            parts = line.strip().split(None, 1)
+            if len(parts) != 2:
+                continue
+            key, value = parts
+            if key.upper() in {"ARG", "ENV"}:
+                # Only a single plain literal is authoritative. Shadowing by
+                # an expression or an ambiguous assignment invalidates it.
+                for name in re.findall(
+                    r"(?:^|\s)([A-Za-z_][A-Za-z_0-9]*)(?==|\s|$)", value
+                ):
+                    constants.pop(name, None)
+                literal = re.fullmatch(
+                    r"""([A-Za-z_]\w*)(?:=|\s+)(["']?)([0-9]{1,5})\2""", value
+                )
+                if literal:
+                    constants[literal[1]] = literal[3]
+            elif key.upper() == "EXPOSE":
+                for field in value.split("#", 1)[0].split():
+                    token = field.removesuffix("/tcp")
+                    variable = re.fullmatch(r"\$(?:\{(\w+)\}|(\w+))", token)
+                    if variable:
+                        token = constants.get(variable[1] or variable[2], "")
+                    if (
+                        re.fullmatch("[0-9]{1,5}", token)
+                        and 1024 <= int(token) <= 65535
+                    ):
+                        options.add(int(token))
     return sorted(options)
+
+
+def service_command(folder):
+    """Use only a single literal server verb in an exec-form command."""
+    import json
+
+    commands = set()
+    for file in container_recipes(folder):
+        for line in final_stage(file):
+            match = re.fullmatch(r"(?i)\s*CMD\s+(.+)", line)
+            if not match:
+                continue
+            try:
+                args = json.loads(match[1])
+            except ValueError:
+                return []
+            if args not in (["web"], ["serve"], ["server"]):
+                return []
+            commands.add(args[0])
+    return sorted(commands) if len(commands) == 1 else []
 
 
 def diagnostic(data):

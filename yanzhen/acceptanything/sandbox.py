@@ -1391,9 +1391,9 @@ class Sandbox:
             re.search(r'\.Flags\(\)\.Int\("port",', read(f))
             for f in candidates[0].glob("*.go")
         )
-        from .runtime import go_web_args
+        from .runtime import go_web_args, service_command
 
-        extra = go_web_args(candidates[0]) + (
+        extra = (go_web_args(candidates[0]) or service_command(origin)) + (
             ["--port", str(ports[0])] if port_flag else []
         )
         from .runtime import link_flags

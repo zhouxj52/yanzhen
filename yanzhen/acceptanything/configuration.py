@@ -81,6 +81,81 @@ def django_variables(app, module):
     return variables
 
 
+def django_storage(app, module):
+    """Bind required Django default storage variables only when a sibling
+    configuration explicitly declares SQLite. Never reuse connection values."""
+    import ast
+
+    source = app.joinpath(*module.split(".")).with_suffix(".py")
+    if not source.is_file() or source.is_symlink():
+        return {}
+
+    def databases(file):
+        try:
+            result = ast.parse(file.read_text(errors="replace"))
+        except (OSError, SyntaxError, RecursionError):
+            return
+        for node in ast.walk(result):
+            if not (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "DATABASES"
+                and isinstance(node.value, ast.Dict)
+            ):
+                continue
+            for key, v in zip(node.value.keys, node.value.values, strict=True):
+                if (
+                    isinstance(key, ast.Constant)
+                    and key.value == "default"
+                    and isinstance(v, ast.Dict)
+                ):
+                    yield {
+                        k.value: x
+                        for k, x in zip(v.keys, v.values, strict=True)
+                        if isinstance(k, ast.Constant) and isinstance(k.value, str)
+                    }
+
+    candidates = set()
+    for row in databases(source):
+        names = []
+        for field in ["ENGINE", "NAME"]:
+            value = row.get(field)
+            if not (
+                isinstance(value, ast.Call)
+                and len(value.args) == 1
+                and not value.keywords
+                and isinstance(value.args[0], ast.Constant)
+                and isinstance(value.args[0].value, str)
+                and ast.unparse(value.func)
+                in {"env", "env.str", "os.getenv", "os.environ.get"}
+            ):
+                break
+            names.append(value.args[0].value)
+        if len(names) != 2:
+            continue
+        prefix = re.fullmatch(r"((?:[A-Z0-9]+_)*(?:DB|DATABASE)_)ENGINE", names[0])
+        if prefix and names[1] in (prefix[1] + "DATABASE", prefix[1] + "NAME"):
+            candidates.add(tuple(names))
+    if len(candidates) != 1:
+        return {}
+    for f in sorted(source.parent.glob("*.py")):
+        if f.is_symlink():
+            continue
+        for row in databases(f):
+            engine = row.get("ENGINE")
+            if (
+                isinstance(engine, ast.Constant)
+                and engine.value == "django.db.backends.sqlite3"
+            ):
+                key, db = next(iter(candidates))
+                return {
+                    key: "django.db.backends.sqlite3",
+                    db: "/tmp/acceptance.sqlite3",
+                }
+    return {}
+
+
 def system_packages(root):
     """Use the platform's Debian package names only. A Dockerfile remains input data."""
     from .sandbox import read

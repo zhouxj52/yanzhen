@@ -365,6 +365,20 @@ def execute(project, runner, external=()):
                     "SETUPTOOLS_SCM_PRETEND_VERSION=" + version,
                     *common[1:],
                 )
+            if django:
+                from .configuration import django_storage
+
+                storage = django_storage(source / subdir, project["django_settings"])
+                if storage:
+                    common = (
+                        "exec",
+                        *(
+                            arg
+                            for name, value in storage.items()
+                            for arg in ("-e", name + "=" + value)
+                        ),
+                        *common[1:],
+                    )
             if runner == "go-test":
                 common = ("exec", "-e", "GOMEMLIMIT=1400MiB", *common[1:])
                 command = ["go", "test", "-p=1", "-json", "-mod=readonly", "./..."]
@@ -396,7 +410,11 @@ def execute(project, runner, external=()):
                     from .pnpm import prepare_members
                     from .assets import build_command, mount_modules, build_env
 
-                    common = ("exec", *build_env(workspace_copy=distributed), *common[1:])
+                    common = (
+                        "exec",
+                        *build_env(workspace_copy=distributed),
+                        *common[1:],
+                    )
                     command = build_command(source, subdir)
                     mount_modules(source, subdir, common, shared=angular)
                     prerequisites = prepare_members(source, subdir, container)
@@ -537,7 +555,10 @@ def execute(project, runner, external=()):
                     if docker(*common, "test", "-x", binary, check=False).returncode:
                         binary = "/tmp/project/node_modules/.bin/" + runner
                         require(
-                            docker(*common, "test", "-x", binary, check=False).returncode==0,
+                            docker(
+                                *common, "test", "-x", binary, check=False
+                            ).returncode
+                            == 0,
                             "锁定工作区未安装 " + runner + "，测试未执行",
                         )
                 elif runner == "vitest":
