@@ -238,10 +238,8 @@ def fixture_plugins(root):
     automatic retries and worker replication are not test prerequisites.
     """
     manifest = root / "pyproject.toml"
-    if not manifest.is_file():
-        return []
     try:
-        meta = tomllib.loads(manifest.read_text())
+        meta = tomllib.loads(manifest.read_text()) if manifest.is_file() else {}
         project = meta.get("project", {})
         groups = [
             project.get("dependencies", []),
@@ -257,6 +255,14 @@ def fixture_plugins(root):
         }
     except (ValueError, AttributeError, TypeError):
         return []
+    if (root/"requirements.txt").is_file():
+        from .environments import django_deps
+        from packaging.requirements import Requirement
+        from packaging.utils import canonicalize_name
+        try:
+            requested.update(canonicalize_name(Requirement(line).name) for line in django_deps(root,runtime=True).decode().splitlines() if line.strip())
+        except (OSError,ValueError):
+            pass
     providers = {
         "pytest-env": "pytest_env.plugin",
         "pytest-mock": "pytest_mock",
@@ -268,7 +274,7 @@ def fixture_plugins(root):
     return [p for name, p in providers.items() if name in requested]
 
 
-def execute(project, runner, external=()):
+def execute(project, runner, external=(), assets=None):
     image = project["runners"][runner]
     task = runner
     nested = project.get("nested_tests", {}).get(task)
@@ -306,6 +312,10 @@ def execute(project, runner, external=()):
                 compile_catalogs(source, catalogs)
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 catalogs.append(dict(stack="gettext", status="blocked"))
+        static = []
+        if django and assets:
+            from .native_services import copy_assets
+            static=copy_assets(*assets,source)
         if django:
             for directory in project.get("runtime_directories", []):
                 folder = (source / directory).resolve()
@@ -318,9 +328,14 @@ def execute(project, runner, external=()):
         angular = runner.startswith("npm-build") and bool(
             angular_bundle(source, subdir)
         )
-        with workspace(
+        from .native_services import isolated_database
+        from .configuration import django_ci_flags
+        flags=django_ci_flags(source/subdir,project["django_settings"]) if django else {}
+        bind_db = django and not (direct and project.get("django_test_profile"))
+        with isolated_database(project,source/subdir,bind_db) as db, workspace(
             source,
             image,
+            private_network=db["network"] if db else None,
             go_compile=runner == "go-test",
             long_tests=django
             or isinstance(node_suite, dict)
@@ -393,6 +408,10 @@ def execute(project, runner, external=()):
                         ),
                         *common[1:],
                     )
+                elif db:
+                    common=("exec","-e","DATABASE_URL="+db["url"],*common[1:])
+            if flags:
+                common=("exec","-e",flags["variable"]+"="+flags["value"],*common[1:])
             if runner == "go-test":
                 common = ("exec", "-e", "GOMEMLIMIT=1400MiB", *common[1:])
                 command = ["go", "test", "-p=1", "-json", "-mod=readonly", "./..."]
@@ -521,6 +540,11 @@ def execute(project, runner, external=()):
                 )
                 for c in catalogs
             ]
+            if static:
+                from ..verifyagent.schema import digest
+                preparation.append(dict(command=["static","restore"],exit_code=0,record=dict(count=len(static),manifest=digest(static))))
+            if db:
+                preparation.append(dict(command=["database","temporary"],exit_code=0,record=db["evidence"]))
             xpass = []
             events = b"{}"
             summary_tail = b""
@@ -899,18 +923,31 @@ def execute(project, runner, external=()):
         ):
             item.update(status="error", detail="运行资源不足，需复核执行环境")
             continue
+        if item["status"] in ("failed","error"):
+            item["output_sha256"]=hashlib.sha256(item["detail"].encode()).hexdigest()
         first = item["detail"].split("\n", 1)[0]
         reason = re.fullmatch(r"([A-Z][A-Z0-9_]*) not set", first)
         exception = re.search(
             r"\b([a-zA-Z_][\w.]*?(?:Error|Exception)):", item["detail"]
         )
         item["detail"] = first if reason else exception[1] if exception else ""
+        if not item["detail"] and item["status"]=="failed":
+            match=re.fullmatch(r"assert ([1-5][0-9]{2}) == ([1-5][0-9]{2})",first)
+            if match:
+                item["detail"]=match[0]
+            elif first.startswith("Failed: DID NOT RAISE"):
+                item["detail"]="未出现预期异常"
+            elif first.startswith("assert "):
+                item["detail"]="断言与预期不符"
+
         if item["status"] == "failed" and item["detail"] in {
             "FileNotFoundError",
             "ModuleNotFoundError",
             "ImportError",
         }:
             item.update(status="error", raw_status="failed")
+        if item["status"]=="failed" and item["detail"] in {"requests.exceptions.ConnectionError","httpx.ConnectError","socket.gaierror"}:
+            item.update(status="error",raw_status="failed",classification="dependency_unavailable")
         if item.get("expected_failure"):
             item["detail"] = "pytest 标记为预期失败（XFAIL）"
         if item["status"] == "skipped" and reason and reason[1] in external:

@@ -1905,6 +1905,10 @@ def verify_onboarding(p):
         "缺少账户创建或登录记录",
     )
     member, anonymous = setup["comparison"]
+    if "shared_signals" in member or "shared_signals" in anonymous:
+        check(member["shared_signals"]==anonymous["shared_signals"]==["account"]
+              and anonymous["sign_in"] and set(member["signals"])=={"logout","logout-button"},
+              "公开名称不能作为会话证明")
     check(
         member["actor"] == "member"
         and anonymous["actor"] == "anonymous"
@@ -2580,6 +2584,55 @@ def verify_recovery(s, p):
     )
 
 
+def verify_lookup(s, p):
+    row=(p.get("automation") or {}).get("lookup")
+    result=s.get("lookup_result")
+    calls=s.get("model",{}).get("calls",[])
+    ids=[i for i,c in enumerate(calls,1) if c["task"]=="lookup_plan"]
+    if not row:
+        check(not ids and result is None,"检索计划缺失")
+        return
+    check(ids==[row["call"]],"检索规划请求不符")
+    sel=row.get("selection")
+    if sel:
+        model_choice(calls,s["design_review"],"lookup_plan",row["call"],sel)
+    if not row.get("contract"):
+        check(result is None,"未授权检索")
+        return
+    check(sel and type(sel["choice"]) is int and 0<sel["choice"]<=len(row["options"]) and type(sel["first"]) is int and sel["first"] in [1,2],"检索选择无效")
+    opt=row["options"][sel["choice"]-1]
+    phases=(["hit","miss"] if sel["first"]==1 else ["miss","hit"])+["repeat"]
+    c=row["contract"]
+    obj=opt["objects"][0]["hash"]
+    check(re.fullmatch("[a-f0-9]{64}",obj) and opt["actor"] in ["anonymous",*p["target"]["identities"]] and
+          c==dict(source=p["project"]["source_sha256"],binding=digest(opt),selection=digest(sel),phases=phases,object=obj),"检索契约变化")
+    if result is None:
+        check(s["status"]=="blocked","缺少检索执行记录")
+        return
+    check(result["parent"]==s["digest"] and result["contract"]==digest(c) and re.fullmatch("qa[a-f0-9]{24}",result["control"]),"检索执行依据不符")
+    verify_lookup_reads(result, opt, phases, obj)
+
+
+def verify_lookup_reads(result,opt,phases,obj):
+    reads=result["reads"]
+    link=opt["objects"][0]["link"]
+    negative=digest(result["control"])
+    check(negative!=obj and len(reads)<=len(phases) and len(set(x["context"] for x in reads))==len(reads),"检索上下文重复")
+    expected="pass" if len(reads)==len(phases) else "blocked"
+    for phase,x in zip(phases,reads):
+        check(x["phase"]==phase and x["actor"]==opt["actor"] and re.fullmatch("[a-f0-9]{20}",x["context"]),"检索步骤或身份不符")
+        if "error" in x or "after" not in x:
+            expected="blocked"
+            continue
+        check(x["http"]==200 and x["path"]==opt["form"]["path"] and x["term"]==(negative if phase=="miss" else obj)
+              and x["before"].count(obj)==1 and negative not in x["before"]
+              and len(x["before_links"])==len(x["before"]) and x["before_links"][x["before"].index(obj)]==link and len(x["links"])==len(x["after"])
+              and all(re.fullmatch("[a-f0-9]{64}",v) for v in [x["response"],*x["before"],*x["after"],*x["links"],*x["before_links"]]),"缺少检索输入、响应或原始标题")
+        if expected!="blocked" and (x["after"].count(obj)!=(0 if phase=="miss" else 1) or (phase!="miss" and x["links"][x["after"].index(obj)]!=link)):
+            expected="review"
+    check(expected==result["verdict"],"标题检索结论无法重算")
+
+
 def verify_publication(s, p):
     row = (p.get("automation") or {}).get("publication")
     result = s.get("publication_result")
@@ -2701,6 +2754,7 @@ def verify_publication(s, p):
 
 def verify_inventory(s, p):
     verify_publication(s,p)
+    verify_lookup(s,p)
     verify_recovery(s,p)
     verify_pilot(s, p)
     from collections import Counter
@@ -3625,11 +3679,11 @@ def review(path, source=None):
     verify_inventory(s, p)
     scoped_observations = {
         k: r["verdict"]
-        for k in ("command", "publication")
+        for k in ("command", "publication","lookup")
         if (r := s.get(k + "_result"))
     }
     references = []
-    for key in ("publication", "command"):
+    for key in ("publication", "command","lookup"):
         option = (p.get("automation") or {}).get(key)
         if option and option.get("contract"):
             ref = option["options"][option["selection"]["choice"] - 1]["basis"]

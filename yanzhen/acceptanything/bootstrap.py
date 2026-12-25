@@ -350,6 +350,57 @@ async def connect(ctx, origin, evidence, network):
     return page
 
 
+def equivalent_logins(forms):
+    """Prefer a login without a continuation, but never ignore token differences."""
+    if not forms or not all(forms):
+        return None
+    signatures = []
+    preferred = []
+    for i, (action, fields, bindings) in enumerate(forms):
+        normalized = []
+        direct = True
+        for field in fields:
+            name, kind, value, *other = field
+            if kind == "hidden" and re.fullmatch(
+                r"(?i)(?:return_?url|next|redirect_?to)", name
+            ):
+                if value and value != "/":
+                    if not local("http://" + urlsplit(action).netloc, value):
+                        return None
+                    direct = False
+                value = ""
+            normalized.append((name, kind, value, *other))
+        signatures.append((action, normalized, bindings))
+        if direct:
+            preferred.append(i)
+    if preferred and all(f == signatures[0] for f in signatures):
+        return preferred[0]
+
+
+async def login_signature(form, plan, action):
+    if (
+        plan[0] != "login"
+        or urlsplit(action).query
+        or (await form.get_attribute("method") or "get").lower() != "post"
+        or await form.locator("[formmethod],[formaction]").count()
+    ):
+        return None
+    # Only compare in memory. Include hidden values, checked states and submit
+    # intent and reject ambiguous names. Never put credentials in the journal.
+    fields = await form.evaluate("""f=>Array.from(f.elements,e=>[
+        e.name,e.type,e.value,e.checked,e.disabled,e.type==="submit"?e.innerText:"",
+        !!(e.hasAttribute("formaction")||e.hasAttribute("formmethod"))
+    ])""")
+    names = [x[0] for x in fields]
+    if len(set(names)) != len(names) or any(x[-1] for x in fields):
+        return None
+    return (
+        action,
+        sorted(fields),
+        [(field["name"], binding) for field, binding in plan[1]],
+    )
+
+
 async def drive(page, origin, values, evidence, network):
     join = False
     started = False
@@ -492,7 +543,15 @@ async def drive(page, origin, values, evidence, network):
                     continue
                 eligible.append((form, plan, action))
         if len(eligible) > 1:
-            return "ambiguous_forms"
+            chosen = (
+                equivalent_logins([await login_signature(*x) for x in eligible])
+                if created
+                else None
+            )
+            if chosen is None:
+                return "ambiguous_forms"
+            evidence["equivalent_logins"] = len(eligible)
+            eligible = [eligible[chosen]]
         if eligible:
             form, (kind, fields), action = eligible[0]
             if kind in {s["operation"] for s in evidence["steps"]}:
@@ -697,6 +756,20 @@ async def drive(page, origin, values, evidence, network):
     return "deadline"
 
 
+def separate_public_account(member, anonymous):
+    # A public byline is not an identity witness. Require opposite visible
+    # session controls in two new contexts before removing it as a signal.
+    if (
+        anonymous["signals"] == ["account"]
+        and anonymous["sign_in"]
+        and not member["sign_in"]
+        and {"logout-button", "account", "logout"} == set(member["signals"])
+    ):
+        for row in (member, anonymous):
+            row["shared_signals"] = ["account"]
+            row["signals"].remove("account")
+
+
 async def verify(browser, source, origin, values, evidence):
     jar = BrowserSession.capture(await source.cookies()).records
     if not jar:
@@ -734,7 +807,7 @@ async def verify(browser, source, origin, values, evidence):
                     ("logout", SESSION.search(text)),
                     (
                         "logout-button",
-                        await page.locator("button,a[href]")
+                        await page.locator("button:visible,a[href]:visible")
                         .filter(has_text=SESSION)
                         .count(),
                     ),
@@ -761,6 +834,7 @@ async def verify(browser, source, origin, values, evidence):
         finally:
             await context.close()
     member, anon = signs
+    separate_public_account(member, anon)
     if (
         jar
         and anon["status"] in (200, 401, 403)

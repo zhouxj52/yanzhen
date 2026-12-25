@@ -455,24 +455,164 @@ def test_php_resolution_profile_needs_exact_lock_and_real_runtime(tmp_path):
 
 def test_php_alternatives_use_runtime_bounds_not_simulated_version(tmp_path):
     php(tmp_path, {"require": {"php": ">=8.2"}}, require={"php": ">=7.4 <8.4"})
-    opts=composer.runtimes(tmp_path)
+    opts = composer.runtimes(tmp_path)
     assert [o["series"] for o in opts] == ["83"]
-    assert opts[0]["default"]=="85"
-    with pytest.raises(ValueError,match="未核实"):
-        composer.replay(tmp_path, [],runtime={**opts[0],"series":"82"})
+    assert opts[0]["default"] == "85"
+    with pytest.raises(ValueError, match="未核实"):
+        composer.replay(tmp_path, [], runtime={**opts[0], "series": "82"})
     php(tmp_path, {"require": {"php": ">=8.4"}}, require={"php": ">=7.4 <8.4"})
-    assert composer.runtimes(tmp_path)==[]
+    assert composer.runtimes(tmp_path) == []
 
 
 def test_only_imported_development_declarations(tmp_path):
     from yanzhen.acceptanything.environments import django_deps
-    (tmp_path/"pyproject.toml").write_text("""[project]
+
+    (tmp_path / "pyproject.toml").write_text("""[project]
 dependencies = ["Django>=4", "pillow==11"]
 [dependency-groups]
 dev = ["mock-data==1.1", "formatter==2", "local==1", "pillow==8", "remote @ https://example.org/archive.zip"]
 """)
-    (tmp_path/"sample.py").write_text("from mock_data import Sample\nimport local, pillow, remote\n# import formatter")
-    (tmp_path/"local.py").touch()
-    manifest=django_deps(tmp_path,runtime=True).decode()
+    (tmp_path / "sample.py").write_text(
+        "from mock_data import Sample\nimport local, pillow, remote\n# import formatter"
+    )
+    (tmp_path / "local.py").touch()
+    manifest = django_deps(tmp_path, runtime=True).decode()
     assert "mock-data==1.1" in manifest and "pillow==11" in manifest
-    assert all(s not in manifest for s in ("local==","pillow==8","formatter","remote"))
+    assert all(
+        s not in manifest for s in ("local==", "pillow==8", "formatter", "remote")
+    )
+
+
+def test_public_byline_alone_never_proves_identity():
+    member = dict(signals=["account"], sign_in=False)
+    anon = dict(signals=["account"], sign_in=True)
+    bootstrap.separate_public_account(member, anon)
+    assert member["signals"] == anon["signals"] == ["account"]
+    member["signals"].extend(["logout", "logout-button"])
+    bootstrap.separate_public_account(member, anon)
+    assert not anon["signals"] and member["signals"] == ["logout", "logout-button"]
+    assert member["shared_signals"] == anon["shared_signals"] == ["account"]
+
+
+def test_login_with_no_continuation_preferred_only_if_other_fields_identical():
+    def form(path, token="a"):
+        return (
+            "http://127.0.0.1:1200/login",
+            [["next", "hidden", path], ["token", "hidden", token]],
+            ["account", "password"],
+        )
+
+    select = bootstrap.equivalent_logins
+    assert select([form("http://127.0.0.1:1200/home"), form("")]) == 1
+    assert select([form("//somewhere.invalid"), form("")]) is None
+    assert select([form("/", token="different"), form("")]) is None
+    assert select([form("/path"), None]) is None
+
+
+def test_database_scope_and_teardown_on_exception(tmp_path, monkeypatch):
+    from yanzhen.acceptanything import native_services as n, sandbox
+
+    events = []
+
+    class Sb:
+        def __init__(self, *args):
+            self.networks = ["f" * 64]
+            self.info = {
+                "services": [dict(provider="postgres:16", image="database-image")]
+            }
+            self.secret = "fake"
+
+        def network(self, internal):
+            assert internal
+            return "private"
+
+        def infrastructure(self, name, provider):
+            events.append((name, provider[0]))
+
+        def close(self):
+            events.append("closed")
+            return []
+
+    monkeypatch.setattr(sandbox, "Sandbox", Sb)
+    monkeypatch.setattr(sandbox, "call", lambda *a: "true")
+    monkeypatch.setattr(n, "django_postgres", lambda *a: True)
+    with pytest.raises(RuntimeError):
+        with n.isolated_database({"django_settings": "module"}, tmp_path, True) as db:
+            assert db["evidence"]["network"] == "internal" and "fake" not in str(
+                db["evidence"]
+            )
+            raise RuntimeError("worker failure")
+    assert events == [("database", "postgres"), "closed"]
+
+
+def test_staged_assets_are_hash_bound_never_overwrite(tmp_path):
+    from yanzhen.acceptanything.native_services import copy_assets
+
+    root = tmp_path / "app"
+    dest = tmp_path / "native"
+    (root / "static").mkdir(parents=True)
+    (root / "static/a.jpg").write_bytes(b"file")
+    asset = dict(path="static/a.jpg", sha256=hashlib.sha256(b"file").hexdigest())
+    rows = [dict(state="ready", files=[asset])]
+    assert copy_assets(root, rows, dest) == [asset]
+    (root / "static/a.jpg").write_bytes(b"changed")
+    assert not copy_assets(root, rows, dest)
+    assert (dest / "static/a.jpg").read_bytes() == b"file"
+    with pytest.raises(ValueError):
+        copy_assets(root, rows, tmp_path / "other")
+
+
+def test_ci_requires_bound_name_and_consistent_test_settings(tmp_path):
+    from yanzhen.acceptanything.configuration import django_ci_flags
+
+    app = tmp_path
+    mod = app / "settings.py"
+    mod.write_text("import os\nDEBUG=os.getenv('SITE_DEBUG',False)")
+    workflows = app / ".github/workflows"
+    workflows.mkdir(parents=True)
+    a = workflows / "suite.yml"
+    a.write_text(
+        "jobs:\n  smoke:\n    steps:\n      - run: py.test --cov\n        env:\n          SITE_DEBUG: 'True'\n          OTHER: never-read"
+    )
+    flag = django_ci_flags(app, "settings")
+    assert (
+        flag["variable"] == "SITE_DEBUG"
+        and flag["value"] == "True"
+        and "never-read" not in str(flag)
+    )
+    b = workflows / "conflict.yml"
+    b.write_text(a.read_text().replace("True", "False"))
+    assert not django_ci_flags(app, "settings")
+    b.unlink()
+    mod.write_text("DEBUG=False")
+    assert not django_ci_flags(app, "settings")
+
+
+def test_requirements_plugins_are_explicit_and_exclude_arbitrary_modules(tmp_path):
+    from yanzhen.acceptanything.native import fixture_plugins
+
+    (tmp_path / "requirements.txt").write_text(
+        "pytest-mock==3.14.1\npytest==8.2.0\npytest-unknown==2.3.0\n"
+    )
+    assert fixture_plugins(tmp_path) == ["pytest_mock"]
+
+
+def test_local_asset_target_requires_both_ci_and_documentation(tmp_path):
+    from yanzhen.acceptanything.environments import declared_asset_build
+
+    (tmp_path / "manage.py").write_text(
+        "from django.core.management import execute_from_command_line\nos.environ.setdefault('DJANGO_SETTINGS_MODULE','pkg.settings')"
+    )
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg/settings.py").write_text("DEBUG=os.getenv('DEBUG')")
+    (tmp_path / "package.json").write_text(
+        '{"scripts":{"build":"normal","build:dev":"dev"}}'
+    )
+    workflows = tmp_path / ".github/workflows"
+    workflows.mkdir(parents=True)
+    (workflows / "ci.yml").write_text(
+        "jobs:\n  suite:\n    steps:\n      - run: pytest\n        env:\n          DEBUG: '1'"
+    )
+    assert declared_asset_build(tmp_path) == "build"
+    (tmp_path / "README.md").write_text("Use `npm run build:dev`.")
+    assert declared_asset_build(tmp_path) == "build:dev"

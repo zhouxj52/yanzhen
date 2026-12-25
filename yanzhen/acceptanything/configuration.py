@@ -110,9 +110,7 @@ def _databases(file):
                 }
 
 
-def django_test_profile(app):
-    """Use a unique self-contained CI test profile, never any workflow commands."""
-    import ast
+def workflow_loader():
     import yaml
 
     class ProfileLoader(yaml.SafeLoader):
@@ -132,6 +130,15 @@ def django_test_profile(app):
                 raise ValueError("duplicate keys")
             return data
 
+    return ProfileLoader
+
+
+def django_test_profile(app):
+    """Use a unique self-contained CI test profile, never any workflow commands."""
+    import ast
+    import yaml
+
+    ProfileLoader = workflow_loader()
     choices = {}
     for workflow in sorted((app / ".github/workflows").glob("*.y*ml")):
         if workflow.is_symlink():
@@ -460,3 +467,87 @@ def django_postgres(app, module):
             and val.value.startswith(("postgres://", "postgresql://"))
         )
     return False
+
+
+def django_ci_flags(app, module):
+    """Only matching CI booleans for the actual DEBUG assignment, never CI commands or secrets."""
+    import ast
+    import yaml
+
+    source = app.joinpath(*module.split(".")).with_suffix(".py")
+    if not source.is_file() or source.is_symlink():
+        return {}
+    try:
+        tree = ast.parse(source.read_bytes())
+    except (ValueError, SyntaxError, RecursionError):
+        return {}
+    flags = set()
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and ast.unparse(node.targets[0]) == "DEBUG"
+        ):
+            for call in ast.walk(node.value):
+                if (
+                    isinstance(call, ast.Call)
+                    and ast.unparse(call.func)
+                    in {"os.getenv", "os.environ.get", "env.bool"}
+                    and call.args
+                    and isinstance(call.args[0], ast.Constant)
+                ):
+                    name = call.args[0].value
+                    if isinstance(name, str) and re.fullmatch(
+                        r"(?:[A-Z0-9]+_)*DEBUG", name
+                    ):
+                        flags.add(name)
+    if len(flags) != 1:
+        return {}
+    (name,) = flags
+    choices = set()
+    refs = []
+    for file in sorted((app / ".github/workflows").glob("*.y*ml")):
+        if not file.is_file() or file.is_symlink():
+            continue
+        try:
+            obj = yaml.load(file.read_text(errors="replace"), Loader=workflow_loader())
+        except (yaml.YAMLError, ValueError, RecursionError):
+            continue
+        if not isinstance(obj, dict) or not isinstance(obj.get("jobs"), dict):
+            continue
+        for job in obj["jobs"].values():
+            if not isinstance(job, dict) or not isinstance(job.get("steps"), list):
+                continue
+            for step in job["steps"]:
+                if (
+                    not isinstance(step, dict)
+                    or not isinstance(step.get("run"), str)
+                    or not re.search(
+                        r"(?m)^\s*(?:python[.0-9]* +(?:-m +)?)?(?:py\.?test|manage\.py +test)(?:\s|$)",
+                        step["run"],
+                    )
+                ):
+                    continue
+                for scope in (step, job, obj):
+                    env = scope.get("env")
+                    if isinstance(env, dict) and name in env:
+                        value = str(env[name])
+                        if value.lower() not in {"true", "false", "1", "0"}:
+                            return {}
+                        choices.add(value)
+                        refs.append(
+                            dict(
+                                path=file.relative_to(app).as_posix(),
+                                sha256=hashlib.sha256(file.read_bytes()).hexdigest(),
+                            )
+                        )
+                        break
+    if len(choices) == 1:
+        return {
+            "variable": name,
+            "value": choices.pop(),
+            "source": refs,
+            "scope": "ci",
+            "parity": "unverified",
+        }
+    return {}

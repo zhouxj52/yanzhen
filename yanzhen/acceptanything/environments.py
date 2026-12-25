@@ -349,6 +349,46 @@ def framework_image(
     return image
 
 
+def declared_asset_build(root):
+    """Select a documented one-shot local build only for a matching CI runtime."""
+    from .configuration import django_ci_flags
+    import json
+
+    try:
+        data = json.loads(read(root / "package.json"))
+        if not isinstance(data, dict) or not isinstance(data.get("scripts"), dict):
+            return "build"
+        options = set(data["scripts"]) & {
+            "build:local",
+            "build:dev",
+            "build:development",
+            "build:test",
+        }
+        if len(options) != 1:
+            return "build"
+        key = options.pop()
+        docs = [
+            file
+            for file in root.glob("README*")
+            if file.is_file() and not file.is_symlink()
+        ]
+        module = settings_module(root)
+        if (
+            module
+            and django_ci_flags(root, module).get("value", "").lower() in {"true", "1"}
+            and any(
+                re.search(
+                    r"(?m)\b(?:npm|pnpm) run " + re.escape(key) + r"(?![\w:-])", read(p)
+                )
+                for p in docs
+            )
+        ):
+            return key
+    except (ValueError, OSError):
+        pass
+    return "build"
+
+
 def stage_static(sb):
     """Transfer only new browser assets from an offline build to the ephemeral service.
     No checkout, manifest, application source or original static file is overwritten.
@@ -398,6 +438,7 @@ def stage_static(sb):
                     if lock == "pnpm-lock.yaml"
                     else ["npm", "--offline", "run", "build"]
                 )
+                cmd[-1] = declared_asset_build(root)
                 row["command"] = cmd
                 result = docker(
                     *args,
@@ -604,6 +645,12 @@ def launch(sb, image, rel, module):
         DJANGO_SETTINGS_MODULE=module[1],
     )
     env.update({k: data[v] for k, v in bindings.items() if v in data})
+    from .configuration import django_ci_flags
+
+    profile = django_ci_flags(sb.root / rel, module[1])
+    if profile:
+        sb.info["ci_profile"] = profile
+        env[profile["variable"]] = profile["value"]
     storage = django_storage(sb.root / rel, module[1])
     if storage:
         env.update(storage)

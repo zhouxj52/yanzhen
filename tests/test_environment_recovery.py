@@ -356,3 +356,13 @@ def test_only_declared_default_database_can_receive_temporary_url(tmp_path):
             f"import dj_database_url\nDATABASES['default']=dj_database_url.config({value})"
         )
         assert django_postgres(tmp_path, "settings") is yes
+
+
+def test_listener_observation_only_classifies_declared_port():
+    rows = """sl local_address rem_address st
+      0: 0100007F:1F90 00000000:0000 0A
+      1: 00000000:1F90 00000000:0000 01
+      2: 00000000:1F91 00000000:0000 0A"""
+    assert recovery.declared_binding(rows, 8080) == ["loopback"]
+    assert recovery.declared_binding(rows, 8081) == ["wildcard"]
+    assert recovery.declared_binding(rows, 80) == []

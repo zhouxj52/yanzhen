@@ -596,6 +596,16 @@ function recoveryPanel(s) {
     html+=card("原文续读",'<div class="basis"><p>沿用 '+saved.length+' 批已核对原文 · 本次重新执行</p>'+
       details("历史任务与证据摘要",saved.map(b=>({job:b.checkpoint.parent,archive:b.checkpoint.archive,call:b.checkpoint.call,accepted:b.accepted})))+'</div>');
   }
+  const lookup=s.automation?.lookup, trial=s.lookup_result;
+  if(lookup?.contract){
+    const selected=lookup.selection, option=lookup.options[selected.choice-1];
+    const phase={hit:"标题检索",miss:"无匹配对照",repeat:"新会话复查"};
+    const status={pass:"已核实",review:"待复核",blocked:"证据不足"};
+    html+=card("标题检索与反例",'<div class="basis"><b>'+esc(selected.title)+'</b><p>'+esc(option.basis.path+" · "+option.basis.line+" · "+option.basis.quote)+'</p><p>'+
+      esc(option.actor+" · "+(status[trial?.verdict]||"等待执行"))+'</p>'+
+      (trial?.reads||[]).map(r=>'<p>'+esc([phase[r.phase],r.error||"HTTP "+r.http,"匹配标题 "+(r.after?.filter(h=>h===lookup.contract.object).length??"—")].join(" · "))+'</p>').join("")+
+      details("模型选择与检索回执",{selected,option,trial})+'</div>');
+  }
   const publication=s.automation?.publication, run=s.publication_result;
   if(publication?.contract){
     const selected=publication.selection;
@@ -1425,7 +1435,7 @@ function controls(reset = true) {
       : sample
         ? "使用人工编写的对照方案，无模型调用。"
         : "公开模型会收到需求、可见控件与接口说明。请仅使用可公开的测试数据。") +
-    "项目自测会在断网容器内运行。";
+    "自测容器无外网连接，按需连接独立的临时测试数据库。";
 }
 function openForm(old = null) {
   parent = old?.automation ? null : old;

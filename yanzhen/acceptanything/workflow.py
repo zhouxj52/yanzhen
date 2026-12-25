@@ -543,6 +543,11 @@ class Job:
                     await command_flow.plan(self, progress)
                 except Exception as exc:
                     self.gap("command-plan", type(exc).__name__, kind="planning")
+                from . import lookup
+                try:
+                    await lookup.plan(self, progress)
+                except Exception as exc:
+                    self.gap("lookup-plan",type(exc).__name__,kind="planning")
                 if self.target and self.target.identities:
                     from . import syndication
                     try:
@@ -643,7 +648,7 @@ class Job:
         # Source files and server-side repository paths are not model input.
         if self.auto:
             if not self.target or not self.req.catalog:
-                if any(self.state["automation"].get(k, {}).get("contract") for k in ("command","publication")):
+                if any(self.state["automation"].get(k, {}).get("contract") for k in ("command","publication","lookup")):
                     return
                 self.gap(
                     "design",
@@ -843,9 +848,10 @@ class Job:
             try:
                 if self.auto and self.host_slot is None:
                     await self.acquire_host()
-                report = await self.thread(
-                    native.execute, self.project, runner, self.req.external_keys
-                )
+                inputs=[self.project,runner,self.req.external_keys]
+                if runner=="django-test" and getattr(self,"sandbox",None) and self.sandbox.info.get("static_builds"):
+                    inputs.append((self.sandbox.root,self.sandbox.info["static_builds"]))
+                report=await self.thread(native.execute,*inputs)
                 item.update(report=report, state="completed", report_ref="native.json")
                 if not report["complete"]:
                     skipped = [t for t in report["tests"] if t["status"] == "skipped"]
@@ -988,6 +994,13 @@ class Job:
                     await syndication.run(self, lambda: save(self.state))
                 except Exception as exc:
                     self.gap("publication", type(exc).__name__, kind="execution")
+            if (self.auto and not asyncio.current_task().cancelling()
+                and self.state.get("plan",{}).get("automation",{}).get("lookup",{}).get("contract")):
+                from . import lookup
+                try:
+                    await lookup.run(self, lambda: save(self.state))
+                except Exception as exc:
+                    self.gap("lookup",type(exc).__name__,kind="execution")
             # Keep exploratory writes out of frozen checks and their original readbacks.
             if (
                 self.auto
@@ -1012,7 +1025,7 @@ class Job:
             except Exception as exc:
                 self.gap("adaptive", type(exc).__name__, kind="planning")
         if not self.bundle or not self.bundle.frozen:
-            if not self.state.get("command_result") and not self.state.get("plan",{}).get("automation",{}).get("publication",{}).get("contract"):
+            if not self.state.get("command_result") and not any(self.state.get("plan",{}).get("automation",{}).get(key,{}).get("contract") for key in ("publication","lookup")):
                 self.gap("business", "缺少可执行且已冻结的标准")
             return
         request = RunInput(

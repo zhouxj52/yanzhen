@@ -1517,7 +1517,7 @@ class Sandbox:
             "proxy_pass " + api + ";",
             "proxy_pass "
             + api
-            + "; proxy_redirect http://0.0.0.0:"
+            + "; proxy_cookie_domain 0.0.0.0 127.0.0.1; proxy_redirect http://0.0.0.0:"
             + str(main[1])
             + "/ http://$http_host/; proxy_redirect default;",
         )

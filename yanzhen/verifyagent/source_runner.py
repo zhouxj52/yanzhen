@@ -80,7 +80,7 @@ def removable_container():
 
 
 @contextmanager
-def workspace(source, image, *, compile_tools=False, pytest_events=None, go_compile=False, node_compile=False, long_tests=False, large_build=False):
+def workspace(source, image, *, compile_tools=False, pytest_events=None, go_compile=False, node_compile=False, long_tests=False, large_build=False, private_network=None):
     with removable_container() as name:
         limits = LIMITS
         if compile_tools:
@@ -109,7 +109,14 @@ def workspace(source, image, *, compile_tools=False, pytest_events=None, go_comp
             limits = ["--pids-limit=256" if arg.startswith("--pids-limit=") else
                       arg.replace("/tmp:rw,nosuid", "/tmp:rw,exec,nosuid") for arg in limits]
             extras = ["--mount", f"type=bind,source={pytest_events.resolve()},target=/runner/yz_subtests.py,readonly"]
-        docker("run", "--rm", "-d", "--name", name, "--network=none", *limits, *extras,
+        network = "--network=none"
+        if private_network is not None:
+            if not re.fullmatch("[a-f0-9]{64}", private_network) or docker(
+                    "network", "inspect", "--format", "{{.Internal}}", private_network,
+                    capture=True).stdout.strip() != b"true":
+                raise ValueError("自测仅允许内部专用网络")
+            network = "--network=" + private_network
+        docker("run", "--rm", "-d", "--name", name, network, *limits, *extras,
                "--mount", f"type=bind,source={source.resolve()},target=/source,readonly",
                "--entrypoint", "/bin/sleep", image, "820" if long_tests else "650" if (go_compile or large_build) else "300" if compile_tools else "150")
         docker("exec", name, "cp", "-R", "/source", "/tmp/project")
