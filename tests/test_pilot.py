@@ -79,32 +79,34 @@ async def site(decisions, broken=False, source=True, api=False):
     bind(
         target,
         {
-            a: dict(identity="private_cookie_" + k)
+            a: {"identity": "private_cookie_" + k}
             for a, k in zip(target.identities, "AB")
         },
     )
     discovery = {
-        "obligations": [dict(id="spec", text="用户可新建并检索记录", required=True)]
+        "obligations": [
+            {"id": "spec", "text": "用户可新建并检索记录", "required": True}
+        ]
         if source
         else []
     }
     if api:
-        discovery["collections"] = dict(
-            candidates=[
-                dict(
-                    path="/records",
-                    options=dict(title={}),
-                    pointer="/body",
-                    created=201,
-                )
+        discovery["collections"] = {
+            "candidates": [
+                {
+                    "path": "/records",
+                    "options": {"title": {}},
+                    "pointer": "/body",
+                    "created": 201,
+                }
             ],
-            probes=[
-                dict(actor=a, resource=1, observed_collection=True)
+            "probes": [
+                {"actor": a, "resource": 1, "observed_collection": True}
                 for a in target.identities
             ],
-        )
+        }
     policy = pilot.mandate(discovery, target)
-    log = dict(parent="frozen", batches=[], steps=[])
+    log = {"parent": "frozen", "batches": [], "steps": []}
     try:
         agent = pilot.Explorer(
             target, discovery, policy, decisions, lambda: None, lambda: None
@@ -175,45 +177,45 @@ def test_review_rejects_rewritten_choice():
         authorized=True,
         base_url="http://127.0.0.1:9875/",
     )
-    plan = dict(
-        target=target.model_dump(),
-        automation={"discovery": {}},
-        pilot=pilot.mandate({}, target),
-    )
-    move = dict(goal=1, choice=1, purpose="刷新")
-    leaf = dict(status="completed", request_sent=True, call_record="r")
-    call = dict(
-        underlying_call=leaf,
-        provider="openjiuwen",
-        task="autonomous_business",
-        status="completed",
-    )
-    a = dict(kind="reload")
-    row = dict(
-        call=1,
-        batch=["explore"],
-        goal="explore",
-        refs=[],
-        status="executed",
-        move=move,
-        actor="anonymous",
-        before=dict(actor="anonymous"),
-        after=dict(actor="anonymous", counts={}),
-        action=a,
-        choices=[deepcopy(a)],
-        input_digest="record",
-        authorization=digest([digest(plan), "anonymous", "explore", a, "record", 1]),
-    )
-    j = dict(
-        parent=digest(plan),
-        effect="observation-only",
-        steps=[row],
-        readbacks=[],
-        contrasts=[],
-        batches=[dict(goals=["explore"])],
-        usage=dict(calls=[call]),
-        receipts=[dict(metadata=leaf, unvalidated_model_candidate=deepcopy(move))],
-    )
+    plan = {
+        "target": target.model_dump(),
+        "automation": {"discovery": {}},
+        "pilot": pilot.mandate({}, target),
+    }
+    move = {"goal": 1, "choice": 1, "purpose": "刷新"}
+    leaf = {"status": "completed", "request_sent": True, "call_record": "r"}
+    call = {
+        "underlying_call": leaf,
+        "provider": "openjiuwen",
+        "task": "autonomous_business",
+        "status": "completed",
+    }
+    a = {"kind": "reload"}
+    row = {
+        "call": 1,
+        "batch": ["explore"],
+        "goal": "explore",
+        "refs": [],
+        "status": "executed",
+        "move": move,
+        "actor": "anonymous",
+        "before": {"actor": "anonymous"},
+        "after": {"actor": "anonymous", "counts": {}},
+        "action": a,
+        "choices": [deepcopy(a)],
+        "input_digest": "record",
+        "authorization": digest([digest(plan), "anonymous", "explore", a, "record", 1]),
+    }
+    j = {
+        "parent": digest(plan),
+        "effect": "observation-only",
+        "steps": [row],
+        "readbacks": [],
+        "contrasts": [],
+        "batches": [{"goals": ["explore"]}],
+        "usage": {"calls": [call]},
+        "receipts": [{"metadata": leaf, "unvalidated_model_candidate": deepcopy(move)}],
+    }
     j["digest"] = digest(j)
     verify({"pilot": j}, plan)
     row["move"]["choice"] = 0
@@ -228,22 +230,22 @@ def test_api_object_survives_actor_change():
     j, values = asyncio.run(site(decisions, api=True))
     assert len(values) == 1 and j["steps"][2]["api_counts"] == {"R1": 1}, j
     assert pilot.summarize(j["steps"]) == [
-        dict(
-            slot="R1",
-            write=1,
-            read=3,
-            writer="author",
-            reader="reader",
-            cross_session=True,
-            count=1,
-        )
+        {
+            "slot": "R1",
+            "write": 1,
+            "read": 3,
+            "writer": "author",
+            "reader": "reader",
+            "cross_session": True,
+            "count": 1,
+        }
     ]
 
 
 def test_unknown_does_not_resubmit():
     class Timeout(Decisions):
         async def complete(self, task, data, schema):
-            self.calls.append(dict(underlying_call=dict(outcome="unknown")))
+            self.calls.append({"underlying_call": {"outcome": "unknown"}})
             raise TimeoutError
 
     model = Timeout([])
@@ -253,42 +255,71 @@ def test_unknown_does_not_resubmit():
 
 
 def test_no_cap_on_goal_inventory():
-    all_goals = [dict(id=str(i), title="目标" * 100) for i in range(1400)]
+    all_goals = [{"id": str(i), "title": "目标" * 100} for i in range(1400)]
     assert [g for batch in pilot.chunks(all_goals) for g in batch] == all_goals
 
 
 def test_partial_rows_are_preserved_but_are_not_executable():
     from yanzhen.acceptanything.blueprints import Blueprints, Outline
-    from yanzhen.acceptanything.exploration import Interpretation, Claim
+    from yanzhen.acceptanything.exploration import Claim, Interpretation
 
-    valid = dict(
-        sources=[1],
-        title="检索",
-        expected="可查",
-        counterexample="不可查",
-        roles=["用户"],
-        preconditions=[],
-        steps=["输入"],
-    )
-    raw = dict(flows=[dict(valid, sources=["1"]), valid, {"title": "缺少字段"}])
+    valid = {
+        "sources": [1],
+        "title": "检索",
+        "expected": "可查",
+        "counterexample": "不可查",
+        "roles": ["用户"],
+        "preconditions": [],
+        "steps": ["输入"],
+    }
+    raw = {"flows": [dict(valid, sources=["1"]), valid, {"title": "缺少字段"}]}
     answer = Blueprints.model_validate(raw)
     assert answer.model_dump() == raw
     assert [isinstance(x, Outline) for x in answer.flows] == [False, True, False]
-    claim = dict(
-        source=1,
-        quote="",
-        role="用户",
-        entity="记录",
-        condition="登录",
-        action="查询",
-        effect="显示",
-        polarity="allow",
-        counterexample="缺失",
-    )
+    claim = {
+        "source": 1,
+        "quote": "",
+        "role": "用户",
+        "entity": "记录",
+        "condition": "登录",
+        "action": "查询",
+        "effect": "显示",
+        "polarity": "allow",
+        "counterexample": "缺失",
+    }
     parsed = Interpretation.model_validate(
-        dict(claims=[dict(claim, source=None), claim])
+        {"claims": [dict(claim, source=None), claim]}
     )
     assert [isinstance(x, Claim) for x in parsed.claims] == [False, True]
     assert Blueprints.model_json_schema()["properties"]["flows"]["items"] == {
         "$ref": "#/$defs/Outline"
     }
+
+
+def test_api_does_not_wait_for_ui(monkeypatch):
+    async def unavailable(_):
+        raise TimeoutError("client busy")
+
+    monkeypatch.setattr(pilot.Explorer, "ui_snapshot", unavailable)
+    model = Decisions([("create_api", ""), ("switch", "reader"), ("read_api", "")])
+    j, values = asyncio.run(site(model, api=True))
+    assert (
+        len(values) == 1 and j["steps"][0]["before"]["browser_error"] == "TimeoutError"
+    )
+    assert j["steps"][0]["after"]["counts"] == {}
+    assert pilot.summarize(j["steps"])[0]["cross_session"]
+    assert all(a["kind"] in pilot.INDEPENDENT for s in j["steps"] for a in s["choices"])
+
+
+def test_query_does_not_repeat_on_url_or_count_change():
+    model = Decisions(
+        [("create", ""), ("search", "R1"), ("search", "absent"), ("search", "clear")]
+    )
+    j, values = asyncio.run(site(model))
+    assert len(values) == 1
+    assert pilot.contrasts(j["steps"])[0]["counts"] == [1, 0, 1]
+    for i in [2, 3]:
+        assert not any(
+            a.get("slot") == "R1" and a["kind"] == "search"
+            for a in j["steps"][i]["choices"]
+        )
