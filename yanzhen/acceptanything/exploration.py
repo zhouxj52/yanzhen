@@ -6,7 +6,8 @@ from urllib.parse import urljoin, urlsplit
 from typing import Literal
 from bs4 import BeautifulSoup
 import httpx
-from pydantic import Field
+from pydantic import Field, ValidationError
+from pydantic.json_schema import SkipJsonSchema
 from ..verifyagent.schema import Strict, digest
 from ..verifyagent.security import Redactor
 from .obligations import FORMAL, NORM, SECRET
@@ -27,7 +28,7 @@ class Claim(Strict):
 
 
 class Interpretation(Strict):
-    claims: list[Claim]
+    claims: list[Claim | SkipJsonSchema[dict]]
 
 
 class Move(Strict):
@@ -298,7 +299,7 @@ async def interpret(scope, model, save=lambda: None):
     batches = report["reading"] = []
     unknown_material = set()
     report["reading_version"] = 2
-    for group in packs(blocks(scope), budget=15500):
+    for group in packs(blocks(scope), budget=9000):
         receipt = dict(
             sources=[
                 dict(
@@ -343,6 +344,22 @@ async def interpret(scope, model, save=lambda: None):
             continue
         receipt.update(state="read", accepted=0, rejected=0, selected=[], declined=[])
         for index, c in enumerate(answer.claims):
+            if not isinstance(c, Claim):
+                receipt["rejected"] += 1
+                receipt["declined"].append(index)
+                try:
+                    Claim.model_validate(c)
+                except ValidationError as err:
+                    receipt.setdefault("invalid_rows", []).append(
+                        {
+                            "index": index,
+                            "errors": [
+                                dict(field=list(e["loc"]), kind=e["type"])
+                                for e in err.errors()
+                            ],
+                        }
+                    )
+                continue
             try:
                 record = ground(scope, c, group)
             except ValueError:

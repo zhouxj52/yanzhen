@@ -722,6 +722,9 @@ class Job:
             plan["automation"] = self.state["automation"]
             plan["batches"] = b.discovery.get("batches", []) if b else []
             plan["feedback_version"] = 3
+            if self.target and self.sandbox and not self.sandbox.library and self.scope and self.sandbox.origin:
+                from .pilot import mandate
+                plan["pilot"] = mandate(self.scope.report, self.target)
         self.state.update(plan=plan, digest=digest(plan))
         self.state["design_review"] = []
         for call in self.state.get("model", {}).get("calls", []):
@@ -892,6 +895,18 @@ class Job:
             save(self.state)
 
     async def business(self):
+        try:
+            await self.frozen_business()
+        finally:
+            # Keep exploratory writes out of frozen checks and their original readbacks.
+            if self.auto and self.state.get("plan", {}).get("pilot") and not asyncio.current_task().cancelling():
+                from . import pilot
+                try:
+                    await pilot.run(self, lambda: save(self.state))
+                except Exception as exc:
+                    self.gap("pilot", type(exc).__name__+" "+failure_frame(exc), kind="planning")
+
+    async def frozen_business(self):
         if self.auto:
             try:
                 await self.adapt()

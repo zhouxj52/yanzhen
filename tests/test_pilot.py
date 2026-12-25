@@ -1,0 +1,294 @@
+"""Model choices are fixtures in these tests. Chromium and HTTP are real."""
+
+import asyncio
+import runpy
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+from aiohttp import web
+
+from yanzhen.acceptanything import pilot
+from yanzhen.verifyagent.projects import MANAGED_ORIGINS
+from yanzhen.verifyagent.schema import Target, digest
+from yanzhen.verifyagent.sessions import bind, expire
+
+
+class Decisions:
+    def __init__(self, path):
+        self.path = iter(path)
+        self.calls = []
+        self.max_calls = 0
+
+    async def complete(self, task, data, schema):
+        assert task == "autonomous_business"
+        assert "private_cookie" not in str(data)
+        self.calls.append({"data": data})
+        kind, slot = next(self.path, ("stop", ""))
+        if kind == "bad":
+            return schema(goal=1, choice=999, purpose="过期操作")
+        if kind == "stop":
+            return schema(goal=1, choice=0, purpose="结束")
+        choice = next(
+            int(i)
+            for i, x in data["choices"].items()
+            if x["kind"] == kind and (not slot or x.get("slot", x.get("actor")) == slot)
+        )
+        return schema(goal=1, choice=choice, purpose="检查状态")
+
+
+async def site(decisions, broken=False, source=True, api=False):
+    values = []
+    app = web.Application()
+
+    async def home(req):
+        if req.method == "POST":
+            assert req.cookies["identity"] == "private_cookie_A"
+            values.append((await req.post())["title"])
+            raise web.HTTPSeeOther("/")
+        q = req.query.get("search", "")
+        body = "<main><form action='/' method='post'><input name='title'><button>Create</button></form>"
+        body += (
+            "<form action='/'><input name='search'><button>Search</button></form><ul>"
+        )
+        body += "".join("<li>" + v + "</li>" for v in values if broken or q in v)
+        return web.Response(text=body + "</ul></main>", content_type="text/html")
+
+    async def objects(req):
+        if req.method == "POST":
+            record = await req.json()
+            values.append(record["title"])
+            return web.json_response(record, status=201)
+        return web.json_response([{"title": v} for v in values])
+
+    app.router.add_route("*", "/records", objects)
+    app.router.add_route("*", "/", home)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    server = web.TCPSite(runner, "127.0.0.1", 0)
+    await server.start()
+    base = "http://127.0.0.1:" + str(runner.addresses[0][1])
+    MANAGED_ORIGINS.add(base)
+    target = Target(
+        name="临时隔离部署",
+        base_url=base + "/",
+        environment="test",
+        authorized=True,
+        identities={"author": {}, "reader": {}},
+    )
+    bind(
+        target,
+        {
+            a: dict(identity="private_cookie_" + k)
+            for a, k in zip(target.identities, "AB")
+        },
+    )
+    discovery = {
+        "obligations": [dict(id="spec", text="用户可新建并检索记录", required=True)]
+        if source
+        else []
+    }
+    if api:
+        discovery["collections"] = dict(
+            candidates=[
+                dict(
+                    path="/records",
+                    options=dict(title={}),
+                    pointer="/body",
+                    created=201,
+                )
+            ],
+            probes=[
+                dict(actor=a, resource=1, observed_collection=True)
+                for a in target.identities
+            ],
+        )
+    policy = pilot.mandate(discovery, target)
+    log = dict(parent="frozen", batches=[], steps=[])
+    try:
+        agent = pilot.Explorer(
+            target, discovery, policy, decisions, lambda: None, lambda: None
+        )
+        await agent.run(log)
+        return log, values
+    finally:
+        expire(target.id)
+        MANAGED_ORIGINS.discard(base)
+        await runner.cleanup()
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_cross_session_control(broken):
+    model = Decisions(
+        [
+            ("bad", ""),
+            ("create", ""),
+            ("switch", "reader"),
+            ("reload", ""),
+            ("search", "R1"),
+            ("search", "absent"),
+            ("search", "clear"),
+        ]
+    )
+    j, values = asyncio.run(site(model, broken))
+    assert len(values) == 1, j
+    assert [s["status"] for s in j["steps"]] == [
+        "blocked",
+        *(["executed"] * 6),
+        "stop",
+    ], j
+    assert [s["after"]["counts"]["R1"] for s in j["steps"][4:7]] == [1, int(broken), 1]
+    assert pilot.summarize(j["steps"])[0]["cross_session"]
+    assert pilot.contrasts(j["steps"])[0]["observation"] == (
+        "review" if broken else "contrast_observed"
+    )
+    assert "private_cookie" not in str(j)
+    assert j["batches"][0]["stop"] == "model_stop"
+
+
+def test_no_source_no_write_and_loop_break():
+    j, values = asyncio.run(site(Decisions([("create", "")] * 5), source=False))
+    assert not values and j["batches"][0]["stop"] == "no_progress"
+    assert all(x["kind"] != "create" for r in j["steps"] for x in r["choices"])
+    assert len(j["steps"]) == 3
+
+
+def test_repeat_write():
+    j, values = asyncio.run(site(Decisions([("create", ""), ("create", "")])))
+    assert len(values) == 1
+    assert j["steps"][1]["status"] == "blocked"
+    assert not any(x["kind"] == "create" for x in j["steps"][1]["choices"])
+
+
+def test_untrusted_parameters():
+    with pytest.raises(ValueError):
+        pilot.PilotMove(goal=1, choice=1, purpose="点击", url="https://example.org")
+
+
+def test_review_rejects_rewritten_choice():
+    verify = runpy.run_path(
+        str(Path("skills/yanzhen-acceptance-review/scripts/review_fusion.py"))
+    )["verify_pilot"]
+    target = Target(
+        name="demo",
+        environment="test",
+        authorized=True,
+        base_url="http://127.0.0.1:9875/",
+    )
+    plan = dict(
+        target=target.model_dump(),
+        automation={"discovery": {}},
+        pilot=pilot.mandate({}, target),
+    )
+    move = dict(goal=1, choice=1, purpose="刷新")
+    leaf = dict(status="completed", request_sent=True, call_record="r")
+    call = dict(
+        underlying_call=leaf,
+        provider="openjiuwen",
+        task="autonomous_business",
+        status="completed",
+    )
+    a = dict(kind="reload")
+    row = dict(
+        call=1,
+        batch=["explore"],
+        goal="explore",
+        refs=[],
+        status="executed",
+        move=move,
+        actor="anonymous",
+        before=dict(actor="anonymous"),
+        after=dict(actor="anonymous", counts={}),
+        action=a,
+        choices=[deepcopy(a)],
+        input_digest="record",
+        authorization=digest([digest(plan), "anonymous", "explore", a, "record", 1]),
+    )
+    j = dict(
+        parent=digest(plan),
+        effect="observation-only",
+        steps=[row],
+        readbacks=[],
+        contrasts=[],
+        batches=[dict(goals=["explore"])],
+        usage=dict(calls=[call]),
+        receipts=[dict(metadata=leaf, unvalidated_model_candidate=deepcopy(move))],
+    )
+    j["digest"] = digest(j)
+    verify({"pilot": j}, plan)
+    row["move"]["choice"] = 0
+    del j["digest"]
+    j["digest"] = digest(j)
+    with pytest.raises(ValueError, match="回执"):
+        verify({"pilot": j}, plan)
+
+
+def test_api_object_survives_actor_change():
+    decisions = Decisions([("create_api", ""), ("switch", "reader"), ("read_api", "")])
+    j, values = asyncio.run(site(decisions, api=True))
+    assert len(values) == 1 and j["steps"][2]["api_counts"] == {"R1": 1}, j
+    assert pilot.summarize(j["steps"]) == [
+        dict(
+            slot="R1",
+            write=1,
+            read=3,
+            writer="author",
+            reader="reader",
+            cross_session=True,
+            count=1,
+        )
+    ]
+
+
+def test_unknown_does_not_resubmit():
+    class Timeout(Decisions):
+        async def complete(self, task, data, schema):
+            self.calls.append(dict(underlying_call=dict(outcome="unknown")))
+            raise TimeoutError
+
+    model = Timeout([])
+    j, values = asyncio.run(site(model))
+    assert not values and len(model.calls) == 1
+    assert j["batches"][0]["stop"] == "model_unknown"
+
+
+def test_no_cap_on_goal_inventory():
+    all_goals = [dict(id=str(i), title="目标" * 100) for i in range(1400)]
+    assert [g for batch in pilot.chunks(all_goals) for g in batch] == all_goals
+
+
+def test_partial_rows_are_preserved_but_are_not_executable():
+    from yanzhen.acceptanything.blueprints import Blueprints, Outline
+    from yanzhen.acceptanything.exploration import Interpretation, Claim
+
+    valid = dict(
+        sources=[1],
+        title="检索",
+        expected="可查",
+        counterexample="不可查",
+        roles=["用户"],
+        preconditions=[],
+        steps=["输入"],
+    )
+    raw = dict(flows=[dict(valid, sources=["1"]), valid, {"title": "缺少字段"}])
+    answer = Blueprints.model_validate(raw)
+    assert answer.model_dump() == raw
+    assert [isinstance(x, Outline) for x in answer.flows] == [False, True, False]
+    claim = dict(
+        source=1,
+        quote="",
+        role="用户",
+        entity="记录",
+        condition="登录",
+        action="查询",
+        effect="显示",
+        polarity="allow",
+        counterexample="缺失",
+    )
+    parsed = Interpretation.model_validate(
+        dict(claims=[dict(claim, source=None), claim])
+    )
+    assert [isinstance(x, Claim) for x in parsed.claims] == [False, True]
+    assert Blueprints.model_json_schema()["properties"]["flows"]["items"] == {
+        "$ref": "#/$defs/Outline"
+    }

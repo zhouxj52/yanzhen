@@ -2018,7 +2018,199 @@ def verify_features(d):
     check(not items, "未记录的场景")
 
 
+def verify_pilot(s, p):
+    policy = p.get("pilot")
+    j = s.get("pilot")
+    if not policy:
+        check(not j, "未授权的探索")
+        return
+    check(
+        j
+        and policy["version"] in (1, 2)
+        and policy["target"] == p["target"]["id"]
+        and set(policy["actors"]) == set(p["target"]["identities"]) | {"anonymous"}
+        and len(set(policy["actors"])) == len(policy["actors"])
+        and j["parent"] == digest(p)
+        and j["effect"] == policy["effect"] == "observation-only"
+        and j["digest"] == digest({k: v for k, v in j.items() if k != "digest"}),
+        "探索授权或摘要不一致",
+    )
+    d = p["automation"]["discovery"]
+    refs = {x["id"]: x["refs"] for x in d.get("blueprints", [])}
+    check(policy["drafts"] == list(refs), "探索草案清单不一致")
+    for item in policy["required"]:
+        check(
+            any(
+                x["id"] == item and x["required"] and not x.get("conflict")
+                for x in d["obligations"]
+            ),
+            "缺少必验依据",
+        )
+        refs[item] = [item]
+    if not refs:
+        refs["explore"] = []
+    leaves = {r["metadata"]["call_record"]: r for r in j["receipts"]}
+    calls = j["usage"]["calls"]
+    check(
+        len(calls) == len(j["steps"]) and len(leaves) == len(j["receipts"]),
+        "探索调用数量不符",
+    )
+    reads = []
+    writes = {}
+    markers = set()
+    for n, r in enumerate(j["steps"], 1):
+        call = calls[n - 1]
+        leaf = call.get("underlying_call") or {}
+        check(
+            r["call"] == n
+            and call["task"] == "autonomous_business"
+            and call["provider"] == "openjiuwen"
+            and r["actor"] in policy["actors"]
+            and r["before"]["actor"] == r["actor"]
+            and r["status"]
+            in ("stop", "blocked", "executed", "dispatched", "thinking"),
+            "探索步骤无效",
+        )
+        if leaf:
+            check(leaves[leaf["call_record"]]["metadata"] == leaf, "探索模型元数据不符")
+        if r.get("move"):
+            check(
+                call["status"] == "completed"
+                and leaf.get("request_sent")
+                and leaf["status"] == "completed"
+                and leaves[leaf["call_record"]]["unvalidated_model_candidate"]
+                == r["move"],
+                "探索选择与回执不一致",
+            )
+        if r["status"] == "stop":
+            check(r["move"]["choice"] == 0, "未经选择停止")
+        if r["status"] != "executed":
+            continue
+        move = r["move"]
+        a = r["action"]
+        check(
+            0 < move["choice"] <= len(r["choices"])
+            and r["choices"][move["choice"] - 1] == a
+            and 0 < move["goal"] <= len(r["batch"])
+            and r["batch"][move["goal"] - 1] == r["goal"]
+            and r["refs"] == refs[r["goal"]]
+            and any(r["batch"] == b["goals"] for b in j["batches"])
+            and r["authorization"]
+            == digest([j["parent"], r["actor"], r["goal"], a, r["input_digest"], n]),
+            "探索步骤偏离模型选择或授权",
+        )
+        kind = a["kind"]
+        check(
+            kind
+            in (
+                "open",
+                "reload",
+                "home",
+                "reveal",
+                "fill",
+                "enter",
+                "search",
+                "switch",
+                "create",
+                "create_api",
+                "read_api",
+            )
+            and r["after"]["actor"] == (a["actor"] if kind == "switch" else r["actor"])
+            and r["after"]["actor"] in policy["actors"],
+            "未知工具或身份",
+        )
+        if kind in ("create", "create_api"):
+            check(
+                r["refs"]
+                and a["slot"] not in writes
+                and r["marker"] not in markers
+                and re.fullmatch("qa-[a-f0-9]{16}", r["marker"])
+                and 200 <= r["http"] < 400,
+                "创建证据不完整",
+            )
+            markers.add(r["marker"])
+            writes[a["slot"]] = (n, r["actor"])
+        if kind == "read_api":
+            check(
+                r["http"] == 200 and r["api_counts"] == r["after"]["counts"],
+                "接口读回不一致",
+            )
+        for slot, count in r["after"]["counts"].items():
+            check(type(count) is int and count >= 0, "记录数不合法")
+            if (
+                count
+                and slot in writes
+                and kind in ("open", "reload", "home", "search", "read_api")
+            ):
+                first, actor = writes[slot]
+                reads.append(
+                    dict(
+                        slot=slot,
+                        write=first,
+                        read=n,
+                        writer=actor,
+                        reader=r["actor"],
+                        cross_session=actor != r["actor"],
+                        count=count,
+                    )
+                )
+    check(reads == j["readbacks"], "同一对象读回证据不一致")
+    if policy["version"] >= 2:
+        check("contrasts" in j, "缺少探索对照记录")
+    if "contrasts" in j:
+        contrasts = []
+        for i in range(len(j["steps"]) - 2):
+            trial = j["steps"][i : i + 3]
+            if not all(
+                r["status"] == "executed"
+                and r["action"]["kind"] == "search"
+                and "query" in r
+                for r in trial
+            ):
+                continue
+            if (
+                len(
+                    {
+                        (r["actor"], r["action"]["path"], r["action"]["field"])
+                        for r in trial
+                    }
+                )
+                != 1
+            ):
+                continue
+            a, b, c = trial
+            slot = a["action"]["slot"]
+            if (
+                slot not in writes
+                or writes[slot][0] > i
+                or b["action"]["slot"] != "absent"
+                or c["action"]["slot"] != "clear"
+            ):
+                continue
+            check(
+                a["query"] == j["steps"][writes[slot][0] - 1]["marker"]
+                and b["query"] not in markers
+                and re.fullmatch("qa-[a-f0-9]{16}", b["query"])
+                and not c["query"],
+                "检索对照标记不一致",
+            )
+            counts = [r["after"]["counts"].get(slot) for r in trial]
+            contrasts.append(
+                dict(
+                    actor=a["actor"],
+                    slot=slot,
+                    steps=[i + 1, i + 2, i + 3],
+                    counts=counts,
+                    observation="contrast_observed"
+                    if counts == [1, 0, 1]
+                    else "review",
+                )
+            )
+        check(contrasts == j["contrasts"], "对照观察不一致")
+
+
 def verify_inventory(s, p):
+    verify_pilot(s, p)
     from collections import Counter
 
     a = p.get("automation", {})

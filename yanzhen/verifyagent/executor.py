@@ -162,7 +162,11 @@ class ToolExecutor:
                 if request.method not in {"GET", "HEAD", "OPTIONS"} and not self.allow_mutations:
                     raise PolicyError("Browser write has no action approval")
                 if self.form_guard and request.method not in {"GET","HEAD","OPTIONS"}:
-                    if (request.method,request.url)!=self.form_guard or self.form_sent:
+                    if (request.method,request.url)!=self.form_guard or self.form_sent or (
+                            getattr(self, "form_owner", None) is not None and (
+                                request.frame != self.form_owner.main_frame or request.resource_type != "document"
+                            )
+                    ):
                         raise PolicyError("表单写入偏离已冻结目标或重复提交")
                     self.form_sent=True
                     self.submission=request

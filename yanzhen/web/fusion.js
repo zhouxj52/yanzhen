@@ -583,6 +583,21 @@ function routeSummary(ledgers) {
         ).join("\n")) + '</pre></details>').join("") + '</details>';
   }).join("");
 }
+function explorationPanel(s) {
+  const j=s.pilot;
+  if (!j) return "";
+  const steps=j.steps || [], reads=j.readbacks || [];
+  const labels={fill:"填写",enter:"确认输入",open:"打开",reload:"刷新",home:"回到首页",reveal:"展开",switch:"切换身份",create:"创建",create_api:"接口创建",read_api:"接口读取",search:"检索"};
+  const status={thinking:"规划中",dispatched:"执行中",executed:"已操作",stop:"已停止",blocked:"受阻"};
+  const counts=steps.filter(r=>r.status==="executed").length;
+  return card("自主探索",
+    '<div class="basis"><p>'+counts+' 步操作 · '+reads.length+' 次标记读回 · '+reads.filter(r=>r.cross_session).length+' 次跨会话读回</p>'+
+    '<p class="muted">探索结果仅供复核，不计入验收通过。</p>'+
+    steps.map((r,i)=>'<details><summary>'+esc([i+1,r.actor,labels[r.action?.kind],r.action?.label || r.action?.field || r.action?.actor,status[r.status]].filter(Boolean).join(" · "))+
+    '</summary><p>'+esc(r.move?.purpose || r.reason || "")+'</p>'+
+    details("依据、候选操作与前后状态",r)+'</details>').join("")+
+    details("分组与停止原因",j.batches)+details("同一对象读回",reads)+details("检索对照",j.contrasts || [])+'</div>');
+}
 function provenance(s) {
   const a = s.automation,
     d = a?.discovery,
@@ -718,6 +733,7 @@ function flow(s, checks) {
     : "";
   return (
     results +
+    explorationPanel(s) +
     provenance(s) +
     (actions ? card("业务操作", actions) : "") +
     nativeReport(s) +
@@ -816,6 +832,7 @@ function findings(s, checks) {
 }
 function evidence(s, checks) {
   return (
+    explorationPanel(s) +
     provenance(s) +
     card(
       "需求与观测",
@@ -842,7 +859,7 @@ function evidence(s, checks) {
           ? item(
               "model",
               "模型调用记录",
-              s.model.actual_model_requests + " 次请求",
+              ((s.model.actual_model_requests || 0)+(s.adaptive?.usage?.actual_model_requests||0)+(s.pilot?.usage?.actual_model_requests||0)+(s.live_decisions||[]).reduce((n,r)=>n+(r.usage?.actual_model_requests||0),0)) + " 次请求",
             )
           : "") +
         item("workflow", "openJiuwen 工作流", s.workflow_id) +
@@ -1252,7 +1269,7 @@ function detail(key) {
   }
   const [caption, obj] = {
     network: ["网络请求", s.network],
-    model: ["模型调用记录", { usage: s.model, outputs: s.design_review }],
+    model: ["模型调用记录", { usage: s.model, outputs: s.design_review, navigation:s.adaptive, feedback:s.live_decisions, exploration:s.pilot }],
     gate: ["验收结果", s.result],
     workflow: [
       "工作流记录",
@@ -1335,7 +1352,7 @@ function controls(reset = true) {
   if (auto) {
     $("notice").textContent =
       config.model +
-      " 将收到公开文档摘录及候选操作。平台会解析版本、下载依赖，在独立容器中自动执行冻结方案并回收环境。结果仅覆盖有依据的检查。";
+      " 将收到公开文档摘录及候选操作。平台会解析版本、下载依赖，在独立容器中执行冻结方案，允许智能体按现场控件探索、创建临时记录及跨身份读回，结束后回收环境。结果仅覆盖有依据的检查。";
     return;
   }
   if (reset && !parent)

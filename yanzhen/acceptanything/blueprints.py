@@ -1,8 +1,10 @@
 """Business plans grounded before any application observation. They are not verdicts."""
 
 import re
+from typing import Annotated
 from json import JSONDecodeError
 from pydantic import Field, ValidationError
+from pydantic.json_schema import SkipJsonSchema
 
 from ..verifyagent.schema import Strict, digest
 from .exploration import packs, safe, reading_priority
@@ -10,7 +12,7 @@ from .basis import non_business, technical
 
 
 class Outline(Strict):
-    sources: list[int] = Field(min_length=1)
+    sources: list[Annotated[int, Field(strict=True)]] = Field(min_length=1)
     title: str = Field(min_length=2, max_length=160)
     expected: str = Field(min_length=1)
     counterexample: str = Field(min_length=1)
@@ -20,7 +22,8 @@ class Outline(Strict):
 
 
 class Blueprints(Strict):
-    flows: list[Outline]
+    # Preserve rejected rows at their original positions for offline review.
+    flows: list[Outline | SkipJsonSchema[dict]]
 
 
 def inputs(report):
@@ -155,7 +158,7 @@ async def plan(scope, model, save):
     declarations(scope)
     rows = report["blueprints"] = []
     batches = report["draft_batches"] = []
-    for group in packs(inputs(report), budget=14500):
+    for group in packs(inputs(report), budget=7200):
         mapping = [r["id"] for r in group.values()]
         example = {
             "flows": [
@@ -211,6 +214,21 @@ async def plan(scope, model, save):
             continue
         batch.update(state="read", answer=digest(answer.model_dump()))
         for pos, flow in enumerate(answer.flows):
+            if not isinstance(flow, Outline):
+                batch["rejected"] += 1
+                try:
+                    Outline.model_validate(flow)
+                except ValidationError as err:
+                    batch.setdefault("invalid_rows", []).append(
+                        {
+                            "index": pos,
+                            "errors": [
+                                dict(field=list(e["loc"]), kind=e["type"])
+                                for e in err.errors()
+                            ],
+                        }
+                    )
+                continue
             value = flow.model_dump()
             if (
                 any(n not in group for n in flow.sources)
