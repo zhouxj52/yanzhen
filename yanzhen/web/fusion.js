@@ -653,7 +653,7 @@ function explorationPanel(s) {
     steps.map((r,i)=>'<details><summary>'+esc([i+1,r.actor,labels[r.action?.kind],r.action?.label || r.action?.field || r.action?.actor,status[r.status]].filter(Boolean).join(" · "))+
     '</summary><p>'+esc(r.move?.purpose || r.reason || "")+'</p>'+
     details("依据、候选操作与前后状态",r)+'</details>').join("")+
-    details("分组与停止原因",j.batches)+details("同一对象读回",reads)+details("检索对照",j.contrasts || [])+(j.replays?.length?details("独立会话复读 · "+j.replays.filter(r=>r.state==="reobserved").length+" / "+j.replays.length+" 一致",j.replays):"")+'</div>');
+    (j.client_resets?.length?details("会话重建记录",j.client_resets):"")+details("分组与停止原因",j.batches)+details("同一对象读回",reads)+details("检索对照",j.contrasts || [])+(j.replays?.length?details("独立会话复读 · "+j.replays.filter(r=>r.state==="reobserved").length+" / "+j.replays.length+" 一致",j.replays):"")+'</div>');
 }
 function provenance(s) {
   const a = s.automation,

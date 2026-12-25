@@ -418,3 +418,24 @@ def test_only_public_navigational_queries_and_observed_links():
     assert [
         x["path"] for x in pilot.navigable_routes(html, base, lambda v: v)
     ] == paths[:2]
+
+
+def test_stalled_client_reopened_without_resubmitting(monkeypatch):
+    original = pilot.Explorer.execute
+    observed = []
+
+    async def after_dispatch(self, page, act, row):
+        observed.append(self.tool)
+        await original(self, page, act, row)
+        if act["kind"] == "create":
+            raise TimeoutError("lost after dispatch")
+
+    monkeypatch.setattr(pilot.Explorer, "execute", after_dispatch)
+    j, values = asyncio.run(site(Decisions([("create", ""), ("reload", "")])))
+    assert len(values) == 1
+    assert j["steps"][0]["status"] == "blocked" and j["steps"][0]["write_unconfirmed"]
+    assert j["steps"][1]["status"] == "executed"
+    assert j["client_resets"][0]["after"] == 1
+    assert observed[0] is not observed[1]
+    assert observed[0].network_budget >= observed[1].network_budget
+    assert not any(x["kind"] == "create" for x in j["steps"][1]["choices"])
