@@ -43,19 +43,41 @@ async def connect(client, method, url, **options):
 
 
 async def generate(prompt, entry):
-    # Only connection establishment may be retried. Never resubmit an accepted prediction.
-    transport = httpx.AsyncHTTPTransport(proxy=os.environ.get("HTTPS_PROXY"), retries=5)
-    async with (
-        asyncio.timeout(190),
-        httpx.AsyncClient(transport=transport, timeout=90, trust_env=False) as client,
-    ):
-        health = (
-            (await connect(client, "GET", ENDPOINT + "/health"))
-            .raise_for_status()
-            .json()
-        )
-        if health.get("model") != MODEL or health.get("status") != "ok":
-            raise ValueError("OpenBMB 公开端点未确认运行模型")
+    # Route changes are opt-in and end at the health check. A queued
+    # prediction must never be sent again after losing a response.
+    proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or None
+    routes = [proxy]
+    if proxy and os.environ.get("YZ_OPENBMB_ALLOW_DIRECT") == "1":
+        routes.append(None)
+    async with asyncio.timeout(190):
+        for index, route in enumerate(routes):
+            entry["transport"] = "proxy" if route else "direct"
+            try:
+                return await predict(prompt, entry, route)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as exc:
+                if entry.get("request_sent") or index == len(routes) - 1:
+                    raise
+                entry["health_failure"] = type(exc).__name__
+
+
+async def predict(prompt, entry, proxy):
+    transport = httpx.AsyncHTTPTransport(proxy=proxy, retries=1)
+    async with httpx.AsyncClient(
+        transport=transport, timeout=90, trust_env=False
+    ) as client:
+        try:
+            raw = await connect(client, "GET", ENDPOINT + "/health", timeout=10)
+            health = raw.raise_for_status().json()
+            if (
+                not isinstance(health, dict)
+                or health.get("model") != MODEL
+                or health.get("status") != "ok"
+            ):
+                raise ValueError("OpenBMB 公开端点未确认运行模型")
+        except (ValueError, httpx.HTTPError) as exc:
+            entry.update(outcome="not_sent", health_failure=type(exc).__name__)
+            raise
+        entry.pop("outcome", None)
         entry.update(
             request_sent=True,
             requested_model=MODEL,

@@ -111,7 +111,7 @@ def save(state):
 def load(identifier, verify=False):
     directory = root(identifier)
     state = json.loads((directory / "state.json").read_text(encoding="utf8"))
-    if verify and state.get("status") in ("completed", "blocked"):
+    if verify and (state.get("sha256") or state.get("status") in ("completed", "blocked")):
         archive = directory / "evidence.zip"
         require(
             archive.is_file()
@@ -125,6 +125,40 @@ def load(identifier, verify=False):
             "任务与归档记录不一致",
         )
     return state
+
+
+def interrupted_intake(state):
+    """Preserve pre-plan evidence without representing an interrupted run as reviewed."""
+    if "automation" not in state or "plan" in state or state.get("sha256"):
+        return False
+    state.update(project_decision="inconclusive", integrity=False)
+    stamp = state.get("finished") or now()
+    for stage in state.get("stages", []):
+        if stage.get("status") == "running":
+            stage.update(status="interrupted", finished=stamp)
+    for lane in state["automation"].get("preparation", {}).values():
+        if isinstance(lane, dict) and not lane.get("finished"):
+            lane.update(state="interrupted", finished=stamp)
+    receipts = state["design_review"] = []
+    seen = set()
+    for key in ("model", "environment_model"):
+        for entry in (state.get(key) or {}).get("calls", []):
+            leaf = entry.get("underlying_call") or {}
+            name = leaf.get("call_record")
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            try:
+                if not isinstance(name, str) or not name.endswith(".json"):
+                    raise ValueError
+                store.safe_id(name[:-5])
+                file = store.ARTIFACTS / "verifyagent" / "model-calls" / name
+                receipt = json.loads(file.read_text(encoding="utf-8"))
+                require(receipt["metadata"] == leaf, "调用记录不匹配")
+                receipts.append(receipt)
+            except (ValueError, TypeError, KeyError, OSError):
+                state["gaps"].append(dict(source="model", reason="中断前模型回执无法核对"))
+    return True
 
 
 def sample_plan(req, target):
@@ -172,6 +206,19 @@ def reason(exc):
     if isinstance(exc, (ValueError, ModelUnavailable)):
         return str(exc)[:300]
     return "执行未完成 " + type(exc).__name__
+
+
+def join_deployment_calls(model, environment, info):
+    """Preserve legacy, 1-based call references in the final combined ledger."""
+    offset = len(model.calls)
+    rows = list(info.get("recovery", []))
+    if info.get("assembly"):
+        rows.append(info["assembly"])
+    for row in rows:
+        if "call" in row:
+            row["call"] += offset
+    model.calls.extend(environment.calls)
+    model.max_calls += environment.max_calls
 
 
 class Job:
@@ -328,6 +375,14 @@ class Job:
             from ..verifyagent.planning import ModelClient
 
             self.flow_model = ModelClient("openjiuwen", max_calls=0)
+            # A provider writes its response into its own most recent call. Never
+            # let the deployment and document tasks share an in-flight client.
+            env_model = ModelClient("openjiuwen", max_calls=0)
+            a["deployment_protocol"] = 2
+            lanes = a["preparation"] = {
+                "environment": {"state": "queued"},
+                "requirements": {"state": "queued"},
+            }
             from ..verifyagent.projects import folder
             from . import blueprints
 
@@ -335,6 +390,10 @@ class Job:
 
             def progress():
                 self.state["model"] = self.flow_model.usage()
+                save(self.state)
+
+            def env_progress():
+                self.state["environment_model"] = env_model.usage()
                 save(self.state)
 
             async def inventory():
@@ -364,10 +423,8 @@ class Job:
                     except Exception as exc:
                         self.gap("checkpoint","历史证据无法复用 "+type(exc).__name__,kind="coverage")
                 try:
-                    from .triage import inventory as deployment_facts
                     await exploration.interpret(
-                        self.scope, self.flow_model, progress, executable=ready,previous=previous,
-                        blocked_facts=None if ready else await self.thread(deployment_facts,self.sandbox),
+                        self.scope, self.flow_model, progress, previous=previous,
                     )
                 except Exception as exc:
                     self.gap("reading", type(exc).__name__, kind="generation")
@@ -382,53 +439,72 @@ class Job:
                         for b in discovery.get("reading", [])
                         if b["state"] != "read" or b.get("rejected")
                     ]
-                if ready or discovery.get("semantics") or any(
-                    i["required"] for i in discovery.get("obligations", [])
-                ):
-                    await blueprints.plan(self.scope, self.flow_model, progress)
-                else:
-                    discovery["draft_status"] = "environment_blocked"
+                await blueprints.plan(self.scope, self.flow_model, progress)
                 progress()
 
-            # Environment failures are independent of the repository's own tests.
-            # Only the frozen snapshot (never observations) supplies expected behaviour.
-            await self.acquire_host()
-
             async def environment():
+                lane = lanes["environment"]
+                restored = False
                 try:
-                    await recovery.restore(
-                        self.sandbox, self.flow_model, self.thread, progress
-                    )
-                    await recovery.onboard(self.sandbox, self.flow_model, progress)
+                    await self.acquire_host()
+                    lane.update(started=now(), state="preparing")
+                    env_progress()
+                    await recovery.restore(self.sandbox, env_model, self.thread, env_progress)
+                    restored = True
+                    await recovery.onboard(self.sandbox, env_model, env_progress)
+                except asyncio.CancelledError:
+                    lane["state"] = "interrupted"
+                    raise
                 except Exception as exc:
+                    lane["error"] = type(exc).__name__
                     self.gap("environment", reason(exc), kind="environment")
                 finally:
                     for issue in self.sandbox.issues:
                         self.gap("environment", issue, kind="environment")
-                    progress()
+                    if lane["state"] != "interrupted":
+                        lane["state"] = "ready" if restored and serving() else "blocked"
+                    if lane["state"] != "ready":
+                        MANAGED_ORIGINS.discard(self.sandbox.origin)
+                    lane.update(finished=now())
+                    env_progress()
 
-            # The inventory only consumes the immutable source; the isolated environment
-            # uses a separate disposable copy. Await both even if one channel fails.
-            async def independent_inventory():
+            def serving():
+                return bool(
+                    self.sandbox.origin
+                    and self.sandbox.origin in MANAGED_ORIGINS
+                    and self.sandbox.info.get("ready")
+                )
+
+            async def independent_design():
+                # The immutable snapshot is available even in the Docker queue.
+                lane = lanes["requirements"]
+                lane.update(started=now(), state="inventory")
+                progress()
                 try:
                     await inventory()
-                except Exception as exc:
-                    self.gap("inventory", type(exc).__name__, kind="coverage")
-
-            async with asyncio.TaskGroup() as tasks:
-                tasks.create_task(environment())
-                tasks.create_task(independent_inventory())
-            ready = bool(
-                self.sandbox.origin
-                and self.sandbox.origin in MANAGED_ORIGINS
-                and self.sandbox.info.get("ready")
-            )
-            try:
-                if self.scope and "obligations" in self.scope.report:
+                    lane.update(state="reading")
                     await read_basis()
-            except Exception as exc:
-                self.gap("reading", type(exc).__name__, kind="generation")
+                    lane["state"] = "completed"
+                except asyncio.CancelledError:
+                    lane["state"] = "interrupted"
+                    raise
+                except Exception as exc:
+                    self.gap(lane["state"], type(exc).__name__, kind="generation")
+                    lane.update(state="blocked", error=type(exc).__name__)
+                finally:
+                    lane["finished"] = now()
+                    progress()
+
+            try:
+                async with asyncio.TaskGroup() as tasks:
+                    tasks.create_task(independent_design())
+                    tasks.create_task(environment())
+            finally:
+                # TaskGroup has drained both clients, including in-flight cancellation receipts.
+                join_deployment_calls(self.flow_model, env_model, self.sandbox.info)
+                self.state.pop("environment_model", None)
                 progress()
+            ready = lanes["environment"]["state"] == "ready" and serving()
             if not ready:
                 self.gap(
                     "environment",
@@ -459,11 +535,17 @@ class Job:
                 getattr(self.sandbox, "headers", None),
             )
             self.sandbox.target_id = self.target.id
+            setup = self.sandbox.info.get("onboarding") or {}
+            if (setup.get("state") == "verified" and setup.get("actor") in self.target.identities
+                    and setup.get("comparison_path", "/") != "/"):
+                self.scope.report["session_entry"] = {
+                    "actor": setup["actor"], "path": setup["comparison_path"]
+                }
             try:
                 await discover(
                     self.scope,
                     self.sandbox.origin,
-                    bool(self.sandbox.ui),
+                    bool(self.sandbox.ui and self.sandbox.info["ready"].get("ui")),
                     self.sandbox.library,
                     state=self.sandbox.info.get("state"),
                     target=self.target,
@@ -595,7 +677,8 @@ class Job:
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
-            await task
+            # A late worker failure must not start recovery after cancellation.
+            await asyncio.gather(task, return_exceptions=True)
             raise
 
     def check_lease(self):
@@ -650,6 +733,14 @@ class Job:
         # Source files and server-side repository paths are not model input.
         if self.auto:
             if not self.target or not self.req.catalog:
+                discovery = self.state["automation"].get("discovery") or {}
+                if not self.target and discovery.get("blueprints"):
+                    self.gap(
+                        "design",
+                        f"已设计 {len(discovery['blueprints'])} 条测试草案，等待运行环境绑定操作",
+                        kind="environment",
+                    )
+                    return
                 if any(self.state["automation"].get(k, {}).get("contract") for k in ("command","publication","lookup")):
                     return
                 self.gap(
@@ -907,9 +998,15 @@ class Job:
             except Exception as exc:
                 if isinstance(exc.__cause__, subprocess.TimeoutExpired):
                     item.update(interruption="timeout", timeout_s=exc.__cause__.timeout)
+                    message = f"命令在 {item['timeout_s']} 秒后超时，未取得完整自测结果"
+                    if hasattr(exc.__cause__, "completed_tests"):
+                        item.update(completed_before_timeout=exc.__cause__.completed_tests,
+                                    elapsed_s=exc.__cause__.elapsed)
+                        message = (f"运行 {item['elapsed_s']} 秒，收到 {item['completed_before_timeout']} 条完成事件，"
+                                   f"连续 {item['timeout_s']} 秒无进展，缺少完整自测报告")
                     self.gap(
                         runner,
-                        f"命令在 {item['timeout_s']} 秒后超时，未取得完整自测结果",
+                        message,
                         kind="execution",
                     )
                 else:
@@ -1483,7 +1580,9 @@ class Job:
             elif s.get("host_slot"):
                 s["host_slot"].update(state="interrupted", finished=now())
             s["finished"] = now()
-            if s["status"] in ("completed", "blocked"):
+            if s["status"] in ("completed", "blocked") or (
+                s["status"] == "interrupted" and interrupted_intake(s)
+            ):
                 try:
                     s["sha256"] = await asyncio.to_thread(
                         bridge.seal, self.directory, s

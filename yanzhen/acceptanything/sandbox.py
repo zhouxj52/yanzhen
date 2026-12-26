@@ -857,8 +857,13 @@ class Sandbox:
             AttributeError,
         ) as exc:
             self.issues.append("工作区自测入口未确认 " + type(exc).__name__)
+        from . import bun
+
         workspace_cache = {}
         for runner, rel in self.project.get("workdirs", {}).items():
+            if runner.startswith("npm-build") and bun.is_bun(self.root / rel):
+                bun.prepare(self, runner, rel)
+                continue
             try:
                 from .npm_workspace import declares
 
@@ -1366,7 +1371,7 @@ class Sandbox:
         from .runtime import port_hints, go_program, go_container_root
 
         candidates = [
-            entry for entry in [path, *sorted(path.glob("cmd/*"))] if go_program(entry)
+            entry for entry in [path, path / "cmd", *sorted(path.glob("cmd/*"))] if go_program(entry)
         ]
         origin = go_container_root(self.root, path, candidates)
         ports = port_hints(origin)
@@ -1493,9 +1498,15 @@ class Sandbox:
         )
 
     def gateway(self):
+        from .exploration import path_ok
+
+        # Only the current attempt can establish readiness and grant a lease.
+        MANAGED_ORIGINS.discard(self.origin)
+        self.info.pop("ready", None)
+        self.origin = None
         main = self.primary or self.ui
+        require(main and main[0] in self.services, "未启动应用")
         api = "http://%s:%s" % main
-        require(main[0] in self.services, "未启动应用")
         front = ""
         if self.ui and self.primary:
             ui = "http://%s:%s" % self.ui
@@ -1561,6 +1572,141 @@ class Sandbox:
             history = {}
             first_miss = None
             observations.append(history)
+            combined = bool(self.primary and self.ui)
+
+            def page_ok(response):
+                body = response.content.strip()
+                if response.status_code != 200 or not body:
+                    return False
+                if body.startswith(b"{"):
+                    try:
+                        data = response.json()
+                    except (ValueError, RecursionError):
+                        return False
+                    if isinstance(data, dict) and (
+                        data.get("error")
+                        or data.get("errors")
+                        or str(data.get("detail", "")).casefold()
+                        in {"not found", "internal server error"}
+                    ):
+                        return False
+                # Reject default server pages and common soft errors. Preserve
+                # no page text, tokens, or redirect query strings in evidence.
+                return not re.search(
+                    rb"(?is)^\s*(?:404(?: not found)?|not found|internal server error|welcome to nginx!)\s*$"
+                    rb"|<(?:title|h1)[^>]*>\s*(?:welcome to nginx!|apache2 [^<]*default page|"
+                    rb"index of /|(?:404|500|502|503)(?: [^<]*)?|not found|internal server error)\s*<",
+                    body[:16384],
+                )
+
+            def api_ok(response):
+                if not page_ok(response):
+                    return False
+                try:
+                    data = response.json()
+                except (ValueError, RecursionError):
+                    return False
+                if response.request.url.path == "/openapi.json":
+                    return (
+                        isinstance(data, dict)
+                        and bool(data.get("openapi") or data.get("swagger"))
+                        and isinstance(data.get("paths"), dict)
+                    )
+                return isinstance(data, list) or (
+                    isinstance(data, dict)
+                    and bool(data)
+                    and not (data.get("error") or data.get("errors"))
+                )
+
+            def home_ok(response):
+                if page_ok(response):
+                    return True
+                if not response.is_redirect:
+                    return False
+                # Rebuild only a local GET, using the same path constraints
+                # as the read-only explorer. Never forward opaque parameters.
+                location = response.headers.get("location", "")
+                if not location or re.search(r"[\x00-\x20\\]", location):
+                    return False
+                try:
+                    dest = urlsplit(location)
+                except ValueError:
+                    return False
+                if (
+                    dest.netloc or dest.scheme
+                ) and f"{dest.scheme}://{dest.netloc}" != self.origin:
+                    return False
+                if not path_ok(dest.path) or location.startswith("//") or dest.fragment:
+                    return False
+                if dest.query and not re.fullmatch(
+                    r"(?i)(next|return_url)=(?:/|%2f)", dest.query
+                ):
+                    return False
+                if combined and (
+                    dest.path.startswith("/api/") or dest.path == "/openapi.json"
+                ):
+                    return False
+                landing = client.get(
+                    dest.path + ("?" + dest.query if dest.query else "")
+                )
+                history["redirect_" + str(landing.status_code)] = (
+                    history.get("redirect_" + str(landing.status_code), 0) + 1
+                )
+                return page_ok(landing)
+
+            def alternate():
+                entries = ["/api/", "/api/v1/", "/api/v2/"]
+                if not combined:
+                    entries = ["/openapi.json", *entries, "/admin/login/"]
+                for endpoint in entries:
+                    try:
+                        probe = client.get(endpoint)
+                    except httpx.HTTPError:
+                        continue
+                    if endpoint == "/admin/login/":
+                        ok = page_ok(probe) and bool(
+                            re.search(
+                                rb"""(?is)<input\b[^>]*\btype\s*=\s*['"]?password\b""",
+                                probe.content,
+                            )
+                        )
+                    else:
+                        ok = api_ok(probe)
+                    self.info.setdefault("fallback_probes", []).append(
+                        {"path": endpoint, "status": probe.status_code, "usable": ok}
+                    )
+                    if ok:
+                        return probe
+                return None
+
+            def accept(response, *, partial=False):
+                for component in (self.primary, None if partial else self.ui):
+                    if component:
+                        require(
+                            call(
+                                "inspect",
+                                "--format",
+                                "{{if .State.Running}}yes{{end}}",
+                                self.services[component[0]],
+                                check=False,
+                            )
+                            == "yes",
+                            "应用启动进程已退出",
+                        )
+                self.info["ready"] = dict(
+                    probe=response.request.url.path,
+                    status=response.status_code,
+                    application=self.primary[0] if self.primary else None,
+                    ui=self.ui[0] if self.ui and not partial else None,
+                )
+                if partial:
+                    self.info["ready"]["partial"] = True
+                    self.issues.append(
+                        "首页未就绪，仅确认备用入口可响应 " + response.request.url.path
+                    )
+                MANAGED_ORIGINS.add(self.origin)
+
+            alternate_path = None
             for _ in range(
                 600
                 if any(
@@ -1570,13 +1716,7 @@ class Sandbox:
                 else 200
             ):
                 try:
-                    response = client.get(
-                        "/openapi.json" if self.primary and self.ui else "/"
-                    )
-                    if self.primary and self.ui and response.status_code >= 500:
-                        # A server rendering a missing frontend for unknown paths
-                        # may still expose an API. Check both services independently.
-                        response = client.get("/api/")
+                    response = client.get("/openapi.json" if combined else "/")
                     code = str(response.status_code)
                     history[code] = history.get(code, 0) + 1
                     if (
@@ -1606,51 +1746,44 @@ class Sandbox:
                                     raise ValueError(
                                         "编译已完成，应用未在声明的端口响应"
                                     )
+                    if not combined and home_ok(response):
+                        return accept(response)
+                    # A healthy UI cannot stand in for a missing backend.
+                    # A health endpoint alone never demonstrates a usable API.
+                    backend = response if combined and api_ok(response) else None
+                    if backend is None and alternate_path:
+                        retry = client.get(alternate_path)
+                        if api_ok(retry):
+                            backend = retry
+                        else:
+                            alternate_path = None
                     if (
-                        response.status_code == 500
-                        and history[code] == 3
-                        and self.primary
-                        and not self.ui
+                        self.primary
+                        and backend is None
+                        and (history[code] == 3 or history[code] % 30 == 0)
                     ):
-                        for path in (
-                            "/api/",
-                            "/api/v1/",
-                            "/api/v2/",
-                            "/health",
-                            "/healthz",
-                            "/admin/login/",
-                        ):
-                            try:
-                                probe = client.get(path)
-                            except httpx.HTTPError:
-                                continue
-                            self.info.setdefault("fallback_probes", []).append(
-                                dict(path=path, status=probe.status_code)
-                            )
-                            if probe.status_code == 200 and probe.content.strip():
-                                self.info["ready"] = dict(
-                                    probe=path,
-                                    status=200,
-                                    partial=True,
-                                    application=self.primary[0],
-                                    ui=None,
-                                )
-                                self.issues.append(
-                                    "首页 HTTP 500，仅确认备用入口可响应 " + path
-                                )
-                                MANAGED_ORIGINS.add(self.origin)
-                                return
-                    if response.status_code < 500 and (
-                        not self.ui or client.get("/").status_code == 200
+                        backend = alternate()
+                        if combined and backend is not None:
+                            alternate_path = backend.request.url.path
+                    if backend is not None:
+                        if not combined:
+                            return accept(backend, partial=True)
+                        try:
+                            front_response = client.get("/")
+                            ui_code = "ui_" + str(front_response.status_code)
+                            if home_ok(front_response):
+                                return accept(backend)
+                        except httpx.HTTPError as exc:
+                            ui_code = "ui_" + type(exc).__name__
+                        history[ui_code] = history.get(ui_code, 0) + 1
+                        if history[ui_code] >= 30:
+                            return accept(backend, partial=True)
+                    if (
+                        history[code] >= 3
+                        and response.status_code < 500
+                        and backend is None
                     ):
-                        self.info["ready"] = dict(
-                            probe=response.request.url.path,
-                            status=response.status_code,
-                            application=self.primary[0] if self.primary else None,
-                            ui=self.ui[0] if self.ui else None,
-                        )
-                        MANAGED_ORIGINS.add(self.origin)
-                        return
+                        raise ValueError(f"入口 HTTP {code} 未能确认可用应用")
                 except httpx.HTTPError as exc:
                     code = type(exc).__name__
                     history[code] = history.get(code, 0) + 1

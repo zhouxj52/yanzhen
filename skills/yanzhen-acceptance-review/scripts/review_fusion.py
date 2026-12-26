@@ -412,6 +412,8 @@ def model_choice(calls, records, task, n, value):
     leaf = c.get("underlying_call") or {}
     check(
         c["task"] == task
+        and c.get("outcome") not in ("unknown", "rejected", "not_sent")
+        and leaf.get("outcome") not in ("unknown", "rejected", "not_sent")
         and c["status"] == "completed"
         and leaf.get("request_sent")
         and leaf.get("status") == "completed"
@@ -424,6 +426,36 @@ def model_choice(calls, records, task, n, value):
     )
 
 
+def _batch_unknown(call):
+    return "unknown" in (
+        call.get("outcome"),
+        (call.get("underlying_call") or {}).get("outcome"),
+    )
+
+
+def _unavailable_call(batch, call, records, *, legacy_draft=False):
+    # Failure before contacting a provider is valid. An unknown outcome after
+    # dispatch must stay unknown, even when no answer could be parsed.
+    leaf = call.get("underlying_call") or {}
+    unknown = _batch_unknown(call)
+    check(
+        call["status"] == "error"
+        and bool(batch.get("error"))
+        and (not call.get("error_type") or call["error_type"] == batch["error"])
+        and (not unknown or (leaf or call).get("request_sent") is True)
+        and (
+            (legacy_draft and "unknown" not in batch)
+            or batch.get("unknown", False) is unknown
+        ),
+        "不可用批次与模型调用终态不符",
+    )
+    if leaf.get("call_record"):
+        check(
+            sum(r["metadata"] == leaf for r in records) == 1,
+            "失败调用与底层回执不符",
+        )
+
+
 def verify_drafts(s, d):
     if "draft_batches" not in d and "blueprints" not in d:
         return
@@ -431,7 +463,8 @@ def verify_drafts(s, d):
     items = {i["id"]: i for i in d["obligations"]}
     batches = d["draft_batches"]
     check(
-        [b["call"] for b in batches]
+        all(type(b.get("call")) is int for b in batches)
+        and [b["call"] for b in batches]
         == [i + 1 for i, c in enumerate(calls) if c["task"] == "business_outline"],
         "草案调用清单不完整",
     )
@@ -485,10 +518,7 @@ def verify_drafts(s, d):
                 check(b["attempt"] == 2 and retry == material, "草案重试无依据")
             retry = None
             c = calls[call - 1]
-            known = "unknown" not in (
-                c.get("outcome"),
-                (c.get("underlying_call") or {}).get("outcome"),
-            )
+            known = not _batch_unknown(c)
             if b["state"] == "unavailable":
                 check(
                     not b["declined"] and b["rejected"] == 0, "未获取草案却报告了拒收项"
@@ -502,8 +532,20 @@ def verify_drafts(s, d):
             else:
                 check(known and b["state"] == "read", "草案调用未确认")
         if b["state"] != "read":
-            check(calls[call - 1]["status"] != "completed", "已完成草案被隐藏")
+            check(
+                b["state"] == "unavailable" and "answer" not in b,
+                "未取得草案却附有模型答复",
+            )
+            # Older archives did not stamp the unknown flag on the draft itself.
+            _unavailable_call(
+                b, calls[call - 1], s.get("design_review", []),
+                legacy_draft="draft_coverage" not in d,
+            )
             continue
+        check(
+            b.get("unknown", False) is False and not _batch_unknown(calls[call - 1]),
+            "草案不能采纳未知结果",
+        )
         leaf = calls[call - 1]["underlying_call"]
         matches = [
             r["unvalidated_model_candidate"]
@@ -620,6 +662,26 @@ def verify_drafts(s, d):
             )
             expected.append(x)
     check(d["blueprints"] == expected, "存在未核实草案")
+    stats = d.get("draft_coverage")
+    if stats is not None:
+        eligible = {key for b in batches for key in b["sources"]}
+        cited = {k for row in expected for k in row["refs"]}
+        levels = {"operator": 0, "required": 0, "candidate": 0}
+        for k in eligible:
+            item = items[k]
+            level = "operator" if item["origin"] == "operator" else (
+                "required" if item["required"] else "candidate"
+            )
+            levels[level] += 1
+        check(
+            stats["eligible"] == len(eligible)
+            and stats["referenced"] == len(cited)
+            and stats["basis"] == levels
+            and len(stats["unplanned"]) == len(eligible - cited)
+            and {e["item"] for e in stats["unplanned"]} == eligible - cited
+            and all(e.get("reason") for e in stats["unplanned"]),
+            "草案材料统计或未设计依据清单不符",
+        )
 
 
 def check_filter_trial(p, d, j, row, decision, c, option, acts):
@@ -1555,7 +1617,7 @@ def review_trials(s, f):
     return len(archives)
 
 
-def verify_source(root, manifest, rows, batches=()):
+def verify_source(root, manifest, rows, batches=(), *, offline_design=None):
     """Optional independent check against a trusted local, exact source snapshot."""
     root = root.resolve(strict=True)
     check(root.is_dir(), "需要源码快照目录")
@@ -1590,31 +1652,67 @@ def verify_source(root, manifest, rows, batches=()):
                 "快照引文与行号不一致",
             )
             count += 1
-    passages = 0
     cache = {}
+
+    def excerpt(row):
+        path = row["path"]
+        check(path in found, "原文材料不在快照中")
+        if path not in cache:
+            cache[path] = (
+                (root / path)
+                .read_text(encoding="utf-8-sig", errors="replace")
+                .splitlines()
+            )
+        text = row["text"]
+        line = row["line"]
+        check(
+            type(line) is int
+            and isinstance(text, str)
+            and bool(text.strip())
+            and 1 <= line <= line + text.count("\n") <= len(cache[path]),
+            "原文材料行号无效",
+        )
+        return "\n".join(cache[path][line - 1 : line + text.count("\n")])
+
+    passages = 0
     for batch in batches:
         for row in batch["sources"]:
-            path = row["path"]
-            if path == "@requirements" or "text" not in row:
-                continue
-            check(path in found, "原文材料不在快照中")
-            if path not in cache:
-                cache[path] = (
-                    (root / path)
-                    .read_text(encoding="utf-8-sig", errors="replace")
-                    .splitlines()
-                )
-            start = row["line"] - 1
-            check(
-                start >= 0
-                and "\n".join(cache[path][start : start + 1 + row["text"].count("\n")])
-                == row["text"],
-                "原文材料与快照行号不符",
-            )
+            if row["path"] == "@requirements":
+                continue  # verify_reading checks these against the operator brief.
+            check(excerpt(row) == row["text"], "原文材料与快照行号不符")
             passages += 1
-    check(count > 0, "缺少可核对的验收引用")
+    if offline_design is None:
+        check(count > 0, "缺少可核对的验收引用")
+        return dict(
+            files=len(found), citations=count, **({"passages": passages} if batches else {})
+        )
+
+    # A draft can originate from a declaration without a document-reading
+    # call. Check all submitted source rows, not only the selected flows.
+    ids = {k for b in offline_design.get("draft_batches", []) for k in b["sources"]}
+    items = {item["id"]: item for item in offline_design.get("obligations", [])}
+    quotes = {
+        (c["item"], c["path"], c["line"], c["quote"])
+        for c in offline_design.get("semantics", [])
+    }
+    draft_sources = 0
+    for key in ids:
+        item = items[key]
+        if item["origin"] == "operator":
+            continue  # verify_inventory binds operator text to the signed scope.
+        sample = excerpt(item)
+        text = item["text"]
+        if item["origin"] == "semantic":
+            # The model may have quoted a continuous part of a paragraph.
+            matches = text in sample and (key, item["path"], item["line"], text) in quotes
+        elif item["origin"] == "operation":
+            matches = text == sample or text == sample.rstrip()
+        else:
+            matches = text == sample
+        check(matches and digest(text) == item["version"], "草案依据与快照原文不符")
+        draft_sources += 1
     return dict(
-        files=len(found), citations=count, **({"passages": passages} if batches else {})
+        files=len(found), citations=count, passages=passages, draft_sources=draft_sources
     )
 
 
@@ -1905,7 +2003,8 @@ def verify_reading(s, d):
         else:
             check(handoff["state"]=="unavailable","诊断无依据")
     check(
-        [b["call"] for b in batches if "call" in b]
+        all(type(b["call"]) is int for b in batches if "call" in b)
+        and [b["call"] for b in batches if "call" in b]
         == [
             n + 1 for n, r in enumerate(calls) if r["task"] == "interpret_requirements"
         ],
@@ -1913,6 +2012,7 @@ def verify_reading(s, d):
     )
     idx = 0
     gaps = []
+    unknown_material = set()
     for batch in batches:
         rows = batch["sources"]
         check(rows, "原文分组为空")
@@ -1939,22 +2039,60 @@ def verify_reading(s, d):
                     sources=rows,
                 )
             )
+        material = digest(rows)
+        check(
+            material not in unknown_material
+            or (batch["state"] == "deferred" and batch.get("reason") == "unknown_prior"),
+            "重复读取尚无终态的材料",
+        )
         if batch["state"] != "read":
             check(
                 batch["state"] in ("unavailable", "deferred")
-                and not batch.get("accepted"),
+                and "checkpoint" not in batch
+                and not any(batch.get(k) for k in ("accepted", "selected", "declined", "rejected")),
                 "模型未完成读取仍宣称取得原文",
             )
+            if batch["state"] == "deferred":
+                reason = batch.get("reason")
+                # A missing reason and an environment-only postponement are
+                # historical formats. Neither one has a provider call.
+                check(
+                    "call" not in batch
+                    and "error" not in batch
+                    and (
+                        reason == "unknown_prior"
+                        or ("draft_coverage" not in d and reason in (None, "environment_unavailable"))
+                    )
+                    and batch.get("unknown", False) is (reason == "unknown_prior"),
+                    "暂缓阅读与模型调用记录不符",
+                )
+            elif "call" in batch:
+                _unavailable_call(batch, calls[batch["call"] - 1], receipts)
+            else:
+                check(
+                    batch.get("error") == "invalid_checkpoint"
+                    and batch.get("unknown", False) is False,
+                    "无调用的阅读批次缺少检查点错误",
+                )
+            if batch.get("unknown"):
+                unknown_material.add(material)
             continue
+        check(batch.get("unknown", False) is False, "不能采纳未知阅读结果")
         if "checkpoint" in batch:
             prior = batch["checkpoint"]
             metadata = prior["record"]["metadata"]
+            if "origin" in prior:
+                origin = prior["origin"]
+                check(re.fullmatch("[a-f0-9]{32}", origin["parent"])
+                      and re.fullmatch("[a-f0-9]{64}", origin["archive"])
+                      and origin["parent"] != prior["parent"], "原始阅读任务不符")
             check(
                 "call" not in batch
                 and prior["parent"] == s["request"]["resume_reading"]
                 and re.fullmatch("[a-f0-9]{64}", prior["archive"])
                 and prior["runtime"] == "openjiuwen"
                 and metadata["task"] == "interpret_requirements"
+                and metadata.get("outcome") not in {"unknown", "rejected", "not_sent"}
                 and metadata["status"] == "completed"
                 and metadata["request_sent"]
                 and type(prior["call"]) is int
@@ -1963,7 +2101,9 @@ def verify_reading(s, d):
             )
             raw = prior["record"]["unvalidated_model_candidate"]
         else:
+            check("call" in batch, "原文阅读缺少调用编号")
             n = batch["call"]
+            check(not _batch_unknown(calls[n - 1]), "不能采纳未知阅读回执")
             leaf = calls[n - 1].get("underlying_call") or {}
             records = [r for r in receipts if r["metadata"] == leaf]
             check(len(records) == 1, "原文读取回执缺失")
@@ -2010,6 +2150,30 @@ def verify_reading(s, d):
     check(gaps == d.get("reading_gaps", []), "未读取材料或拒绝的引文未披露")
 
 
+def artisan_role(env):
+    row = env["identity_artisan"]
+    db = env["php_initialization"]
+    match = re.fullmatch(
+        r"(?:(?:[a-z][a-z0-9_-]*):)*(?:(?:create|add)[-:](admin|administrator|user)|(users?|admins?):(?:create|add))",
+        row["command"], re.ASCII,
+    )
+    check(match and db["state"] == "service_responded" and
+          db["profile"]["kind"] == "artisan_migrate" and
+          db["profile"]["mode"] == "isolated_new_database" and
+          env["environment"] == "isolated" and row["kind"] == "artisan_list_v1" and
+          row["state"] == "created" and type(row["exit_code"]) is int and row["exit_code"] == 0 and
+          all(re.fullmatch("[0-9a-f]{64}", row[k]) for k in
+              ("source_sha256", "declaration_sha256", "container")) and
+          [r["container"] for r in env["services"] if r["name"] == "application" and
+           r.get("source_readonly")] == [row["container"]] and
+          row["flags"] in (["--name", "--email", "--password"],
+                           ["--username", "--email", "--password"]),
+          "隔离账户创建依据不足")
+    actor = "seed_admin" if (match[1] or match[2]).startswith("admin") else "member"
+    check(row["actor"] == actor, "隔离账户角色不符")
+    return actor
+
+
 def verify_onboarding(p):
     environment = p.get("automation", {}).get("environment") or {}
     setup = environment.get("onboarding", {})
@@ -2017,7 +2181,9 @@ def verify_onboarding(p):
         return
     method = setup.get("method", "form")
     actor = "seed_admin" if method == "declared_seed" else "member"
-    check(method in ("declared_seed", "declared_cli", "form"), "未识别的身份准备方式")
+    check(method in ("declared_seed", "declared_cli", "declared_artisan", "form"), "未识别的身份准备方式")
+    if method == "declared_artisan":
+        actor = artisan_role(environment)
     if method == "declared_seed":
         check(
             environment["identity_seed"]["bindings"]
@@ -2052,6 +2218,14 @@ def verify_onboarding(p):
         "缺少账户创建或登录记录",
     )
     member, anonymous = setup["comparison"]
+    if "comparison_path" in setup:
+        path = setup["comparison_path"]
+        check(re.fullmatch(r"/[\w./-]*", path) and "//" not in path
+              and not any(seg in (".", "..") for seg in path.split("/"))
+              and sum(count for key, count in setup["requests"].items()
+                      if key.startswith("GET " + path + " ")) >= 2,
+              "身份没有复用同一个已观察入口")
+
     if "shared_signals" in member or "shared_signals" in anonymous:
         check(member["shared_signals"]==anonymous["shared_signals"]==["account"]
               and anonymous["sign_in"] and set(member["signals"])=={"logout","logout-button"},
@@ -2212,6 +2386,13 @@ def verify_pilot(s, p):
         "未知入口目录版本",
     )
     d = p["automation"]["discovery"]
+    if policy.get("session_entry") or d.get("session_entry"):
+        setup = p["automation"]["environment"]["onboarding"]
+        check(setup["state"] == "verified" and
+              policy["session_entry"] == d["session_entry"] ==
+              {"actor": setup["actor"], "path": setup["comparison_path"]} and
+              setup["actor"] != "anonymous" and setup["actor"] in policy["actors"],
+              "探索入口与会话核实依据不符")
     refs = {x["id"]: x["refs"] for x in d.get("blueprints", [])}
     check(policy["drafts"] == list(refs), "探索草案清单不一致")
     for item in policy["required"]:
@@ -2244,6 +2425,17 @@ def verify_pilot(s, p):
                 for r in used
                 if r["action"]["kind"] not in {"switch", "catalog"}
             }
+            if "business_attempts" in batch or "without_business" in batch:
+                actions = [r["goal"] for r in used if r["action"]["kind"] in {
+                    "create", "create_api", "search", "enter", "read_api"
+                }]
+                check(
+                    batch["business_attempts"] == len(actions)
+                    and batch["without_business"] == [
+                        key for key in batch["goals"] if key not in actions
+                    ],
+                    "业务操作与目标统计不一致",
+                )
             check(
                 all(row["batch"] == batch["goals"] for row in window)
                 and len(used) == batch["operations"]
@@ -2530,6 +2722,35 @@ def verify_replays(j):
         )
 
 
+def deployment_request(p, call, row, catalog):
+    # v1 archives recorded a choice but did not commit the prompt in both ledgers.
+    leaf = call.get("underlying_call") or {}
+    if not ((p.get("automation") or {}).get("deployment_protocol") == 2
+            or any("input_digest" in x for x in (call, leaf)) or "instruction" in row):
+        return
+    expected = digest({"observed": row["observed"], "instruction": row["instruction"], **catalog})
+    check(expected == row["input_digest"] == call.get("input_digest") and
+          (not leaf and not row.get("selection") or expected == leaf.get("input_digest")),
+          "环境工具目录或现场与模型请求不一致")
+
+
+def unavailable_deployment(call, row, receipts):
+    """Reconcile provider failures and locally rejected model choices separately."""
+    leaf = call.get("underlying_call") or {}
+    if call["status"] == "error":
+        _unavailable_call({**row, "unknown": _batch_unknown(call)}, call, receipts)
+        return
+    # Schema-valid replies may still be ineligible (unknown option, unsafe label).
+    check(
+        row.get("error") == "ValueError"
+        and call["status"] == leaf.get("status") == "completed"
+        and leaf.get("request_sent") is True
+        and not _batch_unknown(call)
+        and sum(r["metadata"] == leaf for r in receipts) == 1,
+        "放弃的选择缺少模型回复或拒收记录",
+    )
+
+
 def verify_assembly(s, p):
     env = (p.get("automation") or {}).get("environment") or {}
     row = env.get("assembly")
@@ -2539,6 +2760,9 @@ def verify_assembly(s, p):
         check(not idx, "缺少服务编排记录")
         return
     check(idx == [row["call"]], "服务编排记录不完整")
+    deployment_request(p, calls[idx[0] - 1], row, {"components": {
+        n["role"] + ":" + (n["name"] if n["role"] == "infrastructure" else n["directory"]): n
+        for n in row["components"]}})
     sel = row.get("selection")
     if sel:
         model_choice(
@@ -2546,6 +2770,8 @@ def verify_assembly(s, p):
         )
     if row.get("state") == "unavailable":
         check(not row.get("binding"), "服务编排记录不符")
+        if not sel and "instruction" in row:
+            unavailable_deployment(calls[idx[0] - 1], row, s.get("design_review", []))
         return
     if row["state"] == "declined":
         check(
@@ -2597,6 +2823,116 @@ def verify_assembly(s, p):
         )
 
 
+def verify_bun_assets(env, directories):
+    """Reconcile isolated build receipts. Files are indexed, not shipped in this ZIP."""
+    command = ["bun", "run", "--no-install", "build"]
+    check(isinstance(directories, list) and len(set(directories)) == len(directories),
+          "Bun 构建目录不唯一")
+    for directory in directories:
+        builds = [
+            x for x in env.get("static_builds", [])
+            if x.get("workdir") == directory and x.get("state") == "ready"
+        ]
+        check(len(builds) == 1, "缺少唯一的 Bun 产物记录")
+        build = builds[0]
+        deps = [
+            x for x in env.get("dependencies", [])
+            if x.get("stack") == "bun" and x.get("workdir") == directory
+            and x.get("image") == build.get("image") and x.get("source") in ("built", "cached")
+        ]
+        check(
+            len(deps) == 1 and re.fullmatch(r"sha256:[0-9a-f]{64}", build.get("image", ""))
+            and re.fullmatch(r"[0-9a-f]{64}", deps[0].get("manifest", ""))
+            and build.get("scope") == "dist-only"
+            and build.get("output") == ("dist" if directory == "." else directory + "/dist")
+            and re.fullmatch(r"[0-9a-f]{64}", build.get("output_sha256", "")),
+            "Bun 镜像、清单或产物路径不匹配",
+        )
+        steps = build.get("preparation")
+        check(isinstance(steps, list), "缺少 Bun 前置步骤记录")
+        steps = [*steps, build]
+        check(
+            [r.get("workdir") for r in steps] == deps[0].get("members")
+            and all(r.get("command") == command and type(r.get("exit_code")) is int
+                    and r["exit_code"] == 0 for r in steps),
+            "Bun 构建步骤不完整或未成功",
+        )
+        files = build.get("files")
+        check(isinstance(files, list) and files, "缺少 Bun 产物清单")
+        paths = set()
+        bundle = False
+        for entry in files:
+            path = entry.get("path")
+            check(
+                isinstance(path, str) and path not in paths and "\\" not in path
+                and all(k and not k.startswith(".") for k in path.split("/"))
+                and type(entry.get("size")) is int and entry["size"] >= 0
+                and re.fullmatch(r"[0-9a-f]{64}", entry.get("sha256", "")),
+                "Bun 产物路径或摘要无效",
+            )
+            paths.add(path)
+            if entry["size"] and path.lower().endswith((".js", ".mjs", ".css", ".js.gz", ".mjs.gz", ".css.gz")):
+                bundle = True
+        check(bundle, "缺少非空前端脚本或样式")
+
+
+def verify_go_deployment(env, plan):
+    """Bind an observed response to the selected module, disposable DB and build."""
+    provider = plan["provider"]
+    rows = env.get("services", [])
+    services = {r["name"]: r for r in rows}
+    check(
+        len(services) == len(rows) == 3 and set(services) == {provider, "application", "yz-edge"}
+        and len({r.get("container") for r in rows}) == 3
+        and all(re.fullmatch(r"[0-9a-f]{64}", r.get("container", ""))
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", r.get("image", "")) for r in rows),
+        "Go 服务、数据库或网关回执不完整",
+    )
+    app = services["application"]
+    db = services[provider]
+    manifest = plan["manifest"]
+    phases = [x["action"] for x in plan["phases"]]
+    check(
+        re.fullmatch(r"[0-9a-f]{64}", manifest)
+        and app.get("manifest") == manifest and app.get("source_readonly") is True
+        and app.get("entry") == "go build ./" + plan["entry"]
+        and app.get("port") == plan["port"]
+        and phases and phases[-1] == "serve" and app.get("phases") == phases
+        and any(r.get("stack") == "go" and r.get("image") == app["image"]
+                and r.get("source") in ("built", "cached") and r.get("files") == ["go.mod","go.sum"]
+                for r in env.get("dependencies", [])),
+        "Go 编译镜像、入口或启动步骤不符",
+    )
+    check(
+        db.get("requested") == plan["database"]
+        and db.get("provider") in (plan["database"], "mirror.gcr.io/library/" + plan["database"])
+        and env.get("database_binding") == {
+            "provider": provider, "kind": "postgres", "origin": plan["compose"],
+            "keys": sorted(plan["bindings"]), "manifest": manifest,
+        },
+        "Go 临时数据库与部署选择不符",
+    )
+    if plan["identity"]:
+        check(env.get("identity_seed") == {
+            "initializer": "isolated_environment", "bindings": plan["identity"], "manifest": manifest,
+        }, "Go 临时身份准备依据不符")
+    ready = env["ready"]
+    history = (env.get("readiness_history") or [{}])[-1]
+    status = ready.get("status")
+    if ready.get("partial"):
+        observed = status == 200 and any(
+            r.get("path") == ready.get("probe") and r.get("status") == status and r.get("usable") is True
+            for r in env.get("fallback_probes", [])
+        )
+    else:
+        observed = ready.get("probe") == "/" and history.get(str(status), 0) > 0 and (
+            status == 200 or (status in (301,302,303,307,308) and history.get("redirect_200", 0) > 0)
+        )
+    check(ready.get("application") == "application" and ready.get("ui") is None and observed,
+          "Go 就绪状态缺少相符的入口探测")
+    verify_bun_assets(env, plan["bun_assets"])
+
+
 def verify_recovery(s, p):
     verify_assembly(s, p)
     a = p.get("automation") or {}
@@ -2605,6 +2941,9 @@ def verify_recovery(s, p):
     calls = s.get("model", {}).get("calls", [])
     receipts = s.get("design_review", [])
     cmd = a.get("command")
+    observations = []
+    tried = set()
+    strict = "preparation" in a
     for task, rows in (
         ("restore_environment", history),
         ("command_journey", [cmd] if cmd else []),
@@ -2615,21 +2954,54 @@ def verify_recovery(s, p):
             "恢复或命令行规划记录不完整",
         )
         for row in rows:
+            if task == "restore_environment" and (strict or "binding" in row):
+                inputs = row["observed"]
+                deployment_request(p, calls[row["call"] - 1], row, {
+                    "options": {str(i): v for i, v in enumerate(row["options"], 1)}
+                })
+                check(
+                    row["binding"] == digest([inputs, row["options"]])
+                    and ("inspections" not in inputs or inputs["inspections"] == observations),
+                    "模型恢复选择与前序环境观测不符",
+                )
+                if "inspections" in inputs:
+                    check(inputs["snapshot"] == env["snapshot"] == p["project"]["source_sha256"],
+                          "恢复观察对应另一份快照")
             if "selection" not in row:
                 check(
                     not row.get("contract")
                     and row.get("state", "unavailable") == "unavailable",
                     "缺少选择依据",
                 )
+                if task == "restore_environment" and "instruction" in row:
+                    unavailable_deployment(calls[row["call"] - 1], row, receipts)
                 continue
             selection = row["selection"]
             model_choice(calls, receipts, task, row["call"], selection)
             i = selection["choice"]
             check(type(i) is int and 0 <= i <= len(row["options"]), "模型编号越界")
             if task == "restore_environment":
+                if i and "binding" in row:
+                    action = row["options"][i - 1]
+                    key = digest(action)
+                    check(key not in tried, "重复派发相同恢复选项")
+                    tried.add(key)
+                    if action["kind"] == "inspect":
+                        check(action["topic"] in ("manifests", "processes")
+                              and action["snapshot"] == env["snapshot"]
+                              and row["state"] in ("observed", "blocked"),
+                              "只读观察不得启动服务")
+                        if row["state"] == "observed":
+                            view = row["result"]
+                            check(view["topic"] == action["topic"]
+                                  and view["digest"] == digest([action, view["facts"]]),
+                                  "观察回执不一致")
+                            observations.append(view)
+                    else:
+                        check(row["state"] != "observed", "错误的观察回执")
                 check(
                     bool(i)
-                    == (row["state"] in ("ready", "verified", "selected", "blocked")),
+                    == (row["state"] in ("ready", "verified", "selected", "blocked", "observed")),
                     "恢复方式与选择不符",
                 )
                 if row.get("builds"):
@@ -2648,6 +3020,22 @@ def verify_recovery(s, p):
                         left, right = step["start"], step["end"]
                         check(0 <= left <= right <= len(deps), "构建记录范围无效")
                         records = deps[left:right]
+                        if chosen.get("allowed_hashes"):
+                            profile = chosen.get("profile", "runtime")
+                            check(step["profile"] == profile and profile in {"runtime","full"}
+                                  and all(rec["profile"] == profile and rec["manifest_sha256"] == chosen["manifest"]
+                                          for rec in records if rec.get("source") == "resolution"),
+                                  "运行与测试依赖记录混用")
+                        for dist in records:
+                            if dist.get("source") != "pypi-sdist":
+                                continue
+                            if chosen.get("allowed_hashes") or "allowed_hashes" in dist:
+                                allowed = dist.get("allowed_hashes") or []
+                                check("sha256:" + dist["sha256"] in allowed
+                                      and (dist["pin"] != chosen["requirement"] or
+                                           allowed == chosen.get("allowed_hashes"))
+                                      and dist["pin"] in seen and dist["network"] == "none during build",
+                                      "源码构建与锁定摘要不符")
                         if index+1 < len(chain):
                             following = chain[index+1]
                             check(step["state"]=="next" and right==following["start"] and any(x.get("reason")=="缺少可安装发行包 "+following["requirement"] for x in records),"后续构建缺少依据")
@@ -2656,6 +3044,9 @@ def verify_recovery(s, p):
                         else:
                             check(step["state"]==row["state"]=="blocked","错误的构建状态")
                 if row["state"] == "ready":
+                    selected = row["options"][i - 1]
+                    if selected["kind"] == "go_deployment":
+                        verify_go_deployment(env, selected)
                     check(
                         row["response"] == env["ready"]
                         and env["recovered"]
@@ -3430,6 +3821,11 @@ def verify_native_only(s, p, f):
         verify_go_events(report)
         verify_jest_suites(report)
         if report.get("preparation"):
+            if (p.get("automation") or {}).get("deployment_protocol") == 2 and report.get("format") == "build":
+                if any(type(step.get("exit_code")) is not int or step["exit_code"] != 0
+                       for step in report["preparation"]):
+                    check(all(x["status"] == "error" for x in report["tests"]),
+                          "前置构建失败不能计为成功或产品缺陷")
             check(
                 not report.get("complete")
                 or all(
@@ -3941,6 +4337,7 @@ def scoped_source(source, p, rows):
         manifest,
         rows,
         d.get("reading", []) if d.get("reading_version") == 2 else (),
+        offline_design=d if not rows else None,
     )
 
 
@@ -4014,7 +4411,11 @@ def review(path, source=None):
         summary = verify_native_only(s, p, f)
         auxiliary = {}
         if source is not None:
-            check(references, "只支持带业务证据的自动验收快照")
+            check(
+                p.get("project", {}).get("source_sha256")
+                and "discovery" in p.get("automation", {}),
+                "缺少可核验的冻结项目快照",
+            )
             auxiliary["snapshot"] = scoped_source(source, p, references)
         return dict(
             id=s["id"],

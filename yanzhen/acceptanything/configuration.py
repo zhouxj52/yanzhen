@@ -53,18 +53,22 @@ class Overlay:
 
 def django_variables(app, module):
     """Names are discovered in the settings module. Values come exclusively from this job."""
-    from .sandbox import read
+    from .django_recovery import _read, wrapped_keys
 
     path = app.joinpath(*module.split("."))
     sources = [path.with_suffix(".py"), *path.glob("*.py")]
     names = set()
     for file in sources:
+        data = _read(app, file)
+        if not data:
+            continue
         names.update(
             re.findall(
                 r"""(?:\b(?:os\.)?(?:getenv|environ\.get|env)\s*\(\s*|\benviron\s*\[\s*)['"]([A-Z][A-Z0-9_]+)['"]""",
-                read(file),
+                data.decode(errors="replace"),
             )
         )
+        names.update(wrapped_keys(app, module, data))
     variables = {}
     for name in sorted(names):
         if re.fullmatch(
@@ -229,6 +233,10 @@ def django_storage(app, module):
         prefix = re.fullmatch(r"((?:[A-Z0-9]+_)*(?:DB|DATABASE)_)ENGINE", names[0])
         if prefix and names[1] in (prefix[1] + "DATABASE", prefix[1] + "NAME"):
             candidates.add(tuple(names))
+    if not candidates:
+        from .django_recovery import delegated_sqlite
+
+        return delegated_sqlite(app, module)
     if len(candidates) != 1:
         return {}
     for f in sorted(source.parent.glob("*.py")):
@@ -273,9 +281,27 @@ def system_packages(root):
         "tzdata",
         "zbar-tools",
         "libzbar0",
+        "libpango-1.0-0",
+        "libpangoft2-1.0-0",
+        "libharfbuzz-subset0",
+        "libcairo2",
     }
     output = set()
-    for f in (root / "Dockerfile", root / "docker/Dockerfile"):
+    from .runtime import container_recipes
+
+    recipes = container_recipes(root)
+    for folder in ("contrib", "infra", "deploy"):
+        for name in ("container", "docker"):
+            candidate = root / folder / name / "Dockerfile"
+            if (
+                candidate.is_file()
+                and not candidate.is_symlink()
+                and candidate.resolve().is_relative_to(root.resolve())
+            ):
+                recipes.append(candidate)
+    for f in set(recipes):
+        if not f.resolve().is_relative_to(root.resolve()):
+            continue
         body = re.sub(r"(?m)^[ \t]*#[^\n]*\n?", "", read(f)).replace("\\\n", " ")
         # Only references in an actual package-install stanza count.
         variables = {

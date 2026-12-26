@@ -27,6 +27,85 @@ def unique(pairs):
     return data
 
 
+def _locked_distribution(pkg):
+    """Use Composer’s expanded cache key, but only fetch by locked commit."""
+    dist = pkg.get("dist") or {}
+    source = pkg.get("source") or {}
+    url = dist.get("url", "")
+    ref = dist.get("reference", "")
+    checksum = dist.get("shasum")
+    problem = "缺少可独立取回的 Composer 固定发行包"
+    require(
+        dist.get("type") == "zip"
+        and isinstance(ref, str)
+        and re.fullmatch("[0-9a-f]{40}", ref)
+        and source.get("reference", ref) == ref
+        and not pkg.get("dist-mirrors")
+        and not pkg.get("transport-options")
+        and re.fullmatch("[0-9a-f]{40}|", checksum or ""),
+        problem,
+    )
+    github = re.fullmatch(
+        r"https://api\.github\.com/repos/([A-Za-z0-9][\w.-]*)/([A-Za-z0-9_][\w.-]*)/zipball/([0-9a-f]{40})",
+        url,
+    )
+    if github:
+        require(github[3] == ref, problem)
+        target = f"https://codeload.github.com/{github[1]}/{github[2]}/legacy.zip/{ref}"
+        return url, target, ref, checksum
+    forge = re.fullmatch(
+        r"https://codeberg\.org/api/v1/repos/([a-zA-Z0-9_][a-zA-Z0-9_.-]*/[a-zA-Z0-9_][a-zA-Z0-9_.-]*)/archive/(%prettyVersion%|%reference%|[0-9a-f]{40})\.zip",
+        url,
+    )
+    require(
+        forge
+        and forge[2] in ("%prettyVersion%", "%reference%", ref)
+        and source.get("type") == "git"
+        and source.get("reference") == ref
+        and source.get("url")
+        in (
+            "https://codeberg.org/" + forge[1],
+            "https://codeberg.org/" + forge[1] + ".git",
+        ),
+        problem,
+    )
+    target = f"https://codeberg.org/api/v1/repos/{forge[1]}/archive/{ref}.zip"
+    if forge[2] == "%prettyVersion%":
+        version = pkg.get("version")
+        require(
+            isinstance(version, str)
+            and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.+-]*", version),
+            problem,
+        )
+        key = url.replace("%prettyVersion%", version)
+    else:
+        key = target
+    return key, target, ref, checksum
+
+
+def _cooldown(policy):
+    # Apply the original manifest in the network-disabled Composer image.
+    # A cooldown duration does not add installers, transport or package sources.
+    require(
+        isinstance(policy, dict)
+        and set(policy) == {"cooldown"}
+        and isinstance(policy["cooldown"], dict)
+        and set(policy["cooldown"]) == {"period"},
+        "Composer 有未识别的安装策略",
+    )
+    period = policy["cooldown"]["period"]
+    require(
+        (type(period) is int and period > 0)
+        or (
+            isinstance(period, str)
+            and re.fullmatch(
+                r"[1-9][0-9]* (?:seconds?|minutes?|hours?|days?|weeks?)", period
+            )
+        ),
+        "Composer 冷却期无效",
+    )
+
+
 def inspect(root):
     spec = json.loads((root / "composer.json").read_bytes(), object_pairs_hook=unique)
     lock = json.loads((root / "composer.lock").read_bytes(), object_pairs_hook=unique)
@@ -46,6 +125,8 @@ def inspect(root):
         ),
         "Composer 运行时包含安装插件，隔离还原不执行项目插件",
     )
+    if "policy" in cfg:
+        _cooldown(cfg["policy"])
     if "platform" in cfg or "platform-overrides" in lock:
         profile = cfg.get("platform")
         require(
@@ -73,6 +154,7 @@ def inspect(root):
             "secure-http",
             "discard-changes",
             "audit",
+            "policy",
             "bump-after-update",
         }
         and not spec.get("extra", {}).get("installer-paths"),
@@ -117,28 +199,7 @@ def inspect(root):
             require(not p.get("dist") and not p.get("source"), "元包来源不明确")
             packages[name] = None
             continue
-        d = p.get("dist") or {}
-        url = d.get("url", "")
-        m = re.fullmatch(
-            r"https://api\.github\.com/repos/([A-Za-z0-9][\w.-]*)/([A-Za-z0-9_][\w.-]*)/zipball/([0-9a-f]{40})",
-            url,
-        )
-        require(
-            m
-            and d.get("type") == "zip"
-            and d.get("reference") == m[3]
-            and (p.get("source") or {}).get("reference", m[3]) == m[3]
-            and not p.get("dist-mirrors")
-            and not p.get("transport-options")
-            and re.fullmatch("[0-9a-f]{40}|", d.get("shasum") or ""),
-            "缺少可独立取回的 Composer 固定发行包",
-        )
-        packages[name] = (
-            url,
-            "https://codeload.github.com/" + m[1] + "/" + m[2] + "/legacy.zip/" + m[3],
-            m[3],
-            d.get("shasum"),
-        )
+        packages[name] = _locked_distribution(p)
     php = str(spec.get("require", {}).get("php", ""))
     m = re.fullmatch(r"(?:[~^]|>=)?\s*8\.(\d)(?:\.\d+|\.\*)?", php)
     series = "8" + m[1] if m and not php.startswith(("^", ">=")) else "85"
@@ -274,8 +335,8 @@ def replay(root, record, *, runtime=None):
     except (KeyError, AttributeError, TypeError) as e:
         raise ValueError("Composer 声明结构无效") from e
     if runtime is not None:
-        require(runtime in runtimes(root),"未核实的 PHP 版本")
-        series=runtime["series"]
+        require(runtime in runtimes(root), "未核实的 PHP 版本")
+        series = runtime["series"]
     inputs = {
         f: hashlib.sha256((root / f).read_bytes()).hexdigest()
         for f in ("composer.json", "composer.lock")

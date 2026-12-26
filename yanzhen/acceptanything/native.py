@@ -231,7 +231,7 @@ def intake(location, kind, ref, directory, anonymous=False):
     return result
 
 
-def fixture_plugins(root):
+def fixture_plugins(root, *, snapshot=None):
     """Enable only requested fixture providers in the networkless test worker.
 
     Environment, mock and HTTP fixtures affect test semantics. CI formatting,
@@ -255,13 +255,17 @@ def fixture_plugins(root):
         }
     except (ValueError, AttributeError, TypeError):
         return []
-    if (root/"requirements.txt").is_file():
-        from .environments import django_deps
+    if any((root / f).is_file() for f in ("requirements.txt", "requirements/base.txt")):
+        from .python_layout import read_requirements
         from packaging.requirements import Requirement
         from packaging.utils import canonicalize_name
+
         try:
-            requested.update(canonicalize_name(Requirement(line).name) for line in django_deps(root,runtime=True).decode().splitlines() if line.strip())
-        except (OSError,ValueError):
+            declared = read_requirements(snapshot or root, root, runtime=True)
+            requested.update(
+                canonicalize_name(Requirement(line).name) for line in declared.lines
+            )
+        except (OSError, ValueError):
             pass
     providers = {
         "pytest-env": "pytest_env.plugin",
@@ -272,6 +276,77 @@ def fixture_plugins(root):
         "faker": "faker.contrib.pytest.plugin",
     }
     return [p for name, p in providers.items() if name in requested]
+
+
+def django_pytest(source, subdir, default):
+    """Resolve tests inside the selected app and its own dependency boundary."""
+    from .python_layout import owner
+
+    require(
+        re.fullmatch(r"[\w./-]+", subdir)
+        and not Path(subdir).is_absolute()
+        and ".." not in Path(subdir).parts,
+        "测试声明路径不合法",
+    )
+    app = source / subdir
+    parent = owner(source, app)
+    folders = [app]
+    while folders[-1] != parent:
+        folders.append(folders[-1].parent)
+
+    def local(file):
+        return (
+            file.is_file()
+            and not file.is_symlink()
+            and file.resolve().is_relative_to(parent.resolve())
+        )
+
+    module = next(
+        (
+            name
+            for folder in folders
+            for name in ("tests.test_settings", "tests.settings", "test_settings")
+            if local(folder / (name.replace(".", "/") + ".py"))
+        ),
+        default,
+    )
+    options = [
+        "-p",
+        "pytest_django.plugin",
+        *(
+            part
+            for name in fixture_plugins(parent, snapshot=source)
+            for part in ("-p", name)
+        ),
+        "--ds=" + module,
+        "-o",
+        "addopts=",
+        "--continue-on-collection-errors",
+    ]
+    # The selected cwd collects tests/ and ancestor conftest.py files,
+    # never sibling projects' tests/conftest.py.
+    configs = [app / "tests/conftest.py", *(f / "conftest.py" for f in folders)]
+    if any(
+        local(file)
+        and re.search(
+            r"""addoption\(\s*["']--sqlite["']""", file.read_text(errors="replace")
+        )
+        for file in configs
+    ) and any(
+        doc.suffix in (".rst", ".md")
+        and local(doc)
+        and "--sqlite" in doc.read_text(errors="replace")
+        for folder in folders
+        for doc in (folder / "docs").rglob("*")
+    ):
+        options.append("--sqlite")
+
+    # Put the same nearest-first lookup order on the worker import path.
+    paths = []
+    for folder in folders:
+        relative = folder.relative_to(source).as_posix()
+        paths.append("/tmp/project" if relative == "." else "/tmp/project/" + relative)
+    return options, paths
 
 
 def build_issue(raw, code, resources):
@@ -436,6 +511,14 @@ def execute(project, runner, external=(), assets=None):
                     )
                 elif db:
                     common=("exec","-e","DATABASE_URL="+db["url"],*common[1:])
+            if django:
+                from .django_recovery import site_variable, temporary_paths
+
+                writable = temporary_paths(source / subdir, project["django_settings"])
+                if site := site_variable(source / subdir, project["django_settings"]):
+                    writable[site] = "http://127.0.0.1:8000"
+                common = ("exec", *(arg for name, value in writable.items()
+                                     for arg in ("-e", name + "=" + value)), *common[1:])
             if flags:
                 common=("exec","-e",flags["variable"]+"="+flags["value"],*common[1:])
             if runner == "go-test":
@@ -474,9 +557,16 @@ def execute(project, runner, external=(), assets=None):
                         *build_env(workspace_copy=distributed),
                         *common[1:],
                     )
-                    command = build_command(source, subdir)
-                    mount_modules(source, subdir, common, shared=angular)
-                    prerequisites = prepare_members(source, subdir, container)
+                    from . import bun
+
+                    if bun.is_bun(source / subdir):
+                        command, prerequisites = bun.prepare_native(
+                            source, subdir, container, image
+                        )
+                    else:
+                        command = build_command(source, subdir)
+                        mount_modules(source, subdir, common, shared=angular)
+                        prerequisites = prepare_members(source, subdir, container)
                 from .runtime_observation import memory_events, compare
 
                 before = memory_events(container)
@@ -507,16 +597,24 @@ def execute(project, runner, external=(), assets=None):
                 )
                 # A known type mismatch is a failed build. A missing runner, import,
                 # killed process or unknown exit remains an execution gap.
+                prepared = all(
+                    type(step.get("exit_code")) is int and step["exit_code"] == 0
+                    for step in prerequisites
+                )
                 mismatch = (
-                    not resources.get("oom_kill_delta", 0)
-                    and not any(p["exit_code"] for p in prerequisites)
+                    prepared
+                    and not resources.get("oom_kill_delta", 0)
                     and name == "npm-build"
                     and proc.returncode in (1, 2)
                     and bool(diagnostics)
                     and len(diagnostics) == lines.count("error TS")
                     and all(code in TYPE_DIAGNOSTICS for _, code in diagnostics)
                 )
-                ok = proc.returncode == 0 and not resources.get("oom_kill_delta", 0)
+                ok = (
+                    prepared
+                    and proc.returncode == 0
+                    and not resources.get("oom_kill_delta", 0)
+                )
                 return dict(
                     format="build",
                     preparation=prerequisites,
@@ -525,10 +623,11 @@ def execute(project, runner, external=(), assets=None):
                     resources=resources,
                     diagnostic=None
                     if ok or mismatch
+                    else "前置构建未成功，当前构建结果不可判定"
+                    if not prepared
                     else build_issue(raw, proc.returncode, resources),
                     workdir=subdir,
-                    complete=(ok or mismatch)
-                    and not any(p["exit_code"] for p in prerequisites),
+                    complete=ok or mismatch,
                     metrics={"tests.failed": int(mismatch)},
                     tests=[
                         dict(
@@ -653,50 +752,14 @@ def execute(project, runner, external=(), assets=None):
                     "--reporter=xunit",
                 )
             elif runner == "pytest":
+                paths = ["/runner"]
                 if django:
-                    module = next(
-                        (
-                            name
-                            for name in (
-                                "tests.test_settings",
-                                "tests.settings",
-                                "test_settings",
-                            )
-                            if (source / (name.replace(".", "/") + ".py")).is_file()
-                        ),
-                        project["django_settings"],
+                    options, prefixes = django_pytest(
+                        source, subdir, project["django_settings"]
                     )
-                    path = project["workdirs"]["django-test"]
-                    project = {
-                        **project,
-                        "pytest_options": [
-                            "-p",
-                            "pytest_django.plugin",
-                            *(
-                                part
-                                for name in fixture_plugins(source)
-                                for part in ("-p", name)
-                            ),
-                            "--ds=" + module,
-                            "-o",
-                            "addopts=",
-                            "--continue-on-collection-errors",
-                        ],
-                    }
-                    config = source / "tests/conftest.py"
-                    if (
-                        config.is_file()
-                        and re.search(
-                            r"""addoption\(\s*["']--sqlite["']""",
-                            config.read_text(errors="replace"),
-                        )
-                        and any(
-                            "--sqlite" in doc.read_text(errors="replace")
-                            for doc in (source / "docs").rglob("*")
-                            if doc.is_file() and doc.suffix in (".rst", ".md")
-                        )
-                    ):
-                        project["pytest_options"].append("--sqlite")
+                    paths.extend(prefixes)
+                    project = {**project, "pytest_options": options}
+                    if "--sqlite" in options:
                         common = (
                             "exec",
                             "-e",
@@ -755,11 +818,11 @@ def execute(project, runner, external=(), assets=None):
                     preparation.append(
                         dict(command=install, exit_code=ready.returncode)
                     )
+                paths.extend(("/tmp/project", "/tmp/project/src", "/tmp/installed"))
                 common = (
                     "exec",
                     "-e",
-                    "PYTHONPATH=/runner:/tmp/project:/tmp/project/src:/tmp/installed"
-                    + (":/tmp/project/" + path if django else ""),
+                    "PYTHONPATH=" + ":".join(dict.fromkeys(paths)),
                     *common[1:],
                 )
                 command = (
@@ -825,6 +888,11 @@ def execute(project, runner, external=(), assets=None):
                         "--test-reporter-destination=/tmp/result.xml",
                         *(node_suite or []),
                     )
+            run_suite = docker
+            if django:
+                from functools import partial
+                from .native_progress import execute as supervised
+                run_suite = partial(supervised, container)
             if runner == "mocha":
                 # The test suite may print arbitrary text. Keep it separate from xUnit.
                 proc = docker(*common, *command, timeout=180, check=False)
@@ -852,7 +920,7 @@ def execute(project, runner, external=(), assets=None):
                     check=False,
                 )
             elif runner == "pytest":
-                proc = docker(
+                proc = run_suite(
                     *common,
                     "sh",
                     "-c",
@@ -900,7 +968,7 @@ def execute(project, runner, external=(), assets=None):
                     )
                 ]
             else:
-                proc = docker(
+                proc = run_suite(
                     *common,
                     *command,
                     timeout=720 if django else 275 if php or runner == "vitest" else 90,

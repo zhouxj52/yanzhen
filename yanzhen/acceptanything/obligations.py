@@ -430,11 +430,19 @@ def scoped_member(href):
     )
 
 
-def literals(scope, available=True):
-    from .exploration import path_ok
+def literal_requirements(report):
+    """Resolve contradictory written expectations before drafting or binding.
+
+    Heading and response code are separate properties of a path. Retain
+    conflicting items in the acceptance ledger without treating a live
+    response as a way to decide which expectation was intended.
+    """
+    from .exploration import heading
 
     targets = {}
-    for i in scope.report["obligations"]:
+    titles = {}
+    goals = []
+    for i in report["obligations"]:
         if i["origin"] == "feature" and i.get("read"):
             target = i["read"]
             targets.setdefault(target["path"], {}).setdefault(
@@ -443,13 +451,44 @@ def literals(scope, available=True):
             continue
         if i["origin"] not in ("operator", "repository"):
             continue
+        if goal := heading(i["text"]):
+            path, title = goal
+            goals.append((i, goal))
+            titles.setdefault(path, {}).setdefault(title, []).append(i)
         for path, status in quoted_get(i["text"]):
             targets.setdefault(path, {}).setdefault(status, []).append(i)
-    for path, options in targets.items():
-        if len(options) > 1:
+    recorded = {
+        (r.get("property"), r.get("path"), tuple(r.get("items", [])))
+        for r in report.get("conflicts", [])
+    }
+    for field, label, table in (
+        ("status", "GET 状态码", targets),
+        ("heading", "页面标题", titles),
+    ):
+        for path, options in table.items():
+            if len(options) < 2:
+                continue
+            ids = {}
             for group in options.values():
-                for current in group:
-                    current["conflict"] = True
+                for item in group:
+                    item["conflict"] = True
+                    ids[item["id"]] = None
+            if (field, path, tuple(ids)) not in recorded:
+                report.setdefault("conflicts", []).append(
+                    dict(
+                        property=field,
+                        path=path,
+                        items=list(ids),
+                        reason=f"{path} 的{label}有多个相互矛盾的预期",
+                    )
+                )
+    return targets, goals
+
+
+def literals(scope, available=True):
+    from .exploration import path_ok
+
+    targets, _ = literal_requirements(scope.report)
     for path, options in targets.items():
         for status, items in options.items():
             for item in items:

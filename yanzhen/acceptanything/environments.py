@@ -9,9 +9,11 @@ import tomllib
 from pathlib import Path
 
 from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 from ..settings import ROOT
 from .formats import require
+from .python_layout import Requirements, locked_install, owner, read_requirements
 from .runtime import diagnostic, python_tag, settings_module
 from .sandbox import call, local, read
 
@@ -24,7 +26,6 @@ def django_root(root):
 def imported_extras(root, tables):
     """Only project-declared development packages with a matching static import."""
     import ast
-    from packaging.utils import canonicalize_name
 
     candidates = {}
     for table in tables:
@@ -68,6 +69,12 @@ def imported_extras(root, tables):
 
 
 def django_deps(root, *, runtime=False, version=None):
+    return _django_manifest(root, runtime=runtime, version=version)[0]
+
+
+def _django_manifest(snapshot, *, runtime=False, version=None):
+    root = owner(snapshot, django_root(snapshot))
+    lock = Requirements()
     spec = tomllib.loads(read(root / "pyproject.toml"))
     proj = spec.get("project", {})
     lines = list(proj.get("dependencies", []))
@@ -97,44 +104,20 @@ def django_deps(root, *, runtime=False, version=None):
                         continue
                     lines.append(v)
     else:
-        visited = set()
-
-        def include(p):
-            p = p.resolve()
-            require(
-                p.is_relative_to(root.resolve()) and p.is_file(), "依赖引用超出快照"
-            )
-            if p in visited:
-                return
-            visited.add(p)
-            for value in read(p).splitlines():
-                v = value.split("#", 1)[0].strip()
-                if re.fullmatch(
-                    r"(?:-i|--index-url)\s+https://(?:pypi\.python\.org|pypi\.org)/simple/?",
-                    v,
-                ):
-                    continue
-                if v.startswith("-r "):
-                    include(p.parent / v[3:].strip())
-                elif v:
-                    lines.append(v)
-
-        for p in [root / "requirements.txt", root / "requirements-dev.txt"]:
-            if p.is_file() and (not runtime or p.name == "requirements.txt"):
-                include(p)
+        lock = read_requirements(snapshot, root, runtime)
+        lines = lock.lines.copy()
     require(lines, "未找到静态依赖声明")
     if proj.get("dependencies"):
         extra = imported_extras(
             root,
             [proj.get("optional-dependencies", {}), spec.get("dependency-groups", {})],
         )
-        from packaging.utils import canonicalize_name
 
         existing = {canonicalize_name(Requirement(v).name) for v in lines}
         lines.extend(
             x for x in extra if canonicalize_name(Requirement(x).name) not in existing
         )
-    if runtime:
+    if runtime and not lock.hashes:
         # The isolated server uses Django runserver. Production WSGI process
         # managers are not a substitute for runtime application dependencies.
         managers = {"uwsgi", "gunicorn", "waitress"}
@@ -171,7 +154,13 @@ def django_deps(root, *, runtime=False, version=None):
         )
         if versions:
             lines.append(version or versions[-1])
-    lines.extend(["pytest", "pytest-django"])
+    if lock.hashes:
+        existing = {canonicalize_name(Requirement(v).name) for v in lines}
+        lines.extend(
+            name for name in ("pytest", "pytest-django") if name not in existing
+        )
+    else:
+        lines.extend(["pytest", "pytest-django"])
     for line in lines:
         require(
             "\n" not in line
@@ -180,7 +169,7 @@ def django_deps(root, *, runtime=False, version=None):
             and not line.rstrip().endswith("\\"),
             "不支持动态依赖或自定义源",
         )
-    return ("\n".join(dict.fromkeys(lines)) + "\n").encode()
+    return ("\n".join(dict.fromkeys(lines)) + "\n").encode(), root, lock
 
 
 def framework_image(
@@ -190,9 +179,33 @@ def framework_image(
     files = {"Dockerfile": recipe}
     manifest = b""
     if stack == "django":
-        manifest = django_deps(root, runtime=runtime, version=version)
+        manifest, folder, declaration = _django_manifest(
+            root, runtime=runtime, version=version
+        )
         files["requirements.txt"] = manifest
-        version_tag = python_tag(root)
+        version_tag = (
+            python_tag(folder)
+            if (
+                tomllib.loads(read(folder / "pyproject.toml"))
+                .get("project", {})
+                .get("requires-python")
+            )
+            else python_tag(root)
+        )
+        if declaration.hashes and pin:
+            require(
+                (
+                    runtime
+                    or any(
+                        canonicalize_name(Requirement(k).name)
+                        in ("pytest", "pytest-django")
+                        for k in declaration.hashes
+                    )
+                )
+                and all(k in declaration.hashes for k in pin),
+                "只允许还原已核实依赖清单中的锁定源码包",
+            )
+
         if version_tag != "3.12":
             from .sandbox import obtain
 
@@ -206,6 +219,9 @@ def framework_image(
             dict(
                 stack=stack,
                 source="resolution",
+                directory=folder.relative_to(root).as_posix(),
+                sources=declaration.sources,
+                hashed=len(declaration.hashes),
                 python=version_tag,
                 profile="runtime" if runtime else "full",
                 manifest_sha256=hashlib.sha256(manifest).hexdigest(),
@@ -218,7 +234,12 @@ def framework_image(
             b"ENV PLAYWRIGHT_BROWSERS_PATH=/opt/browsers\nRUN apt-get -o Acquire::Retries=2 update && apt-get install -y --no-install-recommends libatomic1 && python -m playwright install --with-deps --only-shell chromium\nUSER 65534:65534",
         )
         files["Dockerfile"] = recipe
-    if stack == "django" and (root / "uv.lock").is_file():
+    if stack == "django" and declaration.hashes:
+        locked_install(files, declaration.hashes)
+        recipe = files["Dockerfile"]
+        manifest = files["requirements.txt"]
+        record[-1]["install_sha256"] = hashlib.sha256(manifest).hexdigest()
+    elif stack == "django" and (folder / "uv.lock").is_file():
         from .locked_python import extend
 
         arch = call(
@@ -250,7 +271,7 @@ def framework_image(
                 b"libpq5 libcurl4 ca-certificates " + " ".join(libs).encode(),
             )
             record.append(dict(stack=stack, source="shared-libraries", packages=libs))
-        extend(files, root, version_tag, arch, record)
+        extend(files, folder, version_tag, arch, record)
         recipe = files["Dockerfile"]
     if stack == "django":
         from .configuration import system_packages
@@ -305,7 +326,9 @@ def framework_image(
                         tmp,
                     ],
                     capture_output=True,
-                    timeout=1500 if "constraints.txt" in files else 480,
+                    timeout=1500
+                    if "constraints.txt" in files or b"--require-hashes" in recipe
+                    else 480,
                 )
             except subprocess.TimeoutExpired as exc:
                 raise ValueError("框架依赖构建超时") from exc
@@ -321,7 +344,13 @@ def framework_image(
                         diagnostic_sha256=hashlib.sha256(build.stderr).hexdigest(),
                     )
                 )
-                if stack == "django" and packages:
+                if (
+                    stack == "django"
+                    and packages
+                    and not reason.startswith(
+                        ("缺少可安装发行包", "依赖摘要与锁文件不符")
+                    )
+                ):
                     record.append(
                         dict(
                             stack=stack,
@@ -508,6 +537,17 @@ def stage_static(sb):
 
 
 def serve_django(sb, app):
+    # A generic pytest interpreter cannot represent a framework test environment.
+    # Explicitly pre-provisioned images are left intact as independent checks.
+    import os
+
+    runners = sb.project["runners"]
+    if (
+        runners.get("pytest")
+        and not os.getenv("YZ_PYTEST_IMAGE")
+        and runners["pytest"] == local("yanzhen-python-runner:1")
+    ):
+        runners["pytest"] = None
     stage_static(sb)
     module = (None, settings_module(app))
     require(module[1], "无法绑定静态 Django 设置模块")
@@ -540,7 +580,20 @@ def serve_django(sb, app):
         except ValueError:
             return False
 
-    for runtime, version in sorted(options, key=lambda p: not cached(p)):
+    # A verified development lock provides the native runner used below;
+    # prefer it when available, so runtime-only images do not mask test dependencies.
+    try:
+        _, _, full_lock = _django_manifest(sb.root)
+    except ValueError:
+        full_lock = Requirements()
+    if full_lock.hashes and any(
+        canonicalize_name(Requirement(v).name) == "pytest-django"
+        for v in full_lock.lines
+    ):
+        options = [(False, None), (True, None)]
+    else:
+        options.sort(key=lambda p: not cached(p))
+    for runtime, version in options:
         attempt = dict(
             dependencies="runtime" if runtime else "full",
             version=version or (versions[-1] if versions and runtime else "declared"),
@@ -647,11 +700,18 @@ def launch(sb, image, rel, module):
     env.update({k: data[v] for k, v in bindings.items() if v in data})
     from .configuration import django_ci_flags
 
+    from .django_recovery import temporary_paths
+
+    directories = temporary_paths(sb.root / rel, module[1])
+    if directories:
+        env.update(directories)
+        sb.info["temporary_directories"] = directories
     profile = django_ci_flags(sb.root / rel, module[1])
     if profile:
         sb.info["ci_profile"] = profile
         env[profile["variable"]] = profile["value"]
     storage = django_storage(sb.root / rel, module[1])
+    postgres = not storage and django_postgres(sb.root / rel, module[1])
     if storage:
         env.update(storage)
         sb.info["storage_profile"] = {
@@ -660,7 +720,7 @@ def launch(sb, image, rel, module):
             "scope": "isolated",
             "parity": "unverified",
         }
-    elif django_postgres(sb.root / rel, module[1]):
+    elif postgres:
         sb.infrastructure("database", ("postgres", "16-alpine"))
         env["DATABASE_URL"] = f"postgresql://runner:{sb.secret}@database:5432/test"
         sb.info["storage_profile"] = {
@@ -669,13 +729,28 @@ def launch(sb, image, rel, module):
             "scope": "isolated",
             "parity": "unverified",
         }
+    from .django_recovery import site_environment
+
+    mounts = []
+    binding = site_environment(sb, sb.root / rel, module[1], mounts)
     runner = ROOT / "scripts/fusion-runner/prepare_django.py"
+    # Some applications require migrations before the first django.setup().
+    # Use the declared management entry for persistent isolated databases only.
+    pre_migrate = bool(
+        storage
+        and ":memory:" not in storage.values()
+        or postgres
+    )
+    init = "python manage.py migrate --noinput --verbosity=0; " if pre_migrate else ""
     ident = sb.start(
         "application",
         image,
         [
             "-ec",
-            'cp -R /source /tmp/project; cd "/tmp/project/$1"; python /runner.py; exec python manage.py runserver --noreload 0.0.0.0:8000',
+            binding
+            + 'cp -R /source /tmp/project; cd "/tmp/project/$1"; '
+            + init
+            + "python /runner.py; exec python manage.py runserver --noreload 0.0.0.0:8000",
             "runner",
             rel,
         ],
@@ -683,6 +758,7 @@ def launch(sb, image, rel, module):
         source=True,
         entry="/bin/sh",
         extras=[
+            *mounts,
             "--mount",
             f"type=bind,source={runner},target=/runner.py,readonly",
             "--mount",
@@ -803,8 +879,14 @@ def php_suites(root):
     return result
 
 
-def serve_php(sb, *, runtime=None):
-    from . import composer
+def serve_php(sb, *, runtime=None, profile=None):
+    from . import composer, php_runtime
+
+    proposals = php_runtime.options(sb.root)
+    if profile is not None:
+        require(profile in proposals, "PHP 启动依据已改变")
+    elif proposals:
+        raise ValueError("PHP 应用声明了数据库和迁移，需要选择隔离初始化方式")
 
     vendor = ""
     install = ""
@@ -845,7 +927,12 @@ def serve_php(sb, *, runtime=None):
                 configs.append(path)
     require(len(configs) <= 1, "存在多个数据库配置模板")
     extras = []
-    if configs:
+    if profile:
+        require(not configs and vendor == "vendor", "PHP 多种初始化方式冲突")
+        name = ""
+        php_runtime.prepare(sb, profile, extras)
+        install += php_runtime.bundle(sb, extras) + php_runtime.SETUP
+    elif configs:
         sample = configs[0]
         name = sample.name.replace("-sample.php", ".php")
         require(not (sb.root / name).exists(), "已有数据库配置，未替换")
@@ -900,7 +987,17 @@ def serve_php(sb, *, runtime=None):
     )
     sb.primary = ("application", 8080)
     sb.info["services"][-1].update(entry=str(Path(entry) / "index.php"), port=8080)
-    sb.gateway()
+    try:
+        sb.gateway()
+    except Exception:
+        if profile:
+            sb.info["php_initialization"]["state"] = "unconfirmed"
+        raise
+    finally:
+        if profile:
+            sb.pending_overlay = None
+    if profile:
+        sb.info["php_initialization"]["state"] = "service_responded"
     state = dict(framework="php", roles=[], paths=[])
     sb.info["state"] = state
     if configs:

@@ -32,7 +32,14 @@ def authority(manifest, pin):
     requirements = [
         Requirement(line) for line in manifest.decode().splitlines() if line.strip()
     ]
-    if any(str(r) == pin for r in requirements):
+    if any(
+        not r.marker
+        and not r.url
+        and not r.extras
+        and canonicalize_name(r.name) == canonicalize_name(name)
+        and str(r.specifier) == "==" + version
+        for r in requirements
+    ):
         return {}
     for parent in requirements:
         if (
@@ -84,12 +91,22 @@ def authority(manifest, pin):
     return None
 
 
-def missing(root, observations):
-    from .environments import django_deps
+def missing(root, observations, *, runtime=True):
+    from .environments import _django_manifest
 
     if (root / "uv.lock").exists():
         return []
-    manifest = django_deps(root, runtime=True)
+    manifest, folder, declaration = _django_manifest(root, runtime=runtime)
+    if not runtime and (
+        not declaration.hashes
+        or not any(
+            canonicalize_name(Requirement(k).name) in ("pytest", "pytest-django")
+            for k in declaration.hashes
+        )
+    ):
+        return []
+    if (folder / "uv.lock").is_file() and not declaration.hashes:
+        return []
     choices = {}
     for row in observations:
         match = re.fullmatch(
@@ -98,9 +115,25 @@ def missing(root, observations):
         )
         if match and (proof := authority(manifest, match[1])) is not None:
             pin = match[1]
+            if declaration.hashes:
+                name, version = pin.split("==")
+                matches = [
+                    k
+                    for k in declaration.hashes
+                    if Requirement(k).marker is None
+                    and canonicalize_name(Requirement(k).name)
+                    == canonicalize_name(name)
+                    and str(Requirement(k).specifier) == "==" + version
+                    and not Requirement(k).extras
+                ]
+                if len(matches) != 1:
+                    continue
+                pin = matches[0]
+                proof = {"allowed_hashes": list(declaration.hashes[pin])}
             choices[pin] = {
                 "kind": "source_wheel",
                 **proof,
+                **({"profile": "full"} if not runtime else {}),
                 "requirement": pin,
                 "manifest": hashlib.sha256(manifest).hexdigest(),
             }
@@ -136,7 +169,16 @@ def select(metadata, pin):
 
 
 def archive(files, pin, record):
-    proof = authority(files["requirements.txt"], pin)
+    rows = [
+        line.split(" --hash=")
+        for line in files["requirements.txt"].decode().splitlines()
+    ]
+    proof = authority("\n".join(row[0] for row in rows).encode(), pin)
+    allowed = []
+    if any(len(row) > 1 for row in rows):
+        matches = [row for row in rows if row[0] == pin]
+        require(len(matches) == 1 and len(matches[0]) > 1, "未找到源码包锁定摘要")
+        allowed = matches[0][1:]
     require(proof is not None, "未声明的依赖")
     name, version = pin.split("==")
     with httpx.Client(
@@ -148,6 +190,12 @@ def archive(files, pin, record):
             .json()
         )
         file = select(data, pin)
+        if allowed:
+            require(
+                "sha256:" + file["digests"]["sha256"] in allowed,
+                "源包与仓库锁定摘要不符",
+            )
+            proof = dict(proof, allowed_hashes=allowed)
         raw = client.get(file["url"]).raise_for_status().content
     checksum = hashlib.sha256(raw).hexdigest()
     require(
@@ -195,6 +243,8 @@ USER 65534:65534""",
         prefix += f"""COPY {name} /tmp/{name}
 RUN --network=none python -m pip wheel --disable-pip-version-check --no-index --no-deps --no-build-isolation --no-cache-dir --wheel-dir=/tmp/wheels /tmp/{name}
 """.encode()
+    if b"--require-hashes -r requirements.txt" in recipe:
+        return prefix + checked_wheels(recipe, pins)
     needle = b"RUN python -m pip install --only-binary=:all:"
     require(recipe.count(needle) == 1, "不支持的运行时镜像")
     return prefix + recipe.replace(
@@ -209,6 +259,7 @@ def resolve_image(root, record, option, builds):
     """Continue a model-selected build only on new pins from the same manifest."""
     from .environments import framework_image
 
+    runtime = option.get("profile") != "full"
     pins = []
     while True:
         cursor = len(record)
@@ -216,17 +267,18 @@ def resolve_image(root, record, option, builds):
         step = {
             "requirement": pins[-1],
             "manifest": option["manifest"],
+            "profile": "runtime" if runtime else "full",
             "start": cursor,
             "state": "blocked",
         }
         builds.append(step)
         try:
             image = framework_image(
-                root, "django", record, runtime=True, pin=pins.copy()
+                root, "django", record, runtime=runtime, pin=pins.copy()
             )
         except ValueError:
             step["end"] = len(record)
-            candidates = missing(root, record[cursor:])
+            candidates = missing(root, record[cursor:], runtime=runtime)
             if (
                 len(candidates) != 1
                 or candidates[0]["requirement"] in pins
@@ -238,3 +290,52 @@ def resolve_image(root, record, option, builds):
         else:
             step.update(state="ready", image=image, end=len(record))
             return image
+
+
+def checked_wheels(recipe, pins):
+    """Bind a locally built wheel to its locked source without dropping other hashes."""
+    from shlex import quote
+
+    require(
+        pins
+        and len(set(pins)) == len(pins)
+        and all(
+            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*==[0-9][A-Za-z0-9.+-]*", p)
+            for p in pins
+        ),
+        "不明确的源码依赖",
+    )
+    stage = b"COPY requirements.txt ./"
+    require(recipe.count(stage) == 1, "无法核对依赖安装阶段")
+    # The builder is unprivileged. Re-check the filenames and digests in a
+    # clean stage before allowing a wheel into the hash-checked installation.
+    script = r"""import hashlib, pathlib, re, sys
+def norm(s): return re.sub(r'[-_.]+','-',s).lower()
+def need(b):
+    if not b: raise ValueError('unbound wheel')
+path=pathlib.Path('requirements.txt')
+lines=path.read_text().splitlines()
+wheels=list(pathlib.Path('/wheels').glob('*.whl'))
+need(len(wheels)==len(sys.argv)-1)
+for pin in sys.argv[1:]:
+    name,ver=pin.split('==')
+    i,=[i for i,l in enumerate(lines) if l.startswith(pin+' --hash=sha256:')]
+    w,=[w for w in wheels if norm(w.name.split('-')[0])==norm(name)]
+    need(w.is_file() and not w.is_symlink() and re.fullmatch(r'[A-Za-z0-9_.+-]+\.whl',w.name))
+    need(w.name.split('-')[1]==ver)
+    lines[i]=name+' @ '+w.as_uri()+' --hash=sha256:'+hashlib.sha256(w.read_bytes()).hexdigest()
+path.write_text(chr(10).join(lines)+chr(10))
+"""
+    # Docker RUN uses a single physical line, including multi-line Python literals.
+    command = (
+        "RUN --network=none python -I -S -c "
+        + quote("exec(" + repr(script) + ")")
+        + " "
+        + " ".join(quote(pin) for pin in pins)
+    )
+    return recipe.replace(
+        stage,
+        stage
+        + b"\nCOPY --from=isolated_wheel /tmp/wheels/*.whl /wheels/\n"
+        + command.encode(),
+    )

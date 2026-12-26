@@ -78,3 +78,21 @@ def test_dense_reading_inventory():
     ]
     groups = list(exploration.reading_groups(rows))
     assert len(groups) > 1 and [row for g in groups for row in g.values()] == rows
+
+
+def test_multi_hop_reading_preserves_original_receipt():
+    project = {"source_sha256": "a" * 64, "provenance": {"commit": "b" * 40}}
+    origin = {"parent": "1" * 32, "archive": "1" * 64}
+    metadata = dict(task="interpret_requirements", status="completed", request_sent=True)
+    prior = dict(**origin, call=2, runtime="openjiuwen", record=dict(metadata=metadata))
+    batch = dict(sources=[{"version": "v1"}], state="read", checkpoint=prior)
+    plan = dict(project=project, automation=dict(discovery=dict(reading_version=2, reading=[batch])))
+    old = dict(status="blocked", id="2" * 32, sha256="2" * 64,
+               request={"resume_reading": origin["parent"]}, workflow_state="COMPLETED",
+               digest=digest(plan), plan=plan, design_review=[],
+               approval={"approved": True, "digest": digest(plan)})
+    result = checkpoint.index(old, project)[digest(batch["sources"])]
+    assert result["origin"] == origin and result["parent"] == old["id"]
+    assert result["record"] == prior["record"] and result["call"] == 2
+    old["request"]["resume_reading"] = "0" * 32
+    assert checkpoint.index(old, project) == {}

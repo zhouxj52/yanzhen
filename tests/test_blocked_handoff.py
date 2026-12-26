@@ -6,7 +6,7 @@ import pytest
 from yanzhen.acceptanything import assets, exploration, sandbox, source_wheels, triage
 
 
-def test_only_selected_and_formal_batches_read(monkeypatch):
+def test_advisory_handoff_cannot_exclude_batches(monkeypatch):
     verify = runpy.run_path("skills/yanzhen-acceptance-review/scripts/review_fusion.py")
     calls = []
     receipts = []
@@ -49,10 +49,11 @@ def test_only_selected_and_formal_batches_read(monkeypatch):
             blocked_facts=dict(serving=False),
         )
     )
-    assert [b["state"] for b in report["reading"]] == ["deferred", "read", "read"]
-    report["reading_gaps"] = [
-        dict(state="deferred", sources=report["reading"][0]["sources"], rejected=0)
+    assert [b["state"] for b in report["reading"]] == ["read"] * 3
+    assert [c["task"] for c in calls] == ["interpret_requirements"] * 3 + [
+        "environment_handoff"
     ]
+    assert report["handoff"]["selection"]["batches"] == [2]
     state = dict(model=dict(calls=calls), design_review=receipts)
     verify["verify_reading"](state, report)
     report["reading"][1]["sources"][0]["path"] = "other.md"

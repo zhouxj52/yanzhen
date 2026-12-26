@@ -261,7 +261,7 @@ def output_path(root, rel):
             return key
 
 
-def unpack(raw, directory):
+def unpack(raw, directory, *, require_index=True):
     """No extractall, symlinks, writes into the checkout or executable server source."""
     files = {}
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as data:
@@ -313,10 +313,18 @@ def unpack(raw, directory):
             }:
                 continue
             files[path] = data.extractfile(entry).read()
-    require(
-        any(path.name == "index.html" and value for path, value in files.items()),
-        "未构建可展示的页面入口",
-    )
+    if require_index:
+        require(
+            any(path.name == "index.html" and value for path, value in files.items()),
+            "未构建可展示的页面入口",
+        )
+    else:
+        require(
+            any(path.name.lower().endswith(
+                (".js", ".mjs", ".css", ".js.gz", ".mjs.gz", ".css.gz")
+            ) and value for path, value in files.items()),
+            "构建结果缺少非空脚本或样式",
+        )
     require(
         not directory.exists() and not directory.is_symlink(), "已有资源目录，未覆盖"
     )

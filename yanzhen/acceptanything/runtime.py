@@ -177,6 +177,8 @@ def service_command(folder):
 def diagnostic(data):
     logs = data.decode(errors="replace")
     for pattern, key in [
+        (r"\b([A-Za-z0-9][A-Za-z0-9_.-]*==[0-9][A-Za-z0-9.+-]*) has no usable wheels\b", "缺少可安装发行包"),
+        (r"Hash mismatch for|DO NOT MATCH THE HASHES", "依赖摘要与锁文件不符"),
         (
             r"(?:No matching distribution found for |Could not find a version that satisfies the requirement )([a-zA-Z0-9_.=~!*<>+-]+)",
             "缺少可安装发行包",

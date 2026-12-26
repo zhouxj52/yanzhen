@@ -43,15 +43,27 @@ class Directory:
         self.focus([])
 
     def focus(self, group):
-        self.words = terms(
-            " ".join(
-                word
-                for g in group
-                for word in [g["title"], *(self.sources.get(k, "") for k in g["refs"])]
+        self.by_goal = {
+            i: terms(
+                " ".join([g["title"], *(self.sources.get(k, "") for k in g["refs"])])
             )
-        )
+            for i, g in enumerate(group, 1)
+        }
+        self.words = set().union(*self.by_goal.values())
         self.position = {}
         self.cache = {}
+
+    def related(self, menu):
+        """Offer lexical clues only, never grant or select a control by matching text."""
+        matches = {}
+        for index, action in enumerate(menu, 1):
+            observed = terms(
+                " ".join(action.get(k, "") for k in ("path", "label", "field", "name"))
+            )
+            for goal, words in self.by_goal.items():
+                if observed & words:
+                    matches.setdefault(str(goal), []).append(index)
+        return matches
 
     def rank(self, actor):
         if actor not in self.cache:

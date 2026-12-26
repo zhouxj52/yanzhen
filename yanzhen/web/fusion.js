@@ -586,11 +586,28 @@ function routeSummary(ledgers) {
 function recoveryPanel(s) {
   const env=s.automation?.environment, attempts=env?.recovery || [];
   const cmd=s.automation?.command, result=s.command_result;
-  const methods={go_module:"独立 Go 模块",composer_runtime:"PHP 运行时选版",declared_config:"部署模板",ci_sqlite:"CI 测试配置",source_wheel:"离线构建依赖",staged_node:"发布清单",workspace_node:"工作区服务",wizard:"首次安装",listen:"监听端口",entry:"服务入口"};
-  const states={planning:"模型研判中",unavailable:"选择无效或无响应",selected:"执行中",declined:"未采用",ready:"入口有响应",verified:"身份已核对",blocked:"未就绪"};
+  const methods={inspect:"检查部署依据",go_deployment:"Go 服务与数据库",django_settings:"Django 启动配置",artisan_migrate:"临时库迁移",go_module:"独立 Go 模块",composer_runtime:"PHP 运行时选版",declared_config:"部署模板",ci_sqlite:"CI 测试配置",source_wheel:"离线构建依赖",staged_node:"发布清单",workspace_node:"工作区服务",wizard:"首次安装",listen:"监听端口",entry:"服务入口"};
+  const states={observed:"已观察",planning:"模型研判中",unavailable:"选择无效或无响应",selected:"执行中",declined:"未采用",ready:"入口有响应",verified:"身份已核对",blocked:"未就绪"};
   const labels={baseline:"初始集合",create:"创建记录",find:"按标记查询",miss:"无匹配对照",list:"重新读取集合"};
   const trialStatus={pass:"两轮一致",review:"结果有差异",blocked:"证据不足"};
   let html="";
+  const lanes=s.automation?.preparation;
+  if(lanes){
+    const d=s.automation.discovery||{}, read=d.reading||[];
+    const phase={queued:"排队中",inventory:"提取依据",reading:"分析中",completed:"分析完成",preparing:"准备中",blocked:"受阻",interrupted:"已中断",ready:"入口有响应"};
+    const completed=read.filter(b=>b.state==="read").length;
+    const pending=read.filter(b=>b.state==="deferred"||b.state==="unavailable").length;
+    const coverage=d.draft_coverage;
+    html+=card("环境与用例设计",'<div class="basis"><p>环境　'+esc(lanes.environment?.state==="ready" && env?.ready?.partial ? "部分入口可用" : phase[lanes.environment?.state]||"未开始")+
+      (lanes.environment?.state==="ready" && env?.ready?.status?" · "+esc(env.ready.probe||"/")+" · HTTP "+esc(env.ready.status):"")+
+      '</p><p>需求　'+esc(phase[lanes.requirements?.state]||"未开始")+
+      ' · 已读 '+completed+' 批'+(pending?' · 未核实 '+pending+' 批':'')+
+      ' · 草案 '+(d.blueprints||[]).length+' 条</p>'+
+      (coverage?'<p class="muted">草案引用 '+esc(coverage.referenced)+' / '+esc(coverage.eligible)+' 条候选依据 · '+esc(coverage.reason)+'</p>':"")+
+      (coverage?.unplanned?.length?details("未关联的依据与原因",coverage.unplanned.map(r=>({依据:d.obligations?.find(t=>t.id===r.item)?.text,原因:r.reason}))):"")+
+      (d.blueprints?.length && lanes.environment?.state!=="ready"?'<p>草案待绑定运行环境，尚未执行。</p>':"")+
+      details("分项时间与状态",lanes)+'</div>');
+  }
   const handoff=s.automation?.discovery?.handoff;
   if(handoff?.selection){
     const h=handoff.selection;
@@ -599,7 +616,7 @@ function recoveryPanel(s) {
   const saved=s.automation?.discovery?.reading?.filter(b=>b.checkpoint)||[];
   if(saved.length){
     html+=card("原文续读",'<div class="basis"><p>沿用 '+saved.length+' 批已核对原文 · 本次重新执行</p>'+
-      details("历史任务与证据摘要",saved.map(b=>({job:b.checkpoint.parent,archive:b.checkpoint.archive,call:b.checkpoint.call,accepted:b.accepted})))+'</div>');
+      details("历史任务与证据摘要",saved.map(b=>({job:b.checkpoint.parent,archive:b.checkpoint.archive,original:b.checkpoint.origin,call:b.checkpoint.call,accepted:b.accepted})))+'</div>');
   }
   const lookup=s.automation?.lookup, trial=s.lookup_result;
   if(lookup?.contract){
@@ -666,9 +683,19 @@ function explorationPanel(s) {
     for (const id of policy.required || []) if (!covered.has(id)) planned.add(id);
   }
   const pending=[...planned].filter(k=>!touched.has(k));
+  const acted=steps.filter(r=>r.status==="executed" && ["create","create_api","search","enter","read_api"].includes(r.action?.kind));
+  const goals=new Set(acted.map(r=>r.goal));
+  const drafts=new Map((s.automation?.discovery?.blueprints || []).map(b=>[b.id,b.flow.title]));
+  const missed=[...planned].filter(id=>!goals.has(id)).map(id=>{
+    const rows=steps.filter(r=>r.goal===id), blocked=rows.find(r=>r.status==="blocked");
+    return {目标:drafts.get(id)||s.automation?.discovery?.obligations?.find(x=>x.id===id)?.text||id,
+      进展:blocked?.reason||(rows.some(r=>r.status==="executed")?"仅导航或准备":"未执行"),
+      停止原因:groups.find(g=>g.goals?.includes(id))?.stop};
+  });
   return card("自主探索",
-    '<div class="basis"><p>'+counts+' 步操作 · '+reads.length+' 次标记读回 · '+reads.filter(r=>r.cross_session).length+' 次跨会话读回</p>'+
+    '<div class="basis"><p>'+counts+' 步操作 · '+acted.length+' 次业务尝试 · '+reads.length+' 次标记读回 · '+reads.filter(r=>r.cross_session).length+' 次跨会话读回</p>'+
     '<p class="muted">探索结果仅供复核，不计入验收通过。</p>'+
+    (missed.length?details("尚无业务尝试 · "+missed.length+" 个目标",missed):"")+
     (pending.length?'<p>'+esc(pending.length+" 个探索目标尚无页面或接口操作")+'</p>':"")+
     steps.map((r,i)=>'<details><summary>'+esc([i+1,r.actor,labels[r.action?.kind],r.action?.label || r.action?.field || r.action?.actor,status[r.status]].filter(Boolean).join(" · "))+
     '</summary><p>'+esc([r.move?.purpose,r.reason,r.http && "HTTP "+r.http,r.action?.source==="inventory" && "路由清单",r.after?.path].filter(Boolean).join(" · "))+'</p>'+
@@ -939,7 +966,7 @@ function evidence(s, checks) {
           ? item(
               "model",
               "模型调用记录",
-              ((s.model.actual_model_requests || 0)+(s.adaptive?.usage?.actual_model_requests||0)+(s.pilot?.usage?.actual_model_requests||0)+(s.live_decisions||[]).reduce((n,r)=>n+(r.usage?.actual_model_requests||0),0)) + " 次请求",
+              ((s.model.actual_model_requests || 0)+(s.environment_model?.actual_model_requests||0)+(s.adaptive?.usage?.actual_model_requests||0)+(s.pilot?.usage?.actual_model_requests||0)+(s.live_decisions||[]).reduce((n,r)=>n+(r.usage?.actual_model_requests||0),0)) + " 次请求",
             )
           : "") +
         item("workflow", "openJiuwen 工作流", s.workflow_id) +

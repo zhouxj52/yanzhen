@@ -3,7 +3,7 @@
 from __future__ import annotations
 import re
 from urllib.parse import urljoin, urlsplit
-from typing import Literal
+from typing import Any, Literal
 from bs4 import BeautifulSoup
 import httpx
 from pydantic import Field, ValidationError
@@ -28,7 +28,7 @@ class Claim(Strict):
 
 
 class Interpretation(Strict):
-    claims: list[Claim | SkipJsonSchema[dict]]
+    claims: list[Claim | SkipJsonSchema[Any]]
 
 
 class Move(Strict):
@@ -167,6 +167,16 @@ def blocks(scope):
                         path=path, line=row["line"], text=row["text"], item=row["id"]
                     )
             continue
+        # An authored test specification may live under developer documentation.
+        # Select by condition/outcome structure; leave its authority unchanged.
+        from .document_cases import sections
+
+        intervals = set()
+        if not path.lower().endswith(".feature"):
+            for item in sections(doc, safe):
+                start = item["line"]
+                intervals.update(range(start, start + item["text"].count("\n") + 1))
+                yield dict(path=path, **item)
         cursor = 0
         offset = 1
         for match in re.finditer(r"(?m)^[^\n]+(?:\n(?!\s*$)[^\n]+)*", doc):
@@ -175,6 +185,10 @@ def blocks(scope):
             cursor = match.start()
             if raw.startswith("#"):
                 title = raw.splitlines()[0][:120]
+            if offset in intervals and all(
+                line in intervals for line in range(offset, offset + raw.count("\n") + 1)
+            ):
+                continue
             category = reading_priority(path, title, raw)
             if path.endswith(".feature") and re.search(
                 r"(?i)password|token|secret|credential|密钥|密码", raw
@@ -271,12 +285,10 @@ def ground(scope, claim, group):
         (
             i
             for i in items
-            if i["id"] == row.get("item")
-            or (
-                i.get("path") == row["path"]
-                and i["line"] == line
-                and claim.quote in i["text"]
-            )
+            if i.get("path", "@requirements") == row["path"]
+            and i["line"] == line
+            and claim.quote in i["text"]
+            and (not row.get("item") or i["id"] == row["item"] or i["origin"] == "semantic")
         ),
         None,
     )
@@ -320,19 +332,31 @@ def reading_groups(rows):
             yield batch
 
 
-async def interpret(scope, model, save=lambda: None, *, executable=True, previous=None, blocked_facts=None):
+def _unknown(model, n):
+    calls = getattr(model, "calls", [])
+    if len(calls) < n:
+        return False
+    call = calls[n - 1]
+    return "unknown" in (
+        call.get("outcome"),
+        (call.get("underlying_call") or {}).get("outcome"),
+    )
+
+
+async def interpret(
+    scope, model, save=lambda: None, *, executable=True, previous=None, blocked_facts=None
+):
+    """Read the immutable source regardless of runtime readiness.
+
+    Older callers can request a deployment handoff. It is advisory only and
+    must never determine which passages reach the interpretation model.
+    """
     report = scope.report
     claims = report["semantics"] = []
     batches = report["reading"] = []
     unknown_material = set()
     report["reading_version"] = 2
-    groups = reading_groups(blocks(scope))
-    selected=set()
-    if not executable and blocked_facts is not None:
-        from .triage import handoff
-        groups=list(groups)
-        selected=await handoff(report,groups,blocked_facts,model,save)
-    for batch_id,group in enumerate(groups,1):
+    for group in reading_groups(blocks(scope)):
         receipt = dict(
             sources=[
                 dict(
@@ -362,11 +386,6 @@ async def interpret(scope, model, save=lambda: None, *, executable=True, previou
                 receipt.update(state="unavailable", error="invalid_checkpoint")
                 continue
         else:
-            if not executable and batch_id not in selected and not any(
-                v.get("item") or FORMAL.search(v["path"]) for v in group.values()
-            ):
-                receipt.update(state="deferred", reason="environment_unavailable")
-                continue
             save()
             receipt["call"] = len(getattr(model, "calls", [])) + 1
             model.max_calls += 1
@@ -381,13 +400,13 @@ async def interpret(scope, model, save=lambda: None, *, executable=True, previou
                 )
             except Exception as exc:
                 receipt.update(state="unavailable", error=type(exc).__name__)
-                if (
-                    model.calls
-                    and (model.calls[-1].get("underlying_call") or {}).get("outcome")
-                    == "unknown"
-                ):
+                if _unknown(model, receipt["call"]):
                     receipt["unknown"] = True
                     unknown_material.add(material)
+                continue
+            if _unknown(model, receipt["call"]):
+                receipt.update(state="unavailable", error="UnknownOutcome", unknown=True)
+                unknown_material.add(material)
                 continue
         receipt.update(state="read", accepted=0, rejected=0, selected=[], declined=[])
         for index, c in enumerate(answer.claims):
@@ -432,6 +451,12 @@ async def interpret(scope, model, save=lambda: None, *, executable=True, previou
             for item in report["obligations"]:
                 if item["id"] in ids:
                     item["conflict"] = True
+    if not executable and blocked_facts is not None:
+        from .triage import handoff
+
+        # Keep the original numbered inputs so the handoff can be audited.
+        groups = [dict(enumerate(b["sources"], 1)) for b in batches]
+        await handoff(report, groups, blocked_facts, model, save)
     return claims
 
 
@@ -592,17 +617,12 @@ def heading(text):
 
 async def plan_links(scope, base, model, save):
     """A read-only reconnaissance path may be promoted to a new browser case only with an independent, exact expected heading."""
+    from .obligations import literal_requirements
     from .web_discovery import nav
 
-    inventory = scope.report["obligations"]
-    goals = [
-        (i, heading(i["text"]))
-        for i in inventory
-        if i["origin"] in ("operator", "repository") and heading(i["text"])
-    ]
+    _, goals = literal_requirements(scope.report)
     for item, (path, title) in goals:
-        if item.get("conflict") or any(p == path and t != title for _, (p, t) in goals):
-            item["conflict"] = True
+        if item.get("conflict"):
             continue
         parent = digest([item["version"], base])
         journal = dict(

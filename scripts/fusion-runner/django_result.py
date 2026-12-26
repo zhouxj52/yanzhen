@@ -2,6 +2,7 @@
 
 import time
 import unittest
+from pathlib import Path
 from xml.etree import ElementTree as ET
 from django.test.runner import DiscoverRunner
 
@@ -16,50 +17,66 @@ class JUnitResult(unittest.TextTestResult):
     def startTest(self, test):
         super().startTest(test)
         self.started[test] = time.monotonic()
-        self.pending[test] = ("error", "NoResultError")
+        self.pending[test] = None
+
+    def outcome(self, test, status, reason):
+        # setUpClass / setUpModule may report a skip or error without a
+        # startTest/stopTest pair. Each such event needs its own receipt.
+        if test not in self.started:
+            self.record(test, status, reason, 0)
+            return
+        # Several subtests and cleanup can all report on one parent.
+        # A later skip must never erase an earlier failure or execution error.
+        priority = {None: 0, "skipped": 1, "failure": 2, "error": 3}
+        previous = self.pending[test]
+        if previous is None or priority[status] > priority[previous[0]]:
+            self.pending[test] = (status, reason)
 
     def addSuccess(self, test):
         super().addSuccess(test)
-        self.pending.setdefault(test, (None, None))
-        if self.pending[test][1] == "NoResultError":
-            self.pending[test] = (None, None)
+        self.outcome(test, None, None)
 
     def addSkip(self, test, reason):
         super().addSkip(test, reason)
-        self.pending[getattr(test, "test_case", test)] = ("skipped", "SkipTest")
+        parent = test if test in self.started else getattr(test, "test_case", test)
+        self.outcome(parent, "skipped", "SkipTest")
 
     def addExpectedFailure(self, test, err):
         super().addExpectedFailure(test, err)
-        self.pending[test] = ("skipped", "ExpectedFailure")
+        self.outcome(test, "skipped", "ExpectedFailure")
 
     def addUnexpectedSuccess(self, test):
         super().addUnexpectedSuccess(test)
-        self.pending[test] = ("error", "UnexpectedSuccess")
+        self.outcome(test, "error", "UnexpectedSuccess")
 
     def addError(self, test, err):
         super().addError(test, err)
-        if test not in self.started:
-            self.record(test, "error", err[0].__name__, 0)
-        else:
-            self.pending[test] = ("error", err[0].__name__)
+        self.outcome(test, "error", err[0].__name__)
 
     def addFailure(self, test, err):
         super().addFailure(test, err)
-        self.pending[test] = ("failure", err[0].__name__)
+        self.outcome(test, "failure", err[0].__name__)
 
     def addSubTest(self, test, subtest, err):
         super().addSubTest(test, subtest, err)
         if err:
-            self.pending[test] = (
+            self.outcome(
+                test,
                 "failure" if issubclass(err[0], test.failureException) else "error",
                 err[0].__name__,
             )
 
     def stopTest(self, test):
-        self.record(
-            test, *self.pending.pop(test), time.monotonic() - self.started.pop(test)
-        )
+        result = self.pending.pop(test) or ("error", "NoResultError")
+        self.record(test, *result, time.monotonic() - self.started.pop(test))
         super().stopTest(test)
+        try:
+            temp = Path("/tmp/yz-progress.next")
+            temp.write_text(str(len(self.suite)))
+            temp.replace("/tmp/yz-progress")
+        except OSError:
+            # Optional heartbeat only. Final report writes remain mandatory.
+            pass
 
     def record(self, test, status, reason, duration):
         row = ET.SubElement(self.suite, "testcase", name=test.id(), time=str(duration))

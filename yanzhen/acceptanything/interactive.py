@@ -87,7 +87,7 @@ def separate_links(options, base):
     return choices, sorted(set(addresses))
 
 
-def candidates(html, base):
+def candidates(html, base, *, verified_entry=None):
     page = BeautifulSoup(html, "html.parser")
     output = []
     for tag in page.select(
@@ -98,13 +98,20 @@ def candidates(html, base):
     for a in page.select("a[href]"):
         url = urlsplit(urljoin(base, a["href"]))
         label = a.get_text(" ", strip=True)[:100]
+        check_path = url.path
+        if verified_entry and url.path.startswith(verified_entry.rstrip("/") + "/"):
+            # The observed access-controlled shell can contain read-only links.
+            # Preserve all action filters on the suffix. Forms remain unchanged.
+            from .entrances import literal
+            if literal(url.path, "admin") == url.path:
+                check_path = url.path[len(verified_entry.rstrip("/")):]
         if (
             url.scheme == origin.scheme
             and url.netloc == origin.netloc
             and not url.query
             and not url.fragment
             and path_ok(url.path)
-            and not DENY.search(url.path + " " + label)
+            and not DENY.search(check_path + " " + label)
             and safe(url.path + label)
         ):
             output.append(dict(kind="open", path=url.path, label=label))

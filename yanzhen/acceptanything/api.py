@@ -17,6 +17,7 @@ from .workflow import (
     Submission,
     TERMINAL,
     load,
+    interrupted_intake,
     root,
     save,
     SAVE_REQUIREMENT,
@@ -57,6 +58,15 @@ class Fusion:
                         reason="服务重新启动，请重新审阅，未重放写入动作",
                     )
                 )
+                if interrupted_intake(s):
+                    from .bridge import seal
+
+                    try:
+                        directory = root(s["id"])
+                        if not (directory / "evidence.zip").exists():
+                            s["sha256"] = seal(directory, s)
+                    except (OSError, ValueError, zipfile.BadZipFile):
+                        s["gaps"].append(dict(source="seal", reason="中断证据无法封存"))
                 save(s)
 
     async def close(self):

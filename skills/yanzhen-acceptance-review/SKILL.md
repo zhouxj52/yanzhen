@@ -21,7 +21,7 @@ python3 -I -S scripts/review.py "初验.json" --retest "复验.json"
 ```
 
 - 支持融合工作台 `fusion-v1` ZIP 和源码验收 `format_version=2`、计划版本 3 的 JSON。
-- 有独立台账时传入 `--expect-sha256` 和 `--expect-retest-sha256`。需要核对快照时，给带业务证据的自动验收 ZIP 附加 `--source` 和相应的 `--retest-source`，分别指定对应版本的原始快照目录。
+- 有独立台账时传入 `--expect-sha256` 和 `--expect-retest-sha256`。需要核对快照时，给包含材料清单或业务证据的自动验收 ZIP 附加 `--source` 和相应的 `--retest-source`，分别指定对应版本的原始快照目录。
 - 退出码 2 表示输入、证据或比较条件有误。引用具体原因，保留未知状态。若两份文件不具可比性，可分别复核，禁止据此声称缺陷已修复。
 - 退出码 0 且 `verification=consistent` 仅表明复核成功。逐项读取 `initial` 和可选的 `retest`。不要用命令返回码做项目放行判断。
 

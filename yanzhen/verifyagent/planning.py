@@ -52,6 +52,9 @@ class ModelClient:
             raise ModelUnavailable("Model call budget exhausted")
         started = time.monotonic()
         entry = {"task":task, "provider":self.provider, "status":"started",'request_sent':False}
+        if task in {"assemble_environment", "restore_environment"}:
+            from .schema import digest
+            entry["input_digest"] = digest(data)
         reservation = None
         candidate = None
         call_id=uuid.uuid4().hex

@@ -62,12 +62,14 @@ def test_contract_and_tampering(tmp_path):
         max_calls = 0
 
         async def complete(self, task, request, schema):
+            leaf["input_digest"] = digest(request)
             self.calls.append(
                 {
                     "task": task,
                     "status": "completed",
                     "runtime": {"framework": "openjiuwen"},
                     "underlying_call": leaf,
+                    "input_digest": digest(request),
                 }
             )
             return schema(

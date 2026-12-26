@@ -171,7 +171,7 @@ def main():
     parser.add_argument("initial", nargs="?", type=Path)
     parser.add_argument("--retest", type=Path)
     parser.add_argument(
-        "--source", type=Path, help="初验源码快照，仅用于已绑定业务证据的自动验收 ZIP"
+        "--source", type=Path, help="初验源码快照，仅用于包含材料清单或业务证据的自动验收 ZIP"
     )
     parser.add_argument(
         "--retest-source", type=Path, help="复验源码快照，适用范围同 --source"

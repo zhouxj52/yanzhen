@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 from ..verifyagent.projects import MANAGED_ORIGINS
 from ..verifyagent.sessions import BrowserSession
@@ -67,14 +67,66 @@ FORM_JS = """form => [...form.querySelectorAll('input,textarea,select')].map((x,
 }))"""
 
 
+RETURN_KEY = re.compile(
+    r"(?:next|continue|return(?:_?url|_?to)?|redirect(?:_?url|_?to)?)",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _local_query(parsed):
+    """A login continuation may encode slashes, never another URL or query."""
+    if not AUTH_PATH.fullmatch(parsed.path):
+        return not re.search(r"%2f", parsed.query, re.IGNORECASE)
+    params = [field.partition("=") for field in parsed.query.split("&")]
+    returns = [field for field in params if RETURN_KEY.fullmatch(unquote(field[0]))]
+    if not returns:
+        return not re.search(r"%2f", parsed.query, re.IGNORECASE)
+    if len(returns) != 1 or parsed.fragment:
+        return False
+    seen = set()
+    for key, sep, value in params:
+        if not sep or not re.fullmatch(r"[A-Za-z0-9_.~-]+", key) or key.lower() in seen:
+            return False
+        seen.add(key.lower())
+        if not RETURN_KEY.fullmatch(key):
+            if not re.fullmatch(r"[A-Za-z0-9_.~-]*", value):
+                return False
+            continue
+        target = unquote(value)
+        if (
+            not re.fullmatch(r"/[\w./~-]*", target)
+            or "//" in target
+            or any(part in (".", "..") for part in target.split("/"))
+            or DENY_PATH.search(target)
+            or DANGEROUS.search(target)
+        ):
+            return False
+    return True
+
+
 def local(origin, url):
-    parsed = urlsplit(urljoin(origin + "/", url))
+    if re.search(
+        r"[\x00-\x20\x7f\\]|%(?:25|5c|2e|[01][0-9a-f]|7f)|%(?![0-9a-f]{2})",
+        url,
+        re.IGNORECASE,
+    ):
+        return False
+    try:
+        raw = urlsplit(url)
+        parsed = urlsplit(urljoin(origin + "/", url))
+    except ValueError:
+        return False
     return (
         parsed.scheme == "http"
         and "http://" + parsed.netloc == origin
         and parsed.hostname == "127.0.0.1"
-        and not re.search(r"[\x00-\x20\\]|%2f|%5c|%2e", url, re.I)
-        and not DENY_PATH.search(parsed.path)
+        and parsed.username is None
+        and not url.startswith("///")
+        and not (raw.scheme and not raw.netloc)
+        and not any(part in (".", "..") for part in raw.path.split("/"))
+        and not re.search(r"%2f", parsed.path + parsed.fragment, re.IGNORECASE)
+        and not DENY_PATH.search(unquote(parsed.path))
+        and _local_query(parsed)
     )
 
 
@@ -401,6 +453,59 @@ async def login_signature(form, plan, action):
     )
 
 
+async def _artisan_login(page, origin):
+    """An unambiguous, local POST login is a prerequisite for CLI provisioning."""
+    parsed = urlsplit(page.url)
+    if not local(origin, page.url) or parsed.query or parsed.fragment:
+        return
+    path = control_path(page.url)
+    if path != parsed.path:
+        return
+    text = await page.locator("body").inner_text(timeout=3500)
+    if CHALLENGE.search(text) or START.search(text):
+        return
+    matches = []
+    forms = page.locator("form:visible")
+    for n in range(await forms.count()):
+        form = forms.nth(n)
+        if (await form.get_attribute("method") or "").lower() != "post":
+            continue
+        if await form.locator("[formmethod],[formaction]").count():
+            continue
+        action = urljoin(page.url, await form.get_attribute("action") or page.url)
+        destination = control_path(action)
+        if (
+            not local(origin, action)
+            or destination != urlsplit(action).path
+            or urlsplit(action).query
+            or urlsplit(action).fragment
+        ):
+            continue
+        labels = await form.locator(
+            "button[type=submit]:visible,button:not([type]):visible,input[type=submit]:visible"
+        ).evaluate_all("els => els.map(b => b.innerText || b.value || '')")
+        if not root_sign_in(destination, labels):
+            continue
+        plan = strategy(
+            destination,
+            (await form.inner_text()) + " " + labels[0],
+            await form.evaluate(FORM_JS),
+            started=False,
+            created=True,
+            join=False,
+            root_login=path == "/",
+        )
+        if (
+            plan
+            and plan[0] == "login"
+            and sorted(x for _, x in plan[1])
+            in (["account", "password"], ["email", "password"])
+        ):
+            matches.append((path, destination))
+    if len(matches) == 1:
+        return matches[0]
+
+
 async def drive(page, origin, values, evidence, network):
     join = False
     started = False
@@ -468,6 +573,13 @@ async def drive(page, origin, values, evidence, network):
                         )
                     )
                     continue
+        artisan_form = (
+            network.get("artisan_form")
+            if not any(row["operation"] == "login" for row in evidence["steps"])
+            else None
+        )
+        if artisan_form and await _artisan_login(page, origin) != artisan_form:
+            return "unverified_destination"
         forms = page.locator("form:visible")
         eligible = []
         for n in range(await forms.count()):
@@ -533,6 +645,14 @@ async def drive(page, origin, values, evidence, network):
                 ):
                     plan = "language", []
             if plan:
+                if network.get("artisan_form") and (
+                    plan[0] != "login"
+                    or not artisan_form
+                    or action != origin + artisan_form[1]
+                    or (await form.get_attribute("method") or "").lower() != "post"
+                    or await form.locator("[formmethod],[formaction]").count()
+                ):
+                    continue
                 if plan[0] == "account" and not (
                     started
                     or join
@@ -770,7 +890,22 @@ def separate_public_account(member, anonymous):
             row["signals"].remove("account")
 
 
-async def verify(browser, source, origin, values, evidence):
+def landing_path(origin, url):
+    """Replay only the safe, observed post-login document, never its parameters."""
+    from .entrances import literal
+
+    if not local(origin, url):
+        return "/"
+    parts = urlsplit(url)
+    path = control_path(url)
+    if parts.query or parts.fragment or path != parts.path or AUTH_PATH.search(path):
+        return "/"
+    return literal(path, "admin") or "/"
+
+
+async def verify(browser, source, origin, values, evidence, *, landing="/"):
+    landing = landing_path(origin, origin + landing)
+    evidence["comparison_path"] = landing
     jar = BrowserSession.capture(await source.cookies()).records
     if not jar:
         return
@@ -787,7 +922,7 @@ async def verify(browser, source, origin, values, evidence):
             session = {"phase": "confirm", "member": actor == "member"}
             page = await connect(context, origin, evidence, session)
             res = await page.goto(
-                origin + "/", wait_until="domcontentloaded", timeout=14000
+                origin + landing, wait_until="domcontentloaded", timeout=14000
             )
             text = await read_page(page, 7000)
             await page.wait_for_timeout(850)
@@ -897,6 +1032,47 @@ async def prepare(sb, *, entry="/"):
                 )
                 page = await connect(context, sb.origin, evidence, network)
                 status = await drive(page, sb.origin, values, evidence, network)
+                role = "seed_admin" if seeded else "member"
+                if (
+                    status in {"unavailable", "unbound_step"}
+                    and not seeded
+                    and sb.info.get("php_initialization")
+                    and not sb.info.get("identity_cli")
+                    and all(
+                        row["operation"] == "find_registration"
+                        for row in evidence["steps"]
+                    )
+                    and (login := await _artisan_login(page, sb.origin))
+                ):
+                    from .artisan_identity import provision
+
+                    fixture = await asyncio.to_thread(provision, sb)
+                    if fixture:
+                        values = fixture
+                        role = sb.info["identity_artisan"]["actor"]
+                        evidence["method"] = "declared_artisan"
+                        await context.close()
+                        context = await browser.new_context(
+                            service_workers="block", accept_downloads=False
+                        )
+                        network = dict(
+                            phase="inspect",
+                            provisioned=True,
+                            prefer_email=True,
+                            entry=login[0],
+                            artisan_form=login,
+                        )
+                        page = await connect(context, sb.origin, evidence, network)
+                        status = await drive(page, sb.origin, values, evidence, network)
+                        if (
+                            status == "candidate"
+                            and sum(
+                                r["operation"] == "login" and r["completed"]
+                                for r in evidence["steps"]
+                            )
+                            != 1
+                        ):
+                            status = "login_unconfirmed"
                 if (
                     status in {"registration_disabled", "unavailable"}
                     and sb.info.get("identity_cli")
@@ -915,9 +1091,9 @@ async def prepare(sb, *, entry="/"):
                         status = await drive(page, sb.origin, values, evidence, network)
                 evidence["state"] = status
                 if status == "candidate":
-                    jar = await verify(browser, context, sb.origin, values, evidence)
+                    landing = landing_path(sb.origin, page.url)
+                    jar = await verify(browser, context, sb.origin, values, evidence, landing=landing)
                     if jar:
-                        role = "seed_admin" if seeded else "member"
                         sb.sessions[role] = jar
                         state = sb.info.setdefault(
                             "state", dict(framework="web", roles=[], paths=[])
@@ -930,6 +1106,16 @@ async def prepare(sb, *, entry="/"):
             finally:
                 await browser.close()
     except Exception as exc:
-        evidence.update(state="error", error=type(exc).__name__)
+        # Locate the failed adapter operation without recording request URLs or form values.
+        tb = exc.__traceback__
+        location = None
+        while tb:
+            if tb.tb_frame.f_code.co_filename == __file__:
+                location = {
+                    "operation": tb.tb_frame.f_code.co_name,
+                    "line": tb.tb_lineno,
+                }
+            tb = tb.tb_next
+        evidence.update(state="error", error=type(exc).__name__, location=location)
     if evidence["state"] not in ("verified", "unavailable"):
         sb.issues.append("首次运行状态未证实 " + evidence["state"])
