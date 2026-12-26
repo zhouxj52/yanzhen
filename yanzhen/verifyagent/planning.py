@@ -52,7 +52,7 @@ class ModelClient:
             raise ModelUnavailable("Model call budget exhausted")
         started = time.monotonic()
         entry = {"task":task, "provider":self.provider, "status":"started",'request_sent':False}
-        if task in {"assemble_environment", "restore_environment"}:
+        if task in {"assemble_environment", "restore_environment", "transfer_plan", "visibility_plan", "autonomous_business"}:
             from .schema import digest
             entry["input_digest"] = digest(data)
         reservation = None
@@ -90,12 +90,12 @@ class ModelClient:
             "For execution, once all required actions are done, stop with finished=true. Final probes are collected by the verifier. "
             "Produce concise public explanations, not private chain-of-thought. Schema: " + json.dumps(schema.model_json_schema(), ensure_ascii=False)
         )
-        if schema.__name__ == "PilotMove":
+        if schema.__name__ in {"PilotMove","PilotDecision"}:
             instructions = ("你正在操控隔离环境。依据当前观察和已执行记录选择下一步操作。"
                             "仅返回符合以下结构的单个 JSON 对象。purpose 说明本次具体动作和要观察的变化，"
                             "或说明停止所依据的具体证据或阻碍，不复述指令。"
                             + json.dumps(schema.model_json_schema(),ensure_ascii=False))
-        elif schema.__name__ in {"AssemblyChoice","Publication","RecoveryChoice","CommandPlan","Proposal", "Journey", "FixtureJourney", "Interpretation", "Blueprints", "Move", "Interaction", "CollectionPlan", "JourneyPlan", "Continuation"}:
+        elif schema.__name__ in {"TransferPlan","AssemblyChoice","Publication","RecoveryChoice","CommandPlan","Proposal", "Journey", "FixtureJourney", "Interpretation", "Blueprints", "Move", "Interaction", "CollectionPlan", "JourneyPlan", "Continuation"}:
             instructions = ("设计可执行的业务验收方案。只返回与给定 schema 匹配的单个 JSON 实例。"
                             "所有标识只选给定编号。无须的可选属性请省略。不判断通过或失败。"
                             + json.dumps(schema.model_json_schema(),ensure_ascii=False))
@@ -106,6 +106,19 @@ class ModelClient:
             elif self.provider == 'openjiuwen':
                 from .jiuwen import complete as jiuwen_complete
                 payload, usage = await jiuwen_complete(self, task, data, schema)
+            elif self.provider == "codex_sol":
+                from .codex_sol import generate, TransportError
+                entry["call_id"] = call_id
+                try:
+                    text, usage = await generate(instructions, task, data, schema, entry)
+                except TransportError as exc:
+                    raise ModelUnavailable(str(exc)) from exc
+                except Exception as exc:
+                    raise ModelUnavailable("Codex 调用未取得有效结果 " + type(exc).__name__) from exc
+                payload = json.loads(text)
+                from .schema import digest
+                from .security import Redactor
+                entry["answer_digest"] = digest(Redactor()(payload))
             elif self.provider == "openbmb_free":
                 from .openbmb import generate
                 if not model_config(self.provider)["enabled"]:
@@ -171,6 +184,8 @@ class ModelClient:
             candidate=payload
             self.last_candidate=payload
             result = schema.model_validate(payload)
+            if self.provider == "codex_sol":
+                entry["outcome"] = "completed"
             entry.update(status="completed", usage=usage)
             from .budget import finish
             finish(reservation,'completed',usage)

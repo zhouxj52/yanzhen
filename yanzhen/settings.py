@@ -25,6 +25,11 @@ def initialize() -> None:
 
 
 def model_config(provider: str = "qwen") -> dict:
+    if provider == "codex_sol":
+        from shutil import which
+        from .verifyagent.codex_sol import MODEL
+        return dict(enabled=os.getenv("YZ_ENABLE_MODEL") == "1" and os.getenv("YZ_OPENJIUWEN_MODEL_PROVIDER") == provider,
+                    base_url="stdio://codex", model=MODEL, key="", allow_no_key=bool(which("codex")))
     if provider == "openbmb_free":
         from .verifyagent.openbmb import ENDPOINT, MODEL
         return dict(enabled=os.getenv("YZ_ENABLE_MODEL", "0")=="1", base_url=ENDPOINT,

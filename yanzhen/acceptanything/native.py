@@ -141,7 +141,7 @@ def intake(location, kind, ref, directory, anonymous=False):
             and isinstance(package.get("scripts"), dict)
             and any(
                 str(folder / name) in files
-                for name in ("package-lock.json", "pnpm-lock.yaml")
+                for name in ("package-lock.json", "pnpm-lock.yaml", "yarn.lock")
             )
         ):
             try:
@@ -355,6 +355,8 @@ def build_issue(raw, code, resources):
 
     if resources.get("oom_kill_delta", 0) > 0:
         return "构建期间容器发生内存不足终止事件"
+    if re.search(rb"(?i)\b(?:getaddrinfo (?:EAI_AGAIN|ENOTFOUND)|temporary failure in name resolution)\b",raw):
+        return "隔离构建依赖外部域名解析，未能取得资源"
     if code in (137, 143):
         return "构建进程被信号终止，检查容器资源和日志"
     if code == 127:
@@ -420,11 +422,15 @@ def execute(project, runner, external=(), assets=None):
         from .assets import angular_bundle, member_build
 
         subdir = project.get("workdirs", {}).get(task, ".")
+        yarn = False
         if runner.startswith("npm-build") or runner in {"node-test","jest","vitest"}:
             manifest=source / subdir / "package.json"
             if manifest.is_file():
                 package=json.loads(manifest.read_bytes())
-                require(not str(package.get("packageManager","")).startswith("yarn@") and not (manifest.parent / "yarn.lock").exists(),"Yarn 依赖未还原，无法等价执行")
+                yarn = str(package.get("packageManager","")).startswith("yarn@") or (manifest.parent / "yarn.lock").is_file()
+                if yarn:
+                    from .classic_yarn import material
+                    material(manifest.parent,manifest.read_bytes())
         distributed = runner.startswith("npm-build") and member_build(source, subdir)
         angular = runner.startswith("npm-build") and bool(
             angular_bundle(source, subdir)
@@ -433,12 +439,16 @@ def execute(project, runner, external=(), assets=None):
         from .configuration import django_ci_flags
         flags=django_ci_flags(source/subdir,project["django_settings"]) if django else {}
         bind_db = django and not (direct and project.get("django_test_profile"))
-        with isolated_database(project,source/subdir,bind_db) as db, workspace(
+        php_profile = project.get("php_profile") if php else None
+        if php_profile:
+            from . import symfony_runtime
+            require(php_profile in symfony_runtime.options(source), "PHP 配置与快照不符")
+        with isolated_database(project,source/subdir,bind_db, **({"php_profile":php_profile} if php_profile else {})) as db, workspace(
             source,
             image,
             private_network=db["network"] if db else None,
             go_compile=runner == "go-test",
-            long_tests=django
+            long_tests=django or bool(php_profile) or runner=="go-test"
             or isinstance(node_suite, dict)
             or bool(nested and nested.get("workspace"))
             or runner.startswith("npm-build"),
@@ -466,6 +476,8 @@ def execute(project, runner, external=(), assets=None):
                 base,
                 container,
             )
+            if yarn:
+                docker(*common,"sh","-ec","cmp /deps/package.json package.json; cmp /deps/yarn.lock yarn.lock")
             if (
                 runner in {"pytest", "wheel"}
                 and (source / "pyproject.toml").exists()
@@ -481,6 +493,7 @@ def execute(project, runner, external=(), assets=None):
                     "SETUPTOOLS_SCM_PRETEND_VERSION=" + version,
                     *common[1:],
                 )
+            feature_env = []
             if direct and project.get("django_test_profile"):
                 from .configuration import django_test_profile
 
@@ -499,6 +512,11 @@ def execute(project, runner, external=(), assets=None):
                 from .configuration import django_storage
 
                 storage = django_storage(source / subdir, project["django_settings"])
+                from .native_features import features
+                feature_env = features(source, source / subdir, project["django_settings"], storage or {})
+                if feature_env:
+                    common = ("exec", *(part for row in feature_env
+                                       for part in ("-e", row["variable"] + "=" + row["value"])), *common[1:])
                 if storage:
                     common = (
                         "exec",
@@ -524,10 +542,8 @@ def execute(project, runner, external=(), assets=None):
             if runner == "go-test":
                 common = ("exec", "-e", "GOMEMLIMIT=1400MiB", *common[1:])
                 command = ["go", "test", "-p=1", "-json", "-mod=readonly", "./..."]
-                result = docker(
-                    *common, *command, timeout=600, capture=True, check=False
-                )
-                return go_report(result.stdout, result.returncode, command, image)
+                from .native_progress import go_execute
+                return go_execute(container, common, command, image)
             builds = {
                 "wheel": (
                     "python",
@@ -567,6 +583,8 @@ def execute(project, runner, external=(), assets=None):
                         command = build_command(source, subdir)
                         mount_modules(source, subdir, common, shared=angular)
                         prerequisites = prepare_members(source, subdir, container)
+                        from . import build_steps
+                        prerequisites.extend(build_steps.prepare(source,subdir,common))
                 from .runtime_observation import memory_events, compare
 
                 before = memory_events(container)
@@ -577,7 +595,7 @@ def execute(project, runner, external=(), assets=None):
                     '"$@" >/tmp/build.out 2>&1',
                     "build",
                     *command,
-                    timeout=220 if name == "npm-build" else 90,
+                    timeout=345 if name == "npm-build" else 90,
                     check=False,
                 )
                 resources = compare(before, memory_events(container))
@@ -657,6 +675,9 @@ def execute(project, runner, external=(), assets=None):
                 )
                 for c in catalogs
             ]
+            if django:
+                for profile in feature_env:
+                    preparation.append(dict(command=["ci","feature"],exit_code=0,record=profile))
             if static:
                 from ..verifyagent.schema import digest
                 preparation.append(dict(command=["static","restore"],exit_code=0,record=dict(count=len(static),manifest=digest(static))))
@@ -666,10 +687,13 @@ def execute(project, runner, external=(), assets=None):
             events = b"{}"
             summary_tail = b""
             if direct:
+                from .environments import django_command
+                require(django_command(source, source / subdir) == project["django_command"],
+                        "Django 测试声明已改变")
                 common = (
                     "exec",
                     "-e",
-                    "PYTHONPATH=/runner:/tmp/project:/tmp/project/src",
+                    "PYTHONPATH=/runner:" + base + ":" + base + "/src:/tmp/project:/tmp/project/src",
                     *common[1:],
                 )
                 command = (
@@ -681,8 +705,26 @@ def execute(project, runner, external=(), assets=None):
                     "--verbosity=0",
                 )
             elif php:
+                binary = "phpunit"
+                if php_profile:
+                    import secrets
+                    values = symfony_runtime.environment(
+                        php_profile, db["secret"] if db else secrets.token_hex(20), native=True)
+                    # The test bootstrap may launch the framework in a second
+                    # PHP interpreter. Both use the same bounded scratch ini.
+                    values["PHP_INI_SCAN_DIR"] = ":/tmp/yz-php"
+                    common = ("exec", *(v for key,value in values.items() for v in ("-e",key+"="+value)),
+                              *common[1:])
+                    setup = ("mkdir -p /tmp/yz-php; echo memory_limit=768M > /tmp/yz-php/runner.ini; "
+                             + symfony_runtime.install(dev=True) + symfony_runtime.MIGRATE)
+                    process = docker(*common, "sh", "-ec", setup, "runner","","public","vendor",
+                                     check=False, capture=True, timeout=240)
+                    require(process.returncode == 0, "PHPUnit 隔离加载器或迁移准备失败")
+                    preparation.append(dict(command=["php","bin/console","doctrine:migrations:migrate"],
+                                            exit_code=process.returncode))
+                    binary = "vendor/bin/phpunit"
                 command = (
-                    "phpunit",
+                    binary,
                     "--do-not-cache-result",
                     "--configuration",
                     project["php_suites"][runner],
@@ -971,7 +1013,7 @@ def execute(project, runner, external=(), assets=None):
                 proc = run_suite(
                     *common,
                     *command,
-                    timeout=720 if django else 275 if php or runner == "vitest" else 90,
+                    timeout=720 if django else 545 if php_profile else 275 if php or runner == "vitest" else 90,
                     check=False,
                 )
             xml = docker(
@@ -1085,7 +1127,9 @@ def go_report(raw, code, command, image):
     fingerprints = {}
     valid = True
     redact = Redactor()
-    for line in raw.splitlines():
+    output_hash=hashlib.sha256()
+    for line in (raw.splitlines(keepends=True) if isinstance(raw,bytes) else raw):
+        output_hash.update(line)
         try:
             row = json.loads(line)
             action = row["Action"]
@@ -1285,7 +1329,7 @@ def go_report(raw, code, command, image):
         exit_code=code,
         command=command,
         image=image,
-        output_sha256=hashlib.sha256(raw).hexdigest(),
+        output_sha256=output_hash.hexdigest(),
     )
 
 

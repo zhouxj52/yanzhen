@@ -108,7 +108,15 @@ def missing(root, observations, *, runtime=True):
     if (folder / "uv.lock").is_file() and not declaration.hashes:
         return []
     choices = {}
-    for row in observations:
+    key = hashlib.sha256(manifest).hexdigest()
+    profile = "runtime" if runtime else "full"
+    # A high-level attempt can repeat the error without its dependency identity.
+    # Do not use that duplicate to offer a different lock or a different profile.
+    bound = [row for row in observations if row.get("source") == "blocked"
+             and row.get("stack") == "django" and "requirement_sha256" in row]
+    for row in bound or observations:
+        if bound and (row["requirement_sha256"] != key or row.get("profile") != profile):
+            continue
         match = re.fullmatch(
             r"(?:框架构建未完成 )?缺少可安装发行包 ([A-Za-z0-9][\w.-]*==[0-9][\w.+-]*)",
             row.get("reason", ""),
@@ -135,7 +143,7 @@ def missing(root, observations, *, runtime=True):
                 **proof,
                 **({"profile": "full"} if not runtime else {}),
                 "requirement": pin,
-                "manifest": hashlib.sha256(manifest).hexdigest(),
+                "manifest": key,
             }
     return list(choices.values())
 

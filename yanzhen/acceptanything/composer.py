@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import io
+import os
 import json
 import re
 import shutil
@@ -106,7 +107,7 @@ def _cooldown(policy):
     )
 
 
-def inspect(root):
+def inspect(root, *, framework=False, development=False):
     spec = json.loads((root / "composer.json").read_bytes(), object_pairs_hook=unique)
     lock = json.loads((root / "composer.lock").read_bytes(), object_pairs_hook=unique)
     require(
@@ -118,13 +119,16 @@ def inspect(root):
     )
     cfg = spec.get("config", {})
     require(isinstance(cfg, dict), "Composer 配置必须是对象")
-    require(
-        not any(
-            isinstance(pkg, dict) and pkg.get("type") == "composer-plugin"
-            for pkg in lock["packages"]
-        ),
-        "Composer 运行时包含安装插件，隔离还原不执行项目插件",
-    )
+    changed = lock.get("packages-dev", []) if development else []
+    require(isinstance(changed, list), "无效的开发依赖")
+    distributions = lock["packages"] + changed
+    for pkg in distributions:
+        if isinstance(pkg, dict) and pkg.get("type") == "composer-plugin":
+            name = pkg.get("name", "")
+            require(framework and name in ("symfony/runtime", "symfony/flex")
+                    and pkg.get("source", {}).get("url") == "https://github.com/" + name + ".git"
+                    and str(pkg.get("dist", {}).get("url","")).startswith("https://api.github.com/repos/" + name + "/zipball/"),
+                    "Composer 运行时包含安装插件，隔离还原不执行项目插件")
     if "policy" in cfg:
         _cooldown(cfg["policy"])
     if "platform" in cfg or "platform-overrides" in lock:
@@ -133,7 +137,7 @@ def inspect(root):
             isinstance(profile, dict)
             and set(profile) == {"php"}
             and isinstance(profile.get("php"), str)
-            and re.fullmatch(r"8\.[0-9]\.[0-9]{1,3}", profile["php"])
+            and re.fullmatch(r"8\.[0-9](?:\.[0-9]{1,3})?", profile["php"])
             and profile == lock.get("platform-overrides"),
             "Composer PHP 平台版本与锁不符或含扩展模拟",
         )
@@ -175,6 +179,20 @@ def inspect(root):
     repos = spec.get("repositories", [])
     if isinstance(repos, dict):
         repos = list(repos.values())
+    if framework and isinstance(repos,list):
+        # An empty, in-project archive directory does not supply a single distribution.
+        filtered = []
+        for repo in repos:
+            if isinstance(repo,dict) and repo.get("type") == "artifact":
+                folder = repo.get("url","")
+                require(set(repo) == {"type","url"} and re.fullmatch(r"[a-zA-Z][A-Za-z0-9_/-]*",folder)
+                        and (root/folder).resolve().is_relative_to(root.resolve())
+                        and (not (root/folder).exists() or (root/folder).is_dir())
+                        and not any(i.name != ".gitkeep" or not i.is_file() or i.is_symlink()
+                                    for i in (root/folder).glob("*")), "存在本地 Composer 发行包")
+            else:
+                filtered.append(repo)
+        repos = filtered
     require(
         isinstance(repos, list)
         and all(
@@ -186,13 +204,18 @@ def inspect(root):
         "不支持的 Composer 仓库类型",
     )
     packages = {}
-    for p in lock["packages"]:
+    kinds = {"library","metapackage"}
+    if framework:
+        kinds.update({"symfony-bundle","symfony-bridge","package","composer-plugin"})
+        if development:
+            kinds.update({"application","phpstan-extension"})
+    for p in distributions:
         name = p.get("name", "")
         require(
             re.fullmatch(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*", name)
             and name not in packages
             and not p.get("target-dir")
-            and p.get("type", "library") in {"library", "metapackage"},
+            and p.get("type", "library") in kinds,
             "Composer 仅支持固定的普通库",
         )
         if p.get("type") == "metapackage":
@@ -234,12 +257,45 @@ def validate_archive(data, ref, shasum=None):
         require(len(prefix) == 1 and z.testzip() is None, "发行包目录或校验不一致")
 
 
+def read_cache(folder, key, ref, shasum):
+    """An immutable content address and the original commit must both agree."""
+    index=folder/(key+".sha256")
+    try:
+        if not index.is_file() or index.is_symlink():return None
+        fingerprint=index.read_text(encoding="ascii").strip()
+        if not re.fullmatch("[0-9a-f]{64}",fingerprint):return None
+        path=folder/(fingerprint+".zip")
+        if path.is_symlink() or not path.is_file():return None
+        raw=path.read_bytes()
+        if hashlib.sha256(raw).hexdigest()!=fingerprint:return None
+        validate_archive(raw,ref,shasum)
+        return raw
+    except (OSError,ValueError,zipfile.BadZipFile):
+        return None
+
+
+def store_cache(folder,key,data):
+    fingerprint=hashlib.sha256(data).hexdigest()
+    try:
+        folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+        for name,raw in [(fingerprint+".zip",data),(key+".sha256",fingerprint.encode("ascii"))]:
+            with tempfile.NamedTemporaryFile(dir=folder,delete=False) as f:
+                f.write(raw)
+            try:os.replace(f.name,folder/name)
+            finally:Path(f.name).unlink(missing_ok=True)
+    except OSError:
+        pass  # a read-only cache never invalidates a verified fresh fetch
+
+
 def obtain_files(directory, packages):
+    cache=ROOT/".cache"/"runner-packages"/"composer"
     def download(item):
         name, dist = item
         key, url, ref, shasum = dist
-        data = None
-        for attempt in range(3):
+        token=hashlib.sha256(json.dumps([url,ref,shasum]).encode()).hexdigest()
+        data=read_cache(cache,token,ref,shasum)
+        cached=data is not None
+        for attempt in range(0 if cached else 3):
             try:
                 with httpx.Client(
                     timeout=45, trust_env=False, follow_redirects=False
@@ -258,7 +314,9 @@ def obtain_files(directory, packages):
                     ) from None
                 time.sleep(0.35 * (attempt + 1))
         try:
-            validate_archive(data, ref, shasum)
+            if not cached:
+                validate_archive(data, ref, shasum)
+                store_cache(cache,token,data)
         except zipfile.BadZipFile:
             raise ValueError("Composer 发行包损坏 " + name) from None
         # Composer file cache keys are URL hashes, not trust anchors.
@@ -317,7 +375,7 @@ def runtimes(root):
     ]
 
 
-def replay(root, record, *, runtime=None):
+def replay(root, record, *, runtime=None, framework=False, development=False):
     from .runtime import diagnostic
     from .sandbox import local, obtain
 
@@ -327,11 +385,11 @@ def replay(root, record, *, runtime=None):
         state="blocked",
         scripts=False,
         plugins=False,
-        dev=False,
+        dev=development,
     )
     record.append(event)
     try:
-        vendor, series, packages = inspect(root)
+        vendor, series, packages = inspect(root, framework=framework, development=development)
     except (KeyError, AttributeError, TypeError) as e:
         raise ValueError("Composer 声明结构无效") from e
     if runtime is not None:
@@ -342,6 +400,7 @@ def replay(root, record, *, runtime=None):
         for f in ("composer.json", "composer.lock")
     }
     event.update(vendor=vendor, series=series, inputs=inputs, count=len(packages))
+    event["runtime_check"]="check-platform-reqs --no-dev"
     profile = json.loads((root / "composer.lock").read_bytes()).get(
         "platform-overrides"
     )
@@ -361,6 +420,29 @@ def replay(root, record, *, runtime=None):
 COPY --chown=65534:65534 cache/ /opt/replay/
 RUN --network=none php /usr/bin/composer --no-plugins --no-scripts install --no-progress --no-dev --no-interaction --no-autoloader --prefer-dist && php /usr/bin/composer --no-plugins --no-scripts check-platform-reqs --no-dev && rm -rf /opt/replay/files
 """
+    if framework:
+        require(runtime is None and vendor == "vendor", "依赖安装方式不匹配")
+        recipe = recipe.replace('"php$SERIES-exif"', '"php$SERIES-exif" "php$SERIES-xsl"')
+        if development:
+            # The base interpreter contains ICU data for English only. Resolve
+            # further system extensions only from the project's declared CI.
+            recipe = recipe.replace(" --no-dev", "")
+            extra=["icu-data-full"]
+            sources=[]
+            for yml in sorted((root/".github/workflows").glob("*.y*ml")):
+                if yml.is_symlink() or not yml.is_file():continue
+                for line in yml.read_text(errors="replace").splitlines():
+                    if found:=re.fullmatch(r"\s*extensions:\s*([\w,-]+(?:\s+[\w,-]+)*)\s*",line):
+                        names=[x.strip() for x in found[1].split(",")]
+                        if "ldap" in names:
+                            extra.append("php$SERIES-ldap")
+                            sources.append(dict(path=yml.relative_to(root).as_posix(),
+                                                sha256=hashlib.sha256(yml.read_bytes()).hexdigest()))
+            extra=sorted(set(extra))
+            recipe=recipe.replace('"php$SERIES-exif"', '"php$SERIES-exif" '+" ".join('"'+v+'"' for v in extra))
+            event.update(native_packages=extra,ci_extensions=sources)
+            event["runtime_check"] = "check-platform-reqs"
+        event["framework"] = "symfony"
     event.update(base=base, recipe=hashlib.sha256(recipe.encode()).hexdigest())
     with tempfile.TemporaryDirectory() as directory:
         dst = Path(directory)

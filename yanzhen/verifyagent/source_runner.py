@@ -117,7 +117,7 @@ def workspace(source, image, *, compile_tools=False, pytest_events=None, go_comp
                 raise ValueError("自测仅允许内部专用网络")
             network = "--network=" + private_network
         # An idle runner expires on its own, including after an abrupt host exit.
-        if long_tests and pytest_events:
+        if long_tests and (pytest_events or go_compile):
             lifetime = ["/bin/sh", image, "-c",
                 'last=0; idle=0; while test "$idle" -lt 900; do sleep 15; '
                 'n=$(test -f /tmp/yz-progress && test ! -L /tmp/yz-progress && head -c 20 /tmp/yz-progress); '
@@ -127,7 +127,9 @@ def workspace(source, image, *, compile_tools=False, pytest_events=None, go_comp
         docker("run", "--rm", "-d", "--name", name, network, *limits, *extras,
                "--mount", f"type=bind,source={source.resolve()},target=/source,readonly",
                "--entrypoint", *lifetime)
-        docker("exec", name, "cp", "-R", "/source", "/tmp/project")
+        # A bind mount backed by a VM or remote volume can need substantially
+        # longer than Docker metadata commands even before collection starts.
+        docker("exec", name, "cp", "-R", "/source", "/tmp/project", timeout=180 if compile_tools else 75)
         yield name
 
 

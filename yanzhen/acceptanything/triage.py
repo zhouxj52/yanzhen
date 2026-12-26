@@ -78,7 +78,7 @@ def inventory(sb):
         facts.get("manager", "").startswith("yarn@")
         or "yarn.lock" in facts["manifests"]
     ):
-        facts["constraint"] = "没有可复现的 Yarn 离线安装器，禁止改用 npm 代替"
+        facts["constraint"] = "需核对 Yarn 版本及锁文件。仅支持可验证的 Classic 离线依赖，不自动切换包管理器"
     return facts
 
 

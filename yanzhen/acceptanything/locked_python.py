@@ -140,7 +140,7 @@ def resolve(lock, manifest, python, arch):
     return pins, list(downloads.values())
 
 
-def extend(files, root, python, arch, record):
+def extend(files, root, python, arch, record, *, build_tools=()):
     """Pin declared dependencies only. A verified sdist is built as an unprivileged offline user."""
     lock = (root / "uv.lock").read_bytes()
     pins, artifacts = resolve(lock, files["requirements.txt"], python, arch)
@@ -148,6 +148,14 @@ def extend(files, root, python, arch, record):
     files["constraints.txt"] = ("\n".join(lines) + "\n").encode()
     recipe = files["Dockerfile"].decode()
     base = recipe.splitlines()[0]
+    from .build_profiles import TOOLS
+
+    require(all(v in TOOLS for v in build_tools), "不支持的额外构建工具")
+    install = "RUN python -m pip install --only-binary=:all: 'setuptools<81' wheel"
+    if build_tools:
+        require(any(r["source"] for r in artifacts), "未声明源码分发")
+        install = ("RUN python -m pip install --only-binary=:all: setuptools==80.9.0 wheel==0.45.1 "
+                   + " ".join(TOOLS[v] for v in build_tools))
     stage = []
     copy = ["COPY constraints.txt ./"]
     for row in artifacts:
@@ -157,7 +165,7 @@ def extend(files, root, python, arch, record):
             if not stage:
                 stage = [
                     base + " AS wheels",
-                    "RUN python -m pip install --only-binary=:all: 'setuptools<81' wheel",
+                    install,
                     "ENV HOME=/tmp",
                     "USER 65534:65534",
                 ]
@@ -201,6 +209,7 @@ def extend(files, root, python, arch, record):
         dict(
             stack="django",
             source="uv-direct",
+            build_tools=list(build_tools),
             python=python,
             architecture=arch,
             pins=pins,

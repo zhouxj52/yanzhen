@@ -406,6 +406,81 @@ def blocked_prefix(actual, intended, traces, result, coverage, decision):
     return True
 
 
+def verify_sol_calls(s):
+    """Reconcile Codex with local dispatch records, never infer success from tokens."""
+    seen = set()
+    batches = [(s.get("model") or {}, s.get("design_review", []))]
+    for key in ("adaptive", "pilot", "scenario_execution"):
+        j = s.get(key) or {}
+        batches.append((j.get("usage") or {}, j.get("receipts", [])))
+    for j in s.get("live_decisions",[]):
+        batches.append((j.get("usage") or {}, j.get("receipts",[])))
+    for usage, records in batches:
+        for c in usage.get("calls", []):
+            leaf = c.get("underlying_call") or {}
+            runtime = c.get("runtime") or {}
+            if "codex_sol" not in {runtime.get("model_provider"), leaf.get("provider")} and not (
+                leaf.get("profile") == "codex-stdio-text/1" or leaf.get("model") == "gpt-6.2-sol"
+            ):
+                continue
+            if not leaf:
+                check(c.get("status") == "error" and not c.get("request_sent"), "缺少底层模型调用")
+                continue
+            check(runtime.get("model_provider") == leaf.get("provider") == "codex_sol"
+                  and c.get("provider") == runtime.get("framework") == "openjiuwen"
+                  and runtime["native_tools"] == [] and leaf["task"] == c["task"]
+                  and leaf.get("requested_model") == "gpt-6.2-sol"
+                  and re.fullmatch(r"[a-f0-9]{32}", leaf["call_id"])
+                  and leaf["call_record"] == leaf["call_id"] + ".json",
+                  "模型来源不匹配")
+            matched = [v for v in records if v["metadata"] == leaf]
+            check(len(matched) == 1, "模型记录缺失或重复")
+            outcome = leaf.get("outcome")
+            sent = leaf.get("request_sent")
+            check(type(sent) is bool and (
+                (not sent and outcome == "not_sent" and not leaf.get("request_id"))
+                or (sent and outcome in {"completed", "unknown", "rejected"})),
+                "模型调用状态不一致")
+            connections=leaf.get("connections",[])
+            if connections:
+                check([x["attempt"] for x in connections]==list(range(1,len(connections)+1))
+                      and all(type(x["elapsed_ms"]) is int and x["elapsed_ms"]>=0
+                              and type(x["dispatched"]) is bool for x in connections)
+                      and all(not x["dispatched"] and x.get("error") for x in connections[:-1])
+                      and connections[-1]["dispatched"] is sent, "不允许重发已派发但未取得终态的请求")
+            if leaf.get("early_turn_id") and leaf.get("request_id"):
+                check(leaf["early_turn_id"]==leaf["request_id"] and leaf["early_notifications"]>0,
+                      "确认前收到的通知与模型请求编号不一致")
+            if sent:
+                check(leaf["profile"] == "codex-stdio-text/1"
+                      and leaf["tools"] == [] and leaf["ephemeral"] is True
+                      and leaf["auth"] == "chatgpt" and leaf["effort"] == "medium"
+                      and leaf["inference_provider"] == "openai"
+                      and leaf["model"] == leaf["requested_model"]
+                      and re.fullmatch("[0-9a-f]{64}",leaf["prompt_digest"]),
+                      "模型参数与授权不符")
+            for key in ("call_id", "thread_id", "request_id", "response_id"):
+                value = leaf.get(key)
+                if value:
+                    check(isinstance(value, str) and (key, value) not in seen, "重复使用单次模型回执")
+                    seen.add((key, value))
+            if outcome == "completed":
+                check(leaf["status"] == "completed" and leaf["turn_status"] == "completed"
+                      and all(leaf.get(key) for key in ("thread_id","request_id","response_id"))
+                      and matched[0].get("source") == "model_candidate"
+                      and digest(matched[0]["unvalidated_model_candidate"]) == leaf["answer_digest"],
+                      "模型候选与终态不符")
+                if c["status"] == "completed":
+                    check(c["usage"] == leaf["usage"] and
+                          [(x["node"], x["state"]) for x in runtime["nodes"]] ==
+                          [(node,state) for node in ("request","model_planning","schema_validation","return")
+                           for state in ("started","completed")], "工作流节点缺失或用量不符")
+            else:
+                check(leaf["status"] == c["status"] == "error"
+                      and (outcome != "unknown" or leaf.get("turn_status") not in ("completed","failed","interrupted")),
+                      "调用异常不能计为已完成")
+
+
 def model_choice(calls, records, task, n, value):
     check(type(n) is int and 0 < n <= len(calls), "缺少模型选择")
     c = calls[n - 1]
@@ -2174,6 +2249,129 @@ def artisan_role(env):
     return actor
 
 
+def console_member(env):
+    row=env["identity_console"]
+    db=env["php_initialization"]
+    args=row["arguments"]
+    check(db["profile"]["kind"]=="doctrine_migrate" and db["state"]=="service_responded" and
+          db["profile"]["mode"]=="isolated_new_database" and env["environment"]=="isolated" and
+          row["state"]=="created" and row["actor"]=="member" and type(row["exit_code"]) is int and row["exit_code"]==0 and
+          row["kind"]=="console_list_v1" and
+          re.fullmatch(r"(?:(?:[a-z][a-z0-9_-]*):)*(?:(?:create|add)[-:]user|users?:(?:create|add))",row["command"],re.ASCII)
+          and args in (["email","password"],["username","email","password"],["username","email","role","password"])
+          and row["default_role"]==("ROLE_USER" if "role" in args else None)
+          and all(re.fullmatch("[0-9a-f]{64}",row[k]) for k in ("source_sha256","declaration_sha256","container"))
+          and [v["container"] for v in env["services"] if v["name"]=="application" and v.get("source_readonly")]==[row["container"]],
+          "控制台创建用户与隔离服务不匹配")
+    return row["actor"]
+
+
+def verify_delivery(env):
+    receipt=env.get("static_delivery")
+    if not receipt:return
+    check(receipt.get("state") in ("unbound","matched","staged","unconfirmed"),"静态资源状态异常")
+    if receipt["state"]=="unbound":
+        check(receipt["error"] and not receipt.get("files"),"未绑定资源有交付记录")
+        return
+    prefix=receipt["prefix"]
+    check(re.fullmatch(r"/(?:[\w-]+/)*(?:static|assets)/",prefix)
+          and re.fullmatch("[0-9a-f]{64}",receipt["settings_sha256"]),"静态资源入口依据不明")
+    material={}
+    for build in env["static_builds"]:
+        if build.get("state")!="ready" or not build.get("vite"):continue
+        dest=build["output"]
+        check(dest==build["vite"]["destination"] and re.fullmatch(r"[\w-]+(?:/[\w-]+)*",dest)
+              and dest.split("/").count("static")==1 and build["exit_code"]==0
+              and re.fullmatch(r"[0-9a-f]{64}",build["vite"]["sha256"]) and build["phase"]=="delivered",
+              "资源交付目录或构建退出码不符")
+        for item in build["files"]:
+            path=item["path"]
+            check(path not in material and path.startswith(dest+"/") and ".." not in path.split("/")
+                  and type(item["size"]) is int and item["size"]>=0 and re.fullmatch("[0-9a-f]{64}",item["sha256"]),
+                  "构建清单条目无效")
+            material[path]=item
+    links={}
+    for x in receipt["files"]:
+        src=x["source"]
+        if x.get("origin")=="django-static":
+            app=x["app"]
+            base=(x["module"].rstrip("/")+"/" if x["module"]!="." else "")+app.split(".apps.")[0].replace(".","/")+"/static/"
+            check(re.fullmatch(r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*",app) and ".." not in src.split("/") and
+                  not src.startswith("/") and src.startswith(base) and src not in material and x["entry"] is False
+                  and src.lower().endswith((".ttf",".otf",".woff",".woff2")) and
+                  type(x["size"]) is int and x["size"]>0 and re.fullmatch(r"[0-9a-f]{64}",x["sha256"]),
+                  "字体文件未绑定到声明的应用")
+            material[src]=x
+            url=prefix+src[len(base):]
+        else:
+            parts=src.split("/")
+            url=prefix+"/".join(parts[parts.index("static")+1:])
+        check(url==x["url"] and re.fullmatch(r"(?:/[a-zA-Z0-9_@-][a-zA-Z0-9_@.-]*)+",url)
+              and url not in links and type(x["entry"]) is bool and
+              material[src]["sha256"]==x["sha256"] and material[src]["size"]==x["size"],
+              "网关资源路径或文件与构建记录不符")
+        links[url]=x
+    check(links,"没有可用静态文件")
+    if receipt["state"]!="matched":return
+    probes=receipt["observations"]
+    check(any(v.get("staticfiles") and v["source_readonly"] and v["name"]=="application" for v in env["services"]) and
+          re.fullmatch(r"[0-9a-f]{64}",receipt["document_sha256"]) and receipt["page"]==env["readiness_history"][-1].get("landing",{}).get("path","/")
+          and probes and len({o["url"] for o in probes})==len(probes) and
+          all(o["status"]==200 and o["sha256"]==links[o["url"]]["sha256"] and o["size"]==links[o["url"]]["size"] for o in probes)
+          and any(o["url"].endswith((".js",".mjs")) and o["mime"] in ("application/javascript","text/javascript")
+                  and (links[o["url"]]["entry"] or not any(v["entry"] for v in links.values())) for o in probes),
+          "没有可核对的页面入口脚本")
+
+
+def verify_wheels(row,action,prior,installed,app):
+    selected=action["requirement"]
+    failure="缺少可安装发行包 "+selected
+    check(any(f["source"]=="blocked" and f.get("reason")==failure and f.get("requirement_sha256")==action["manifest"]
+        and f.get("profile")==action["profile"] and any(
+           obs.get("failure")==failure and obs.get("failed_build")==f["manifest"]
+           and obs.get("diagnostic_sha256")==f["diagnostic_sha256"] and obs.get("manifest")==action["manifest"]
+           and obs.get("profile")==action["profile"] for obs in row["observed"]["dependency_failures"])
+        for f in prior),"未从可比的原始失败开始源码包构建")
+    resolved=None
+    pending=selected
+    seen={}
+    pins=[]
+    finished=False
+    for rec in installed:
+        if rec.get("stack")!="django" or finished:continue
+        origin=rec.get("source")
+        if origin=="resolution":
+            check(rec["profile"]==action["profile"] and rec["manifest_sha256"]==action["manifest"],"更改构建依赖范围")
+            if resolved:check(rec==resolved,"重试时依赖声明变化")
+            resolved=rec
+            pins=[]
+        if origin=="pypi-sdist":
+            pin=rec["pin"]
+            check(resolved and re.fullmatch(r"[\w.+-]+==[\w.+-]+",pin) and pin not in pins
+                  and rec["network"]=="none during build" and re.fullmatch(r"[a-f0-9]{64}",rec["sha256"])
+                  and (not rec["allowed_hashes"] or "sha256:"+rec["sha256"] in rec["allowed_hashes"]),
+                  "源码包固定版本、校验值或离线构建约束不匹配")
+            if pin==selected:
+                check(rec["allowed_hashes"]==action["allowed_hashes"],"选择的源码包与锁摘要不同")
+            if pin in seen:
+                check(seen[pin]==rec,"重复构建时源码包不一致")
+            else:
+                check(pin==pending,"新增源码包不对应已观察到的缺失依赖")
+                seen[pin]=rec
+            pins.append(pin)
+        if origin in {"blocked","built","cached"}:
+            check(pins and pins==list(seen) and pending in pins,"未核对每次依赖构建")
+            if origin=="blocked":
+                check(rec.get("profile")==action["profile"] and rec.get("requirement_sha256")==action["manifest"]
+                      and rec["reason"].startswith("缺少可安装发行包 "),"中间构建失败不匹配")
+                pending=rec["reason"].split(" ")[-1]
+                check(pending not in pins,"重复构建相同依赖")
+            else:
+                check(rec["image"]==app["image"],"应用与构建镜像不符")
+                finished=True
+    check(finished,"未能复核最终服务镜像")
+
+
 def verify_onboarding(p):
     environment = p.get("automation", {}).get("environment") or {}
     setup = environment.get("onboarding", {})
@@ -2181,9 +2379,11 @@ def verify_onboarding(p):
         return
     method = setup.get("method", "form")
     actor = "seed_admin" if method == "declared_seed" else "member"
-    check(method in ("declared_seed", "declared_cli", "declared_artisan", "form"), "未识别的身份准备方式")
+    check(method in ("declared_seed", "declared_cli", "declared_artisan", "declared_console", "form"), "未识别的身份准备方式")
     if method == "declared_artisan":
         actor = artisan_role(environment)
+    elif method == "declared_console":
+        actor = console_member(environment)
     if method == "declared_seed":
         check(
             environment["identity_seed"]["bindings"]
@@ -2414,10 +2614,32 @@ def verify_pilot(s, p):
     )
     if any("decisions" in b for b in j["batches"]):
         offset = 0
+        unresolved=set()
         for batch in j["batches"]:
             length = batch["decisions"]
             check(type(length) is int and length >= 0, "探索批次长度不符")
             window = j["steps"][offset : offset + length]
+            if "decision_version" in policy:
+                check(not unresolved.intersection(batch["goals"]), "模型请求未确认便重新派发目标")
+                if batch["stop"]=="model_unknown":
+                    last=calls[offset+length-1] if length else {}
+                    check((last.get("underlying_call") or last).get("outcome")=="unknown",
+                          "无法核对探索中断的调用状态")
+                    unresolved.update(batch["goals"])
+                history=j["steps"][:offset]
+                hints=[]
+                identities=set()
+                for previous in reversed(history):
+                    detail=previous.get("stop_detail")
+                    if not detail or detail["category"]=="observed":continue
+                    key=(previous["actor"], previous["before"].get("path",""), detail["category"])
+                    if key in identities:continue
+                    identities.add(key)
+                    hints.append(dict(call=previous["call"],actor=key[0],path=key[1],category=key[2],
+                                      missing=detail["required"]))
+                    if len(hints)==6:break
+                check(all("earlier_obstacles" not in step or hints==step["earlier_obstacles"] for step in window),
+                      "历史障碍与已有观测不符")
             offset += length
             used = [row for row in window if row["status"] == "executed"]
             touched = {
@@ -2497,6 +2719,27 @@ def verify_pilot(s, p):
                 == r["move"],
                 "探索选择与回执不一致",
             )
+        if "decision_version" in policy:
+            check(policy["decision_version"]==2 and call["input_digest"]==r["input_digest"]
+                  and (not leaf or leaf["input_digest"]==call["input_digest"]), "模型没有看见所报的探索现场")
+            check(("stop_detail" in r)==(r["status"]=="stop"),"停止记录与模型选择不符")
+            if r["status"]=="stop":
+                move=r["move"]
+                numbers=move["alternatives"]
+                check(type(move["goal"]) is int and 0<=move["goal"]<=len(r["batch"])
+                      and move["evidence"].strip() and move["purpose"].strip()
+                      and (not move["goal"] or move["state"]!="observed" or
+                           str(move["goal"]) in r["progress"]["business_attempts"])
+                      and move["state"] in {"observed","missing_basis","missing_identity","missing_data","missing_entry",
+                      "environment","external","no_progress"} and len(numbers)==len(set(numbers)) and
+                      (bool(r["progress"]["business_attempts"]) if move["state"]=="observed" else bool(move["next_requirement"].strip())),
+                      "停止与业务证据不符")
+                expected=dict(category=move["state"],observation=move["evidence"],required=move["next_requirement"],
+                              alternatives=[numbered(r["choices"],i) for i in numbers],offered=len(r["choices"]),
+                              first=not any(r["progress"][k] for k in ("preparation_steps","business_attempts","last_obstacle")))
+                check(expected==r["stop_detail"],"停止依据或候选路径已变化")
+            elif r["status"]=="executed":
+                check(r["move"]["state"]=="continue","停止后仍有操作")
         if r["status"] == "stop":
             check(r["move"]["choice"] == 0, "未经选择停止")
         if r["status"] != "executed":
@@ -2933,6 +3176,140 @@ def verify_go_deployment(env, plan):
     verify_bun_assets(env, plan["bun_assets"])
 
 
+def verify_recovery_trial(env, row, action):
+    kind=action["kind"]
+    services=env.get("services",[])
+    trial=row.get("trial")
+    if kind=="declared_seed":
+        check(row["observed"]["snapshot"]==env["snapshot"] and
+              re.fullmatch(r"(?:create|seed|populate|initialize|init|load|setup)_(?:default_)?(?:roles|groups|categories|defaults|reference_data|initial_data|currencies|units|languages|countries|lookups|statuses|types)",action["command"])
+              and action["implementation"].endswith("/management/commands/"+action["command"]+".py")
+              and action["source"].endswith(".sh") and positive_id(action["line"])
+              and all(re.fullmatch("[a-f0-9]{64}",action[k]) for k in ("source_sha256","implementation_sha256")),
+              "初始化任务缺少部署脚本或唯一实现")
+        if row["state"]=="blocked":
+            check(row.get("error") or row["result"]["exit_code"]!=0,"初始化失败记录不明确")
+            return
+        before=row["before_collection"]
+        if row["state"]=="present":
+            check(not row.get("result") and positive_id(before.get("count")),"重复初始化已有字典")
+            return
+        after=row["after_collection"]
+        res=row["result"]
+        check(any(x["container"]==res["container"] and x["name"]=="application" and x["source_readonly"] for x in services)
+              and res["exit_code"]==0 and re.fullmatch("[0-9a-f]{64}",res["output_sha256"]),
+              "初始化实例、只读挂载或回执不一致")
+        for obs in (before,after):
+            if "count" in obs:
+                check(obs["state"]=="observed" and obs["status"]==200 and type(obs["count"]) is int and obs["count"]>=0
+                      and re.fullmatch("[a-f0-9]{64}",obs["response_sha256"]) and obs["path"][1:] in env["state"]["paths"]
+                      and env["state"]["principals"][obs["actor"]]["superuser"] is True,
+                      "字典状态缺少服务响应或有效会话")
+        changed=before.get("count")==0 and after.get("count",0)>0 and before["path"]==after["path"] and (
+                    before["actor"]==after["actor"] and before["response_sha256"]!=after["response_sha256"])
+        check(row["state"]==("seeded" if changed else "unconfirmed"),"未核实基础数据变化")
+        return
+    check(row["state"] not in {"seeded","present","unconfirmed"},"初始化记录指向其他操作")
+    if not trial and kind not in ("declared_listener","doctrine_migrate","isolated_build_tools","source_wheel"):return
+    check(isinstance(trial, dict), "未保存恢复执行区间")
+    deps=env["dependencies"]
+    start,end=trial["dep_start"],trial["dep_end"]
+    check(0<=start<=end<=len(deps) and row["state"] in ("ready","blocked")
+          and type(trial["duration_ms"]) is int and trial["duration_ms"]>=0 and trial["started"]<=trial["ended"],
+          "恢复执行区间不合法")
+    if row["state"]!="ready":return
+    check(trial["services"]==digest(services), "恢复服务与实例清单不同")
+    if kind not in ("declared_listener","doctrine_migrate","isolated_build_tools","source_wheel"):return
+    app=[x for x in services if x["name"]=="application"]
+    check(len(app)==1 and app[0]["source_readonly"] is True,"缺少单一只读服务")
+    app=app[0]
+    if kind=="source_wheel":
+        verify_wheels(row,action,deps[:start],deps[start:end],app)
+    if kind=="isolated_build_tools":
+        check(any(x.get("source")=="blocked" and x.get("wheel_error")==action["source"]
+                  and x["manifest"]==action["failed_build"] and x["profile"]==action["profile"]
+                  and x["requirement_sha256"]==action["manifest"] and x["lock_sha256"]==action["lock"]
+                  and x["diagnostic_sha256"]==action["diagnostic_sha256"] for x in deps[:start]),
+              "原构建失败未匹配")
+        check(any(f.get("evidence")==action["source"] and
+                  all(f[k]==action[k] for k in ("manifest","profile","lock","failed_build","diagnostic_sha256"))
+                  for f in row["observed"]["dependency_failures"]), "模型没有收到对应的隔离构建失败")
+        installed=deps[start:end]
+        check(action["network"]=="none during build" and action["source"]["tool"] in action["tools"]
+              and any(r.get("source")=="resolution" and r["profile"]==action["profile"] and
+                      r["manifest_sha256"]==action["manifest"] for r in installed)
+              and any(r.get("source")=="uv-direct" and r["lock_sha256"]==action["lock"]
+                      and r["build_tools"]==action["tools"]
+                      and any(x["name"]==action["source"]["package"] and x["source"]
+                              and x["sha256"]==action["source"]["archive"] for x in r["archives"]) for r in installed)
+              and any(r.get("image")==app["image"] and r["source"] in ("built","cached") for r in installed),
+              "构建工具、依赖或产物不符")
+    elif kind=="declared_listener":
+        proof=env["listener_trial"]
+        details=action["declarations"]
+        listener=proof["listener"]
+        check(proof["plan"]==digest(action) and proof["image"]==app["image"] and proof["entry"]==action["entry"]
+              and listener["source"]=="container_tcp" and listener["service"]=="application"
+              and listener["declared_port"]==action["port"]==app["port"] and app["port"] in details["ports"]
+              and {"wildcard","specific"}.intersection(listener["scope"]), "应用监听与网关证据不符")
+        if details["tools"]:
+            check(any(r.get("source")=="service_toolchain" and r["base"]==action["base"] and r["state"]=="ready"
+                      and r["image"]==app["image"] and r["packages"]==details["tools"] and r["cgo"]==details["cgo"]
+                      for r in deps[start:end]), "启动工具链与服务镜像不同")
+        else:check(app["image"]==action["base"],"启动镜像与已有镜像不符")
+    elif kind=="doctrine_migrate":
+        setup=env["php_initialization"]
+        check(setup["profile"]==action and positive_id(action["migrations"])
+              and setup["state"]=="service_responded" and setup["runtime_image"]==app["image"]
+              and setup["entry"]=="bin/console doctrine:migrations:migrate"
+              and app["entry"]==action["entry"] and action["scripts"] is action["plugins"] is False
+              and any(row.get("source")=="composer-lock" and row["state"]=="installed"
+                      and row["dev"] is row["scripts"] is row["plugins"] is False
+                      and row["image"]==app["image"] and row.get("framework")=="symfony"
+                      and row["runtime_check"]=="check-platform-reqs --no-dev" and
+                      all(row["inputs"][name]==action["files"][name] for name in ("composer.json","composer.lock"))
+                      and any(v["name"]=="symfony/runtime" and v["commit"]==action["runtime_commit"]
+                              for v in row["distributions"]) for row in deps[start:end]),
+              "入口、数据库初始化或安装依据不匹配")
+
+
+def verify_deployment_sources(root,p):
+    root=root.resolve(strict=True)
+    env=p.get("automation",{}).get("environment") or {}
+    for row in p.get("automation",{}).get("visibility",{}).get("rounds",[]):
+        for ref in row["option"]["refs"]:
+            target=(root/ref["path"]).resolve(strict=True)
+            check(target.is_relative_to(root) and sha(target.read_bytes())==ref["sha256"] and
+                  numbered(target.read_text(encoding="utf-8-sig",errors="replace").splitlines(),ref["line"])==ref["quote"],
+                  "公开条件或创建参数与当前快照不符")
+    delivery=env.get("static_delivery") or {}
+    if delivery.get("settings"):
+        files=[(delivery["settings"],delivery["settings_sha256"])]
+        for item in delivery.get("files",[]):
+            if item.get("origin")=="django-static":
+                files.append((item["source"],item["sha256"]))
+        files.extend((r["vite"]["config"],r["vite"]["sha256"]) for r in env["static_builds"] if r.get("vite"))
+        for key,expected in files:
+            source=(root/key).resolve(strict=True)
+            check(source.is_relative_to(root) and sha(source.read_bytes())==expected,"静态交付声明和源码不符")
+    for row in env.get("recovery",[]):
+        n=row.get("selection",{}).get("choice")
+        if not n:continue
+        opt=numbered(row["options"],n)
+        if opt["kind"]=="declared_seed":
+            for key in ("source","implementation"):
+                item=(root/opt[key]).resolve(strict=True)
+                check(item.is_relative_to(root) and sha(item.read_bytes())==opt[key+"_sha256"],"初始化来源摘要变化")
+            script=(root/opt["source"]).read_text(errors="replace").splitlines()
+            line=numbered(script,opt["line"])
+            check(re.fullmatch(r"\s*python3?\s+(?:\./)?manage\.py\s+"+re.escape(opt["command"])+r"\s*;?\s*",line),
+                  "无法在指定行核对声明的命令")
+        elif opt["kind"]=="doctrine_migrate":
+            for path,h in opt["files"].items():
+                location=(root/path).resolve(strict=True)
+                check(location.is_relative_to(root) and sha(location.read_bytes())==h,"迁移或服务入口来源不同")
+
+
 def verify_recovery(s, p):
     verify_assembly(s, p)
     a = p.get("automation") or {}
@@ -2986,6 +3363,7 @@ def verify_recovery(s, p):
                     key = digest(action)
                     check(key not in tried, "重复派发相同恢复选项")
                     tried.add(key)
+                    verify_recovery_trial(env,row,action)
                     if action["kind"] == "inspect":
                         check(action["topic"] in ("manifests", "processes")
                               and action["snapshot"] == env["snapshot"]
@@ -3001,7 +3379,7 @@ def verify_recovery(s, p):
                         check(row["state"] != "observed", "错误的观察回执")
                 check(
                     bool(i)
-                    == (row["state"] in ("ready", "verified", "selected", "blocked", "observed")),
+                    == (row["state"] in ("ready", "verified", "selected", "blocked", "observed", "seeded", "present", "unconfirmed")),
                     "恢复方式与选择不符",
                 )
                 if row.get("builds"):
@@ -3459,7 +3837,428 @@ def verify_publication(s, p):
     check(article["state"] == state, "匿名观察结论不符")
 
 
+def numbered(values, n):
+    check(type(n) is int and 1 <= n <= len(values), "模型选择编号不在目录内")
+    return values[n - 1]
+
+
+def positive_id(value):
+    return type(value) is int and value > 0
+
+
+def transfer_contract(option, choice, source, actors, version):
+    writer,reader,control = (choice[k] for k in ("writer","reader","control"))
+    check(len({writer,reader,control})==3 and writer in option["writers"] and actors[writer]["superuser"] is True
+          and actors[reader]["superuser"] is actors[reader]["staff"] is False, "跨身份主体不符")
+    check(choice["steps"] and len(choice["steps"])>=2 and re.search("[一-龥]",choice["title"])
+          and choice["counterexample"] != choice["expectation"],"缺少业务步骤或反例")
+    links=option["links"]
+    checks={"create_ref":"create","writer_ref":"writer"}
+    role=None
+    phases=["baseline","create","owner_read"]
+    if choice["role_number"]:
+        mode="membership"
+        check(actors[control]["staff"] is actors[control]["superuser"] is False,"对照账户必须为普通用户")
+        role=numbered(option["business_roles"],choice["role_number"])
+        check(positive_id(role["id"]) and not re.search(
+            r"(?i)owner|manager|maintainer|approv|admin|root|staff|system|super|operator|privileged|moderator|sudo|master",
+            role["name"]),"业务角色不是受限普通角色")
+        checks.update(read_ref="participate",boundary_ref="members")
+        if version>=2:phases.append("initial_relation")
+        phases.extend(["prior_access","add_member","relation"])
+    else:
+        mode="shared"
+        check(control=="anonymous" and type(choice["role_number"]) is int,"缺少匿名身份")
+        checks.update(read_ref="shared",boundary_ref="login")
+    phases.extend(["peer_read","control_read","repeat_read"])
+    if version>=2:phases.append("repeat_control")
+    check(mode in option["modes"],"未发现相应的独立依据")
+    for key,kind in checks.items():
+        ref=numbered(option["refs"],choice[key])
+        check(choice[key] in links[kind] and ref["quote"] and ref["path"] and ref["line"]==ref["end"]
+              and re.fullmatch(r"[0-9a-f]{64}",ref["sha256"]), "引用与相应预期不符")
+    variant=numbered(option["variants"],choice["variant"])
+    field=choice["marker_field"]
+    check(field in variant["markers"] and len(choice["enum_values"])==len(variant["choices"]), "对象表单不匹配")
+    form={**variant["fixed"],field:"{marker}"}
+    for item,n in zip(variant["choices"],choice["enum_values"]):
+        form[item["field"]]=numbered(item["values"],n)
+    return dict(protocol="isolated-object-transfer/"+str(version),source=source,binding=digest(option),
+                selection=digest(choice),path=option["path"],detail=option["detail"],writer=writer,
+                reader=reader,control=control,field=field,phases=phases,actors=digest(actors),
+                cleanup="dispose-job",mode=mode,form=form,role=role)
+
+
+def transfer_result(result,contract,option,actors,parent,version):
+    events=result["events"]
+    check(result["parent"]==parent and result["contract"]==digest(contract)
+          and result["chain"]==digest(events) and re.fullmatch("qa[0-9a-f]{16}",result["marker"]),
+          "跨角色用例与计划或事件摘要不符")
+    phases=[e["phase"] for e in events]
+    check(phases==contract["phases"][:len(phases)], "跨角色操作重复、遗漏或顺序不符")
+    prior=result["contract"]
+    uid=result.get("object_id")
+    reader,control=contract["reader"],contract["control"]
+    marker=result["marker"]
+    matched=complete=True
+    can_continue=True
+    for i,event in enumerate(events):
+        phase=event["phase"]
+        check(can_continue and event["prior"]==prior, "操作回执断链或前置条件未满足")
+        prior=digest(event)
+        actor=reader if phase in ("peer_read","repeat_read","prior_access") else (
+            control if phase in ("control_read","repeat_control") else contract["writer"])
+        subject=None if actor=="anonymous" else actors[actor]["subject"]
+        body=None
+        if phase in ("baseline","create"):
+            path=contract["path"]
+            if phase=="create":body={k:marker if v=="{marker}" else v for k,v in contract["form"].items()}
+        else:
+            check(positive_id(uid), "后续操作缺少实际创建对象的编号")
+            path=contract["detail"].replace("{id}",str(uid))
+            if phase in ("initial_relation","relation","add_member"):
+                path=option["members"].replace("{id}",str(uid))
+                for k,name in [("synthetic_member",reader)]+([("synthetic_control",control)] if version>=2 else []):
+                    check(positive_id(result[k]) and digest([contract["source"],str(result[k])])==actors[name]["subject"],
+                        "成员标识与临时身份来源不一致")
+                pair=dict(user=result["synthetic_member"],role=contract["role"]["id"])
+                if phase=="add_member":body=pair
+        check(event["actor"]==actor and event["subject"]==subject and path==event["path"]
+              and event["method"]==("POST" if body else "GET") and event["input_sha256"]==digest(body)
+              and event["started"] and type(event["duration_ms"]) is int and event["duration_ms"]>=0,
+              "跨角色操作身份、对象、时序或载荷不符")
+        if event["state"]!="observed":
+            check(i==len(events)-1 and event.get("error")
+                  and (event["state"]=="blocked" or (event["state"]=="unknown" and body and "status" not in event)),
+                  "未完成操作不能继续执行或作为断言成功")
+            complete=False
+            break
+        status=event["status"]
+        check(type(status) is int and 100<=status<600 and re.fullmatch("[0-9a-f]{64}",event["response_sha256"])
+              and type(event["size"]) is int and event["size"]>=0 and type(event["marker_in_body"]) is bool,
+              "服务响应回执不完整")
+        if status>=500:complete=False
+        if phase in ("baseline","relation","initial_relation") and "scope" in event:check_collection(event)
+        if phase=="baseline":
+            ok=status==200 and event.get("hits")==0 and type(event.get("count")) is int and event["count"]>=0
+        elif phase in ("initial_relation","relation"):
+            ok=status==200
+            if ok:
+                check(type(event["hits"]) is int and 0<=event["hits"]<=event["count"],"成员关系数量无效")
+                target=int(phase=="relation")
+                ok=event["hits"]==target
+                if version>=2:
+                    entries=event["pairs"]
+                    member_ids=[r["role"] for r in entries if r["subject"]==actors[reader]["subject"]]
+                    others=sum(r["subject"]==actors[control]["subject"] for r in entries)
+                    check(len(entries)<=event["count"] and len(entries)==len(member_ids)+others
+                          and len(member_ids)==event["reader_count"] and event["control_count"]==others
+                          and member_ids.count(pair["role"])==event["hits"], "成员读回与指定的用户或角色不符")
+                    ok=ok and len(member_ids)==target and others==0
+        elif phase=="add_member":
+            if version>=2:check(event["matched"] is (event.get("relation")==digest(body)),"成员写入回执不符")
+            ok=status in (200,201) and event["matched"] is True
+        elif phase in ("prior_access","control_read","repeat_control"):
+            ok=status in (401,403) and not event["marker_in_body"]
+            if version>=2:
+                check(event["matched"] is (event.get("value_sha256")==digest(marker)) and
+                      (not event["matched"] or event["marker_in_body"]),"对照数据前后不符")
+        else:
+            if version>=2:
+                check(event["matched"] is (event.get("value_sha256")==digest(marker))
+                      and (not event["matched"] or event["marker_in_body"]), "标记与字段读回不一致")
+            ok=(status in (200,201) if phase=="create" else status==200) and event["matched"] is True
+            if phase=="create":
+                if ok and positive_id(event["object_id"]):
+                    check(positive_id(uid) and uid==event["object_id"],"新建对象编号不一致")
+                else:
+                    check(uid is None,"未确认创建结果，不得引用对象")
+                    ok=False
+            else:
+                ok=ok and positive_id(event["object_id"]) and event["object_id"]==uid
+        can_continue=ok or phase in ("peer_read","control_read","repeat_read","repeat_control")
+        matched=matched and ok
+    if not complete or phases!=contract["phases"]:
+        state="blocked"
+    elif not matched:state="review"
+    else:state="observed" if contract["mode"]=="membership" else "verified"
+    check(result["state"]==state and (state=="blocked" or not result.get("error")),
+          "读回、反例或证据不足，不能支持所报的跨角色结论")
+
+
+def verify_transfers(s,p):
+    calls=(s.get("model") or {}).get("calls",[])
+    ids=[i for i,c in enumerate(calls,1) if c["task"]=="transfer_plan"]
+    a=p.get("automation",{})
+    journal=a.get("transfers")
+    results=s.get("transfer_results",[])
+    if not journal:
+        check(not ids and not results,"缺少已签认跨角色用例")
+        return
+    actors=journal["actors"]
+    env=a["environment"]
+    source=p["project"]["source_sha256"]
+    version=journal["version"]
+    check(version in (1,2) and p["target"]["authorized"] and p["target"]["environment"]=="test"
+          and actors==env["state"]["principals"] and source==env["snapshot"] and "anonymous" not in actors
+          and len(actors)>=2 and set(actors)<=set(p["target"]["identities"])
+          and all(re.fullmatch("[0-9a-f]{64}",x["subject"]) for x in actors.values())
+          and len({x["subject"] for x in actors.values()})==len(actors),"隔离实例身份不一致")
+    probes={r["path"]:r for r in journal["probes"] if r["state"]=="available"}
+    check(len(probes)==sum(r["state"]=="available" for r in journal["probes"])
+          and all(r["state"] in {"available","blocked"} for r in journal["probes"])
+          and ids==[r["call"] for r in journal["rounds"]],"跨角色规划缺失或重复")
+    expected=[]
+    used=set()
+    presented=set()
+    previous=None
+    for row in journal["rounds"]:
+        options=row["options"]
+        request=row["request"]
+        call=numbered(calls,row["call"])
+        leaf=call.get("underlying_call") or {}
+        check(digest(request)==call.get("input_digest") and (not leaf or digest(request)==leaf["input_digest"])
+              and request["actors"]=={k:{f:v[f] for f in ("staff","superuser")} for k,v in actors.items()}
+              and len(options)==len(request["resources"]) and options, "模型输入与冻结的可选项不一致")
+        if "correction" in request:
+            c=request["correction"]
+            check(previous and previous["call"]==c["prior_call"] and previous["declined"]
+                  and "correction" not in previous["request"] and previous["reasons"]==c["rejections"]
+                  and options==[x for x in previous["options"] if x["path"] not in used],
+                  "修正请求不是先前拒收的用例")
+        else:
+            check(not any(o["path"] in presented for o in options),"重复向模型请求对同一对象的写入")
+        previous=row
+        for n,(o,public) in enumerate(zip(options,request["resources"]),1):
+            path=o["path"]
+            probe=probes[path]
+            presented.add(path)
+            projected={**o,"refs":[dict(number=i,path=v["path"],line=v["line"],text=v["quote"])
+                                   for i,v in enumerate(o["refs"],1)],
+                       "variants":[dict(v,number=i) for i,v in enumerate(o["variants"],1)],
+                       "business_roles":[dict(number=i,name=v["name"]) for i,v in enumerate(o["business_roles"],1)]}
+            if version>=2:projected["number"]=n
+            check(projected==public and probe["binding"]==digest(o) and probe["schema"]==digest(o["variants"])
+                  and probe["actor"] in o["writers"] and probe["options"]["status"]==200
+                  and re.fullmatch("[a-f0-9]{64}",probe["options"]["response_sha256"])
+                  and re.fullmatch(r"/(?:[\w-]+/)*[\w-]+/?",path)
+                  and o["detail"].rstrip("/")==path.rstrip("/")+"/{id}","服务发现、调用目录和用例绑定不同")
+            if "membership" in o["modes"]:
+                check(probe["dictionary"]["status"]==200 and o["business_roles"]
+                      and re.fullmatch(re.escape(o["detail"].rstrip("/"))+r"/(?:members|participants|collaborators)/?",o["members"]),
+                      "角色字典与对象路径不匹配")
+        if row["state"]=="unavailable":
+            unavailable_deployment(call,row,s["design_review"])
+            check(not row.get("selection") and not row["declined"],"模型不可用时仍存在用例")
+            continue
+        response=row["selection"]
+        model_choice(calls,s["design_review"],"transfer_plan",row["call"],response)
+        check(row["state"]==("planned" if response["cases"] else "declined") and
+              len(row["declined"])==len(set(row["declined"]))==len(row.get("reasons",[]))
+              and all(positive_id(i) and i<=len(response["cases"]) for i in row["declined"]),"无效拒收记录")
+        for number,choice in enumerate(response["cases"],1):
+            if number in row["declined"]:continue
+            option=numbered(options,choice["resource"])
+            check(option["path"] not in used,"重复批准同一对象的创建")
+            used.add(option["path"])
+            expected.append(dict(call=row["call"],number=number,
+                           contract=transfer_contract(option,choice,source,actors,version)))
+    check(presented==set(probes) and expected==journal["cases"] and len(expected)==len(results),
+          "跨角色发现、冻结条目与执行回执未一一对应")
+    markers=set()
+    for case,result in zip(expected,results):
+        c=case["contract"]
+        check(result["marker"] not in markers,"复用跨用例标记")
+        markers.add(result["marker"])
+        row=next(r for r in journal["rounds"] if r["call"]==case["call"])
+        choice=numbered(row["selection"]["cases"],case["number"])
+        transfer_result(result,c,numbered(row["options"],choice["resource"]),actors,s["digest"],version)
+
+
+def check_collection(row):
+    proof=row["scope"]
+    shape=proof["shape"]
+    check(set(proof)=={"shape","totals","http_totals","partial"} and proof["partial"] is False
+          and shape in ([],["data"],["results"],["data","results"])
+          and isinstance(proof["totals"],list) and isinstance(proof["http_totals"],list)
+          and ("results" not in shape or proof["totals"])
+          and all(type(n) is int and n==row["count"] for n in [*proof["totals"],*proof["http_totals"]]),
+          "分页不完整，无法验证对象是否存在")
+
+
+def check_filter_text(quote, filters):
+    sections=[x for x in re.split(r"[。！？；;!?]|[.](?=\s|$)",quote)
+              if re.search(r"(?i)\bonly (?:returns?|lists?|includes?|shows?|contains?)\b|仅(?:返回|包含|展示|显示)",x)]
+    check(len(sections)==1 and not re.search(
+        r"(?i)\b(?:or|neither|except|if|not|unless|when|optionally|example|sample|may|might|could|default|usually|normally|only if)\b|或者|除非|可能|通常|例如|默认|不再|并非",sections[0]),
+        "约束含条件、示例或歧义")
+    pairs=re.findall(r"\x60([a-zA-Z][\w-]*)\s*[:=]\s*([a-zA-Z][\w-]*)\x60",sections[0])
+    check(len(pairs)==len(filters) and dict(pairs)==filters and sections[0].strip().endswith(chr(96)),
+          "筛选条件与独立原文不完整对应")
+
+
+def verify_public_view_ledger(result,contract,parent):
+    rows=result["events"]
+    markers=result["markers"]
+    sizes=len(contract["variants"])
+    check(result["chain"]==digest(rows) and result["parent"]==parent and
+          result["contract"]==digest(contract) and len(markers)==len(set(markers))==sizes
+          and all(re.fullmatch("qa[0-9a-f]{16}",v) for v in markers),"公开视图记录与签认方案不符")
+    pattern=["baseline"]+["create","owner_read"]*sizes+["anonymous","repeat"]
+    check(len(rows)<=len(pattern),"公开视图存在未授权写入或复用")
+    ids=set()
+    for i,event in enumerate(rows):
+        phase=pattern[i]
+        if contract["protocol"]=="anonymous-view/2":
+            check(event["prior"]==(digest(rows[i-1]) if i else result["contract"]), "匿名对照操作回执断链")
+            if event.get("state")=="recorded":
+                payload={k:v for k,v in event.items() if k not in {"state","proof","finished","ms"}}
+                check(event["proof"]==digest(payload) and event["content_type"]=="application/json",
+                      "匿名对照的响应与观测摘要不符")
+                if phase in {"baseline","anonymous","repeat"}:
+                    check_collection(event)
+        idx=(i-1)//2 if phase in ("create","owner_read") else None
+        user=contract["writer"] if idx is not None else "anonymous"
+        verb="POST" if phase=="create" else "GET"
+        body=None
+        if phase=="create":
+            path=contract["path"]
+            body={contract["marker"]:markers[idx],**contract["variants"][idx]["values"]}
+        elif phase=="owner_read":
+            path=contract["detail"].replace("{id}",str(rows[i-1]["id"]))
+        else:path=contract["view"]
+        check(event["sequence"]==i+1 and event["phase"]==phase and event["actor"]==user
+              and event["index"]==idx and event["path"]==path and event["method"]==verb
+              and event["body_digest"]==(digest(body) if body else None)
+              and event["started"]<=event["finished"] and type(event["ms"]) is int and event["ms"]>=0,
+              "公开视图执行顺序、身份、操作或对照样本不同")
+        if event["state"]!="recorded":
+            check(i==len(rows)-1 and event["state"] in {"unknown","unconfirmed"} and result["state"]=="blocked",
+                  "未确认的操作之后仍有执行或结论")
+            continue
+        check(event["status"] in ((200,201) if verb=="POST" else (200,)) and
+              type(event["size"]) is int and event["size"]>0 and
+              re.fullmatch("[a-f0-9]{64}",event["response_sha256"]), "缺少原始响应证据")
+        if idx is None:
+            hits=event["hits"]
+            check(len(hits)==sizes and all(type(h) is int and h>=0 for h in hits)
+                  and type(event["count"]) is int and sum(hits)<=event["count"]
+                  and (phase!="baseline" or not any(hits) or i==len(rows)-1),"匿名集合计数无效或初始标记已存在")
+        elif phase=="create":
+            key=event["id"]
+            check(positive_id(key) or isinstance(key,str) and re.fullmatch(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}",key),
+                  "新建对象缺少有效标识")
+            check(key not in ids or i==len(rows)-1,"对象重复后仍继续写入")
+            ids.add(key)
+        else:
+            ok=(event["id"]==rows[i-1]["id"] and event["matched"] is True
+                and event["values"]==contract["variants"][idx]["values"])
+            check(ok or i==len(rows)-1,"创建后未核对同一对象或单变量条件")
+    state="blocked"
+    if len(rows)==len(pattern) and all(x["state"]=="recorded" for x in rows):
+        state="verified" if rows[-1]["hits"]==rows[-2]["hits"]==[1]+[0]*(sizes-1) else "review"
+    check(result["state"]==state and (state=="blocked" or not result.get("error")),"公开范围与两次独立复查不符")
+
+
+def verify_visibility(s,p):
+    auto=p.get("automation",{})
+    journal=auto.get("visibility")
+    calls=(s.get("model") or {}).get("calls",[])
+    ids=[n for n,c in enumerate(calls,1) if c["task"]=="visibility_plan"]
+    results=s.get("visibility_results",[])
+    if not journal:
+        check(not ids and not results,"缺少匿名对照计划")
+        return
+    env=auto["environment"]
+    d=auto["discovery"]
+    actor=env["onboarding"]["actor"]
+    version=journal["version"]
+    check(type(version) is int and version in (1,2) and env["environment"]=="isolated" and env["onboarding"]["state"]=="verified"
+          and actor in p["target"]["identities"] and actor!="anonymous" and p["target"]["authorized"]
+          and p["target"]["environment"]=="test" and p["project"]["source_sha256"]==env["snapshot"]
+          and ids==[x["call"] for x in journal["rounds"]] and ids, "匿名对照前置条件发生变化")
+    planned=[]
+    paths=set()
+    for row in journal["rounds"]:
+        opt=row["option"]
+        request=row["request"]
+        call=numbered(calls,row["call"])
+        refs={x["line"]:x for x in opt["refs"]}
+        rule=refs[opt["line"]]
+        if version==2:
+            check_filter_text(rule["quote"],opt["filters"])
+            check(opt["view"]!=opt["path"] and opt["detail"].rstrip("/")==opt["path"].rstrip("/")+"/{id}"
+                  and all(re.fullmatch(r"/(?:[a-zA-Z][\w-]*/)*[a-zA-Z][\w-]*/?",opt[k]) for k in ("view","path")),
+                  "公开与内部入口关系不符")
+        obligation=next((x for x in d["obligations"] if x["id"]==opt["obligation"]),None)
+        check(len({(x["path"],x["sha256"]) for x in refs.values()})==1 and len(refs)==len(opt["refs"])
+              and all(positive_id(x["line"]) and x["end"]==x["line"] and x["quote"].strip() for x in refs.values())
+              and obligation and not obligation.get("conflict") and obligation["origin"]!="withheld"
+              and obligation["path"]==rule["path"] and obligation["line"]==rule["line"]
+              and obligation["text"].strip()==rule["quote"].strip() and opt["filters"]
+              and re.search(r"(?i)only (?:returns?|lists?|includes?|shows?|contains?)|仅(?:返回|包含|展示|显示)",rule["quote"])
+              and all(re.search(r"\x60"+re.escape(k)+r"\s*[:=]\s*"+re.escape(v)+r"\x60",rule["quote"]) for k,v in opt["filters"].items()),
+              "公开条件与原文未对齐")
+        headings=[re.sub(r"^#{1,6}\s*","",x["quote"].replace(chr(96),"").strip()) for x in refs.values()]
+        check("GET "+opt["view"] in headings and "POST "+opt["path"] in headings
+              and "GET "+opt["detail"] in [re.sub(r"\{[\w-]+\}|:id","{id}",h) for h in headings]
+              and opt["detail"].rstrip("/")==opt["path"].rstrip("/")+"/{id}" and opt["view"]!=opt["path"]
+              and opt["path"] not in paths and any(re.search(r"(?i)unauthenticated|without authentication|no authentication|anonymous (?:call|access|request)|不需(?:要)?(?:登录|认证)|无需(?:登录|认证)|匿名访问",h) for h in headings),
+              "公开入口、创建和独立读取的声明不一致")
+        paths.add(opt["path"])
+        blue=[b for b in d["blueprints"] if opt["obligation"] in b["refs"]]
+        check([b["id"] for b in blue]==opt["drafts"] and blue and request["writer"]==actor and request["reader"]=="anonymous"
+              and request["resource"]==opt and request["drafts"]==[dict(number=i+1,**v["flow"]) for i,v in enumerate(blue)]
+              and call.get("input_digest")==digest(request)
+              and (not call.get("underlying_call") or call["underlying_call"].get("input_digest")==digest(request)),
+              "草案、模型输入与执行依据不同")
+        if row["state"]=="unavailable":
+            unavailable_deployment(call,row,s["design_review"])
+            check("selection" not in row,"模型不可用却有选项")
+            continue
+        sel=row["selection"]
+        model_choice(calls,s["design_review"],"visibility_plan",row["call"],sel)
+        if row["state"]=="rejected":
+            check(row.get("error"),"缺少拒收理由")
+            continue
+        if row["state"]=="declined":
+            check(sel["draft"]==0,"选择的草案未执行")
+            continue
+        draft=numbered(opt["drafts"],sel["draft"])
+        params=opt["params"]
+        check(row["state"]=="planned" and sel["marker"] in opt["markers"] and len(sel["steps"])>=3
+              and sel["marker"] not in {x["key"] for x in params}
+              and len(sel["values"])==len(params) and len({x["key"] for x in params})==len(params)
+              and any(re.match(r"^\|\s*"+re.escape(sel["marker"])+r"\s*\|",x["quote"].replace(chr(96),"").replace("*","").strip()) for x in refs.values()),
+              "缺少标记字段或创建参数")
+        base={v["key"]:x for v,x in zip(params,sel["values"])}
+        check(all(base[v["key"]] in v["choices"] and v["key"] in refs[v["line"]]["quote"]
+                  and all(re.search(r"(?<![\w-])"+re.escape(z)+r"(?![\w-])",refs[v["line"]]["quote"]) for z in v["choices"])
+                  for v in params) and opt["filters"].items()<=base.items()
+              and len(sel["controls"])==len(opt["filters"]) and {x["field"] for x in sel["controls"]}==set(opt["filters"]),
+              "模型未覆盖每一个对照条件")
+        variants=[dict(change=None,values=base)]
+        for x in sel["controls"]:
+            k=x["field"]
+            check(x["different"]!=base[k] and any(v["key"]==k and x["different"] in v["choices"] for v in params),
+                  "反例与基准相同或未声明")
+            variants.append(dict(change=k,values={**base,k:x["different"]}))
+        contract=dict(protocol="anonymous-view/"+str(version),draft=draft,path=opt["path"],detail=opt["detail"],view=opt["view"],
+                  marker=sel["marker"],writer=actor,reader="anonymous",variants=variants,
+                  selection=digest(sel),snapshot=env["snapshot"],binding=digest(opt),cleanup="dispose-job")
+        planned.append(dict(call=row["call"],contract=contract))
+    check(planned==journal["cases"] and len(results)==len(planned),"公开视图缺少计划或执行证据")
+    seen=set()
+    for case,result in zip(planned,results):
+        check(not seen.intersection(result["markers"]),"跨实验复用了相同对象")
+        seen.update(result["markers"])
+        verify_public_view_ledger(result,case["contract"],s["digest"])
+
+
 def verify_inventory(s, p):
+    verify_visibility(s,p)
+    verify_delivery(p.get("automation",{}).get("environment") or {})
+    verify_transfers(s,p)
     verify_publication(s,p)
     verify_lookup(s,p)
     verify_recovery(s,p)
@@ -4392,7 +5191,10 @@ def review(path, source=None):
         s["result"] == f["acceptance-result.json"] and s["result"]["run_id"] == s["id"],
         "结果契约不符",
     )
+    verify_sol_calls(s)
     verify_inventory(s, p)
+    if source is not None:
+        verify_deployment_sources(source,p)
     scoped_observations = {
         k: r["verdict"]
         for k in ("command", "publication","lookup")
@@ -4401,6 +5203,11 @@ def review(path, source=None):
     if (s.get("publication_result") or {}).get("article"):
         scoped_observations["article"] = s["publication_result"]["article"]["state"]
     references = []
+    transfers=p.get("automation",{}).get("transfers",{})
+    for row in transfers.get("rounds",[]):
+        references.extend({"basis":item["refs"]} for item in row["options"])
+    for index,item in enumerate(s.get("transfer_results",[]),1):
+        scoped_observations["transfer_"+str(index)]=item["state"]
     for key in ("publication", "command","lookup"):
         option = (p.get("automation") or {}).get(key)
         if option and option.get("contract"):

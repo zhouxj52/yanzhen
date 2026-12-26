@@ -175,7 +175,8 @@ SETUP = (
     "test ! -e .env; cp /run/yz-config/settings .env; "
     "mkdir -p bootstrap/cache storage/framework/cache/data storage/framework/sessions storage/framework/views storage/logs; "
     "if grep -qx DB_CONNECTION=sqlite .env; then touch /tmp/yz-db.sqlite; fi; "
-    "php artisan migrate --no-interaction; "
+    "echo migrate > /tmp/.yz-stage; php artisan migrate --no-interaction > /tmp/.yz-migrations; "
+    "echo serve > /tmp/.yz-stage; "
 )
 
 

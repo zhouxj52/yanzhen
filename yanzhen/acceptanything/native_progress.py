@@ -65,3 +65,60 @@ def execute(container, *args, **kwargs):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+
+
+def go_milestones(stream, seen):
+    """Read only complete Go events. Partial lines must be re-read on the next tick."""
+    import json
+
+    advanced=False
+    while True:
+        before=stream.tell()
+        line=stream.readline()
+        if not line.endswith(b"\n"):
+            stream.seek(before)
+            return advanced
+        try:
+            row=json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(row,dict) or row.get("Action") not in ("pass","skip","fail"):
+            continue
+        pkg, name = row.get("Package"),row.get("Test")
+        if not isinstance(pkg,str) or not pkg or (name is not None and (not isinstance(name,str) or not name)):
+            continue
+        if (pkg,name) not in seen:
+            seen.add((pkg,name))
+            advanced=True
+
+
+def go_execute(container, common, command, image, *, idle=600, interval=15):
+    """Renew on new terminal records only. Preserve stdout, exit status and all skipped cases."""
+    import tempfile
+    from .native import go_report
+
+    with tempfile.NamedTemporaryFile() as log, open(log.name,"rb") as stream, subprocess.Popen(
+        ["docker", *common,*command],stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.DEVNULL
+    ) as proc:
+        previous=time.monotonic()
+        seen=set()
+        try:
+            while True:
+                try:
+                    proc.wait(timeout=interval)
+                except subprocess.TimeoutExpired as exc:
+                    if go_milestones(stream,seen):
+                        previous=time.monotonic()
+                        # This is only a liveness counter, never part of the verdict.
+                        docker("exec",container,"sh","-ec",
+                               'test ! -L /tmp/yz-progress && printf %s "$1" > /tmp/yz-progress',
+                               "progress",str(len(seen)),timeout=6,check=False)
+                    elif time.monotonic()-previous>=idle:
+                        raise ValueError("Go 自测长时间没有新增完成记录") from exc
+                    continue
+                stream.seek(0)
+                return go_report(stream,proc.returncode,command,image)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()

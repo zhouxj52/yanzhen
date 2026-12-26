@@ -528,6 +528,10 @@ def test_database_scope_and_teardown_on_exception(tmp_path, monkeypatch):
 
         def infrastructure(self, name, provider):
             events.append((name, provider[0]))
+            # Match Sandbox.infrastructure's successful database query receipt.
+            self.info["services"][-1]["probe"] = dict(
+                method="database-query", state="ready", attempts=1, timeouts=0, duration_ms=5
+            )
 
         def close(self):
             events.append("closed")
@@ -541,6 +545,7 @@ def test_database_scope_and_teardown_on_exception(tmp_path, monkeypatch):
             assert db["evidence"]["network"] == "internal" and "fake" not in str(
                 db["evidence"]
             )
+            assert db["evidence"]["probe"]["state"] == "ready"
             raise RuntimeError("worker failure")
     assert events == [("database", "postgres"), "closed"]
 

@@ -586,8 +586,8 @@ function routeSummary(ledgers) {
 function recoveryPanel(s) {
   const env=s.automation?.environment, attempts=env?.recovery || [];
   const cmd=s.automation?.command, result=s.command_result;
-  const methods={inspect:"检查部署依据",go_deployment:"Go 服务与数据库",django_settings:"Django 启动配置",artisan_migrate:"临时库迁移",go_module:"独立 Go 模块",composer_runtime:"PHP 运行时选版",declared_config:"部署模板",ci_sqlite:"CI 测试配置",source_wheel:"离线构建依赖",staged_node:"发布清单",workspace_node:"工作区服务",wizard:"首次安装",listen:"监听端口",entry:"服务入口"};
-  const states={observed:"已观察",planning:"模型研判中",unavailable:"选择无效或无响应",selected:"执行中",declined:"未采用",ready:"入口有响应",verified:"身份已核对",blocked:"未就绪"};
+  const methods={isolated_build_tools:"补齐锁定构建工具",declared_listener:"验证服务入口和监听",declared_seed:"初始化业务字典",doctrine_migrate:"迁移临时数据库",inspect:"检查部署依据",go_deployment:"Go 服务与数据库",django_settings:"Django 启动配置",artisan_migrate:"临时库迁移",go_module:"独立 Go 模块",composer_runtime:"PHP 运行时选版",declared_config:"部署模板",ci_sqlite:"CI 测试配置",source_wheel:"离线构建依赖",staged_node:"发布清单",workspace_node:"工作区服务",wizard:"首次安装",listen:"监听端口",entry:"服务入口"};
+  const states={seeded:"已核实字典变化",present:"已有数据，未重复初始化",unconfirmed:"已执行，数据待核对",observed:"已观察",planning:"模型研判中",unavailable:"选择无效或无响应",selected:"执行中",declined:"未采用",ready:"入口有响应",verified:"身份已核对",blocked:"未就绪"};
   const labels={baseline:"初始集合",create:"创建记录",find:"按标记查询",miss:"无匹配对照",list:"重新读取集合"};
   const trialStatus={pass:"两轮一致",review:"结果有差异",blocked:"证据不足"};
   let html="";
@@ -617,6 +617,43 @@ function recoveryPanel(s) {
   if(saved.length){
     html+=card("原文续读",'<div class="basis"><p>沿用 '+saved.length+' 批已核对原文 · 本次重新执行</p>'+
       details("历史任务与证据摘要",saved.map(b=>({job:b.checkpoint.parent,archive:b.checkpoint.archive,original:b.checkpoint.origin,call:b.checkpoint.call,accepted:b.accepted})))+'</div>');
+  }
+  const visibility=s.automation?.visibility;
+  if(visibility?.cases?.length){
+    const phases={baseline:"初始集合",create:"创建",owner_read:"创建者读回",anonymous:"匿名查看",repeat:"新会话复查"};
+    const labels={verified:"匿名可见范围已核实",review:"可见范围待复核",blocked:"证据不足"};
+    html+=card("公开范围验证",visibility.cases.map((item,index)=>{
+      const batch=visibility.rounds.find(x=>x.call===item.call);
+      const decision=batch.selection;
+      const result=s.visibility_results?.[index];
+      const names=item.contract.variants.map(v=>v.change?"仅改变 "+v.change:"基准");
+      return '<div class="basis"><b>'+esc(decision.title)+'</b><p>'+esc(decision.expected)+'</p><p>'+
+        esc([labels[result?.state]||"等待执行",item.contract.view].join(" · "))+'</p>'+
+        (result?.events||[]).map(ev=>'<p>'+esc([phases[ev.phase],ev.actor,ev.index!=null&&names[ev.index],
+          ev.status?"HTTP "+ev.status:ev.state==="unknown"?"结果未知":"执行中",ev.id&&"对象 #"+ev.id,
+          ev.hits?.map((n,i)=>names[i]+" "+n+" 次").join("，"),ev.ms!=null&&ev.ms+" ms"].filter(Boolean).join(" · "))+'</p>').join("")+
+        '<details><summary>依据与反例</summary><p>'+esc(decision.counterexample)+'</p>'+
+        batch.option.refs.map(r=>'<p>'+esc(r.path+" · "+r.line+"　"+r.quote)+'</p>').join("")+
+        '</details>'+details("冻结用例与执行记录",{contract:item.contract,result})+'</div>';
+    }).join(""));
+  }
+  const journal=s.automation?.transfers;
+  if(journal?.cases?.length) {
+    const names={baseline:"初始集合",create:"创建",owner_read:"创建者读回",initial_relation:"原成员清单",prior_access:"加入前",add_member:"添加成员",relation:"核对成员",peer_read:"另一身份读回",control_read:"对照身份",repeat_read:"新会话复读",repeat_control:"对照身份复读"};
+    const states={verified:"本条已核实",observed:"已观测，权限边界待确认",review:"待复核",blocked:"证据不足"};
+    html+=card("跨角色业务验证",journal.cases.map((item,index)=>{
+      const batch=journal.rounds.find(x=>x.call===item.call);
+      const decision=batch.selection.cases[item.number-1];
+      const resource=(batch.options||batch.request.resources)[decision.resource-1];
+      const result=s.transfer_results?.[index];
+      const refs=new Set([decision.create_ref,decision.writer_ref,decision.read_ref,decision.boundary_ref]);
+      return '<div class="basis"><b>'+esc(decision.title)+'</b><p>'+esc(decision.expectation)+
+        '</p><p>'+esc([states[result?.state]||"等待执行",result?.object_id&&"对象 #"+result.object_id,resource.path].filter(Boolean).join(" · "))+'</p>'+
+        (result?.events||[]).map(r=>'<p>'+esc([names[r.phase],r.actor,r.status?"HTTP "+r.status:r.error||"执行中",r.object_id&&"对象 #"+r.object_id,typeof r.hits==="number"?"匹配 "+r.hits:null,r.duration_ms!=null?r.duration_ms+" ms":null].filter(Boolean).join(" · "))+'</p>').join("")+
+        '<details><summary>依据与反例</summary><p>'+esc(decision.counterexample)+'</p>'+
+        [...refs].map(n=>resource.refs[n-1]).map(r=>'<p>'+esc(r.path+" · "+r.line+"　"+(r.quote??r.text))+'</p>').join("")+
+        '</details>'+details("冻结用例与逐步回执",{decision,contract:item.contract,result})+'</div>';
+    }).join(""));
   }
   const lookup=s.automation?.lookup, trial=s.lookup_result;
   if(lookup?.contract){
@@ -651,7 +688,7 @@ function recoveryPanel(s) {
       (env.ready?.partial?'<p>首页异常，仅确认 '+esc(env.ready.probe)+' 可响应</p>':'')+
       attempts.map(t=>{
         const opt=t.options?.[(t.selection?.choice||0)-1];
-        return '<details><summary>'+esc([methods[opt?.kind]||"恢复评估",states[t.state]||t.state,t.response?.status && "HTTP "+t.response.status].filter(Boolean).join(" · "))+
+        return '<details><summary>'+esc([methods[opt?.kind]||"恢复评估",states[t.state]||t.state,t.response?.status && "HTTP "+t.response.status, t.after_collection?.count!=null&&t.before_collection?.count!=null&&("记录 "+t.before_collection.count+" → "+t.after_collection.count),(t.trial?.duration_ms??t.duration_ms)!=null && (((t.trial?.duration_ms??t.duration_ms)/1000).toFixed(1)+" s")].filter(Boolean).join(" · "))+
           '</summary><p>'+esc(t.selection?.purpose || t.error || "")+'</p>'+details("失败现场、候选配置与回执",t)+'</details>';
       }).join("")+'</div>');
   }
@@ -686,15 +723,19 @@ function explorationPanel(s) {
   const acted=steps.filter(r=>r.status==="executed" && ["create","create_api","search","enter","read_api"].includes(r.action?.kind));
   const goals=new Set(acted.map(r=>r.goal));
   const drafts=new Map((s.automation?.discovery?.blueprints || []).map(b=>[b.id,b.flow.title]));
+  const reasonLabel={missing_basis:"缺少依据",missing_identity:"身份未准备",missing_data:"缺少业务数据",missing_entry:"未找到可执行入口",environment:"环境异常",external:"依赖外部服务",no_progress:"无新进展",observed:"已记录业务观察"};
+  const stops=steps.filter(r=>r.stop_detail);
   const missed=[...planned].filter(id=>!goals.has(id)).map(id=>{
     const rows=steps.filter(r=>r.goal===id), blocked=rows.find(r=>r.status==="blocked");
     return {目标:drafts.get(id)||s.automation?.discovery?.obligations?.find(x=>x.id===id)?.text||id,
       进展:blocked?.reason||(rows.some(r=>r.status==="executed")?"仅导航或准备":"未执行"),
-      停止原因:groups.find(g=>g.goals?.includes(id))?.stop};
+      停止原因:stops.find(r=>r.batch.includes(id))?.stop_detail?.observation || groups.find(g=>g.goals?.includes(id))?.stop};
   });
   return card("自主探索",
     '<div class="basis"><p>'+counts+' 步操作 · '+acted.length+' 次业务尝试 · '+reads.length+' 次标记读回 · '+reads.filter(r=>r.cross_session).length+' 次跨会话读回</p>'+
     '<p class="muted">探索结果仅供复核，不计入验收通过。</p>'+
+    stops.map(({stop_detail:d})=>'<p><b>'+esc(reasonLabel[d.category]||d.category)+'</b>　'+esc(d.observation)+'</p>'+
+      (d.required?'<p>'+esc(d.required)+'</p>':"")+(d.alternatives?.length?details("考虑过的其他操作",d.alternatives):"")).join("")+
     (missed.length?details("尚无业务尝试 · "+missed.length+" 个目标",missed):"")+
     (pending.length?'<p>'+esc(pending.length+" 个探索目标尚无页面或接口操作")+'</p>':"")+
     steps.map((r,i)=>'<details><summary>'+esc([i+1,r.actor,labels[r.action?.kind],r.action?.label || r.action?.field || r.action?.actor,status[r.status]].filter(Boolean).join(" · "))+

@@ -376,13 +376,17 @@ def _command(target, phases):
     args = [target]
     script = [
         "set -eu",
-        'go build -p=1 -mod=readonly -o /tmp/app "$1"',
+        "echo compile > /tmp/.yz-stage",
+        'go build -v -p=2 -mod=readonly -o /tmp/app "$1" 2>/tmp/.yz-compile || { tail -n 20 /tmp/.yz-compile >&2; exit 1; }',
         "shift",
         "cp -R . /tmp/runtime",
         "cd /tmp/runtime",
     ]
     for phase in phases:
         flags = phase["argv"]
+        action = phase["action"]
+        require(action in ("install","upgrade","migrate","serve"),"未知的服务初始化阶段")
+        script.append("echo "+action+" > /tmp/.yz-stage")
         script.append(
             ("exec " if phase["action"] == "serve" else "")
             + "/tmp/app"
@@ -464,5 +468,6 @@ def launch(sb, option):
         port=plan["port"],
         manifest=plan["manifest"],
         phases=[x["action"] for x in plan["phases"]],
+        stages=["compile", *[x["action"] for x in plan["phases"]]],
     )
     sb.gateway()

@@ -86,11 +86,13 @@ class Fusion:
                 ).rstrip("/"),
                 sample_requirement=SAVE_REQUIREMENT,
                 model=(
-                    "OpenBMB · MiniCPM5-15B-A2.5B"
+                    "Codex · GPT-6.2 Sol"
+                    if os.getenv("YZ_OPENJIUWEN_MODEL_PROVIDER") == "codex_sol"
+                    else "OpenBMB · MiniCPM5-15B-A2.5B"
                     if os.getenv("YZ_OPENJIUWEN_MODEL_PROVIDER") == "openbmb_free"
                     else "OpenCode · DeepSeek V4.1 Flash Free"
                     if os.getenv("YZ_OPENJIUWEN_MODEL_PROVIDER") == "opencode_free"
-                    else "免费云模型未配置"
+                    else "模型未配置"
                 ),
             )
 
@@ -103,7 +105,7 @@ class Fusion:
                 and req.mode == "cloud"
                 and os.getenv("YZ_ENABLE_MODEL") != "1"
             ):
-                raise HTTPException(409, "请先配置并启用免费云模型")
+                raise HTTPException(409, "请先配置并启用模型")
             job = Job(req, self.service)
             task = asyncio.create_task(job.work())
             self.jobs[job.identifier] = (job, task)

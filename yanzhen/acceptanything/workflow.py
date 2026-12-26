@@ -307,8 +307,8 @@ class Job:
         if submission.mode == "cloud" and not self.parent:
             require(
                 os.getenv("YZ_OPENJIUWEN_MODEL_PROVIDER")
-                in {"opencode_free", "openbmb_free"},
-                "请启用明确授权的免费模型连接",
+                in {"opencode_free", "openbmb_free", "codex_sol"},
+                "请启用明确授权的模型连接",
             )
         if self.auto:
             save(self.state)
@@ -452,6 +452,8 @@ class Job:
                     await recovery.restore(self.sandbox, env_model, self.thread, env_progress)
                     restored = True
                     await recovery.onboard(self.sandbox, env_model, env_progress)
+                    from . import prerequisites
+                    await prerequisites.prepare(self.sandbox, env_model, self.thread, env_progress)
                 except asyncio.CancelledError:
                     lane["state"] = "interrupted"
                     raise
@@ -466,6 +468,8 @@ class Job:
                     if lane["state"] != "ready":
                         MANAGED_ORIGINS.discard(self.sandbox.origin)
                     lane.update(finished=now())
+                    if lane["state"] == "blocked" and lanes["requirements"]["state"] not in {"completed","blocked","interrupted"}:
+                        await self.yield_idle_host()
                     env_progress()
 
             def serving():
@@ -588,6 +592,11 @@ class Job:
                     kind="planning",
                 )
             if not self.sandbox.library:
+                from . import role_transfer
+                try:
+                    await role_transfer.plan(self, progress)
+                except Exception as exc:
+                    self.gap("transfer", type(exc).__name__, kind="planning")
                 from .collections_api import plan as plan_collections
 
                 try:
@@ -633,6 +642,11 @@ class Job:
                 except Exception as exc:
                     self.gap("lookup-plan",type(exc).__name__,kind="planning")
                 if self.target and self.target.identities:
+                    from . import visibility
+                    try:
+                        await visibility.plan(self,progress)
+                    except Exception as exc:
+                        self.gap("visibility-plan",type(exc).__name__,kind="planning")
                     from . import syndication
                     try:
                         await syndication.plan(self, progress)
@@ -654,6 +668,32 @@ class Job:
                 update=dict(catalog=catalog, requirements=text)
             )
             self.state["input"] = self.req.model_dump()
+
+    async def yield_idle_host(self):
+        """A blocked deployment can have hours of document work left.
+
+        Keep the private network and immutable artifacts. Require both the
+        local ledger and Docker to report no containers, including stopped
+        ones from an interrupted launch. Native execution queues afresh.
+        """
+        from .sandbox import call
+
+        sb=self.sandbox
+        if self.host_slot is None or not isinstance(sb, Sandbox) or sb.origin or sb.services or sb.sessions:
+            return
+        try:
+            residual=await self.thread(call,"ps","-aq","--no-trunc","--filter","label=yz.job="+sb.prefix)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return
+        if residual or sb.origin or sb.services or sb.sessions:
+            return
+        try:
+            await self.host_turn.__aexit__(None,None,None)
+        finally:
+            self.host_slot=self.host_turn=None
+        slot=self.state["host_slot"]
+        slot.update(state="released",finished=now(),reason="idle_during_design")
+        self.state.setdefault("host_history",[]).append(slot.copy())
 
     async def acquire_host(self):
         from pathlib import Path
@@ -741,7 +781,7 @@ class Job:
                         kind="environment",
                     )
                     return
-                if any(self.state["automation"].get(k, {}).get("contract") for k in ("command","publication","lookup")):
+                if any(self.state["automation"].get(k,{}).get("cases") for k in ("visibility","transfers")) or any(self.state["automation"].get(k, {}).get("contract") for k in ("command","publication","lookup")):
                     return
                 self.gap(
                     "design",
@@ -896,7 +936,9 @@ class Job:
             ):
                 from .pilot import mandate
 
-                plan["pilot"] = mandate(self.scope.report, self.target)
+                plan["pilot"] = mandate(self.scope.report, self.target, detailed=(
+                    os.getenv("YZ_OPENJIUWEN_MODEL_PROVIDER")=="codex_sol"
+                ))
         self.state.update(plan=plan, digest=digest(plan))
         self.state["design_review"] = []
         for call in self.state.get("model", {}).get("calls", []):
@@ -996,7 +1038,11 @@ class Job:
                             kind="execution",
                         )
             except Exception as exc:
-                if isinstance(exc.__cause__, subprocess.TimeoutExpired):
+                from .provider_readiness import ServiceUnavailable
+                if isinstance(exc, ServiceUnavailable):
+                    item["unavailable_service"] = exc.service
+                    self.gap(runner, str(exc), kind="environment")
+                elif isinstance(exc.__cause__, subprocess.TimeoutExpired):
                     item.update(interruption="timeout", timeout_s=exc.__cause__.timeout)
                     message = f"命令在 {item['timeout_s']} 秒后超时，未取得完整自测结果"
                     if hasattr(exc.__cause__, "completed_tests"):
@@ -1100,6 +1146,20 @@ class Job:
                     await lookup.run(self, lambda: save(self.state))
                 except Exception as exc:
                     self.gap("lookup",type(exc).__name__,kind="execution")
+            if (self.auto and not asyncio.current_task().cancelling()
+                and self.state.get("plan",{}).get("automation",{}).get("transfers",{}).get("cases")):
+                from . import role_transfer
+                try:
+                    await role_transfer.run(self, lambda: save(self.state))
+                except Exception as exc:
+                    self.gap("transfer", type(exc).__name__, kind="execution")
+            if (self.auto and not asyncio.current_task().cancelling()
+                and self.state.get("plan",{}).get("automation",{}).get("visibility",{}).get("cases")):
+                from . import visibility
+                try:
+                    await visibility.run(self,lambda:save(self.state))
+                except Exception as exc:
+                    self.gap("visibility",type(exc).__name__,kind="execution")
             # Keep exploratory writes out of frozen checks and their original readbacks.
             if (
                 self.auto
@@ -1124,7 +1184,7 @@ class Job:
             except Exception as exc:
                 self.gap("adaptive", type(exc).__name__, kind="planning")
         if not self.bundle or not self.bundle.frozen:
-            if not self.state.get("command_result") and not any(self.state.get("plan",{}).get("automation",{}).get(key,{}).get("contract") for key in ("publication","lookup")):
+            if not self.state.get("command_result") and not any(self.state.get("plan",{}).get("automation",{}).get(k,{}).get("cases") for k in ("visibility","transfers")) and not any(self.state.get("plan",{}).get("automation",{}).get(key,{}).get("contract") for key in ("publication","lookup")):
                 self.gap("business", "缺少可执行且已冻结的标准")
             return
         request = RunInput(
@@ -1577,7 +1637,7 @@ class Job:
                 s["project_decision"] = "inconclusive"
             if self.host_slot is not None:
                 s["host_slot"].update(state="finished", finished=now())
-            elif s.get("host_slot"):
+            elif s.get("host_slot") and s["host_slot"].get("state")!="released":
                 s["host_slot"].update(state="interrupted", finished=now())
             s["finished"] = now()
             if s["status"] in ("completed", "blocked") or (

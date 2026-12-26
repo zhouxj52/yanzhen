@@ -224,6 +224,7 @@ if "owner" in actors:
         issues.append("membership " + type(exc).__name__)
 sessions = {}
 csrf = {}
+principals = {}
 for name, user in actors.items():
     try:
         client = Client()
@@ -232,6 +233,8 @@ for name, user in actors.items():
         if client.session.get("_auth_user_id") != str(user.pk):
             raise ValueError()
         sessions[name] = [settings.SESSION_COOKIE_NAME, value]
+        principals[name] = dict(identifier=str(user.pk), staff=bool(getattr(user,"is_staff",False)),
+                                 superuser=bool(getattr(user,"is_superuser",False)))
         # Obtain a standard CSRF cookie/token pair from Django in this test process.
         if (
             not settings.CSRF_USE_SESSIONS
@@ -254,7 +257,18 @@ for name, user in actors.items():
             ]
     except Exception as exc:
         issues.append(name + " session " + type(exc).__name__)
+catalog = {}
+if Path("/runtime_catalog.py").is_file() and "rest_framework" in sys.modules:
+    try:
+        catalog = runpy.run_path("/runtime_catalog.py")["collect"](get_resolver().url_patterns)
+        json.dumps(catalog)
+    except Exception as exc:
+        catalog = {}
+        issues.append("serializer metadata " + type(exc).__name__)
+
 data = dict(
+    catalog=catalog,
+    principals=principals,
     group_roles=group_roles,
     directories=dirs,
     space=space,

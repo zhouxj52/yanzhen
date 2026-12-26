@@ -120,6 +120,8 @@ def member(root, rel):
 
 
 def build_command(root, rel):
+    if (root / rel / "yarn.lock").is_file():
+        return ["yarn", "--offline", "--non-interactive", "run", "build"]
     if member(root, rel) or (root / rel / "pnpm-lock.yaml").is_file():
         return ["pnpm", "--config.verify-deps-before-run=false", "run", "build"]
     return ["npm", "--offline", "--no-audit", "run", "build"]
@@ -129,6 +131,11 @@ def mount_modules(root, rel, args, *, shared=False):
     """Restore each member's own node_modules, preserving relative workspace links."""
     from .npm_workspace import declares, mount_script
 
+    if (root / rel / "yarn.lock").is_file():
+        docker(*args, "sh", "-ec",
+               "cmp /deps/yarn.lock yarn.lock; cmp /deps/package.json package.json; "
+               "test ! -e node_modules; cp -R /deps/node_modules .", timeout=260)
+        return
     if declares(root, rel):
         from .sandbox import dependency_files
 
@@ -261,7 +268,68 @@ def output_path(root, rel):
             return key
 
 
-def unpack(raw, directory, *, require_index=True):
+def vite_destination(root, rel):
+    """Read a literal Vite outDir or one local, literal const. No JS execution."""
+    from .sandbox import read, safe_path
+    work=safe_path(root,rel)
+    scripts=json.loads(read(work/"package.json")).get("scripts", {})
+    command=scripts.get("build") if isinstance(scripts,dict) else None
+    if not isinstance(command,str) or not re.search(
+            r"(?:^|&&\s*)vite build(?:\s+--(?:emptyOutDir|sourcemap|manifest))*\s*$",command):
+        return
+    files=[p for p in work.glob("vite.config.*") if p.is_file() and not p.is_symlink()
+           and p.suffix in (".js",".ts",".mts",".cjs",".mjs",".cts")]
+    if len(files)!=1:
+        return
+    data=files[0].read_bytes()
+    text=data.decode(errors="replace")
+    declarations=re.findall(r"(?m)^\s*outDir\s*:\s*([^,\n]+)\s*[,}]?",text)
+    if len(declarations)!=1 or not re.search(r"(?m)^\s*build\s*:\s*\{",text):
+        return
+    value=declarations[0].strip()
+    if re.fullmatch(r"[A-Za-z_]\w*", value):
+        names=re.findall(r"(?m)^\s*const\s+"+re.escape(value)+r"(?:\s*:\s*string)?\s*=\s*([^;\n]+);?\s*$",text)
+        if len(names)!=1:
+            return
+        value=names[0].strip()
+    match=re.fullmatch(r"""(['"])([\w./-]+)\1""",value)
+    if not match or match[2].startswith("/") or not work.resolve().is_relative_to(root.resolve()):
+        return
+    dest=(work/match[2]).resolve()
+    if not dest.is_relative_to(root.resolve()) or dest.exists() or dest.is_symlink():
+        return
+    route=dest.relative_to(root.resolve())
+    if ("static" not in route.parts[:-1] or not re.fullmatch(r"[\w-]+(?:/[\w-]+)*",route.as_posix())
+            or any(item in route.parts for item in ("node_modules","vendor","tests","migrations"))):
+        return
+    return dict(destination=route.as_posix(), config=files[0].relative_to(root).as_posix(),
+                sha256=hashlib.sha256(data).hexdigest())
+
+
+def vite_index(files):
+    """Keep the generated index for the backend, bind entry names to actual assets."""
+    key = PurePosixPath(".vite/manifest.json")
+    metadata=PurePosixPath(".vite/dependencies.json")
+    if metadata in files:
+        items=json.loads(files[metadata])
+        require(isinstance(items,list) and all(isinstance(row,dict)
+              and all(isinstance(row.get(k),str) and row[k] for k in ("name","version"))
+              for row in items), "构建依赖清单无效")
+    if key not in files:
+        return
+    entries=json.loads(files[key])
+    require(isinstance(entries,dict) and entries, "Vite 构建索引为空")
+    entrypoints=0
+    for row in entries.values():
+        require(isinstance(row,dict) and isinstance(row.get("file"),str), "构建文件名缺失")
+        for name in [row["file"], *row.get("css",[])]:
+            require(isinstance(name,str) and PurePosixPath(name) in files, "构建索引引用未交付资源")
+        if row.get("isEntry") is True:
+            entrypoints+=1
+    require(entrypoints,"构建索引缺少入口")
+
+
+def unpack(raw, directory, *, require_index=True, vite=False):
     """No extractall, symlinks, writes into the checkout or executable server source."""
     files = {}
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as data:
@@ -274,10 +342,13 @@ def unpack(raw, directory, *, require_index=True):
                 and entry.isfile()
                 and not entry.issparse()
                 and path.parts
-                and all(not p.startswith(".") and "\\" not in p for p in path.parts)
+                and ((vite and path.as_posix() in (".vite/manifest.json",".vite/dependencies.json"))
+                     or all(not p.startswith(".") and "\\" not in p for p in path.parts))
                 and path not in files,
                 "资源包包含非普通文件或不安全路径",
             )
+            if vite and path.suffix.lower() in {".map", ".xml", ".txt", ".gz", ".br"}:
+                continue
             if path.suffix.lower() not in {
                 ".html",
                 ".css",
@@ -313,6 +384,8 @@ def unpack(raw, directory, *, require_index=True):
             }:
                 continue
             files[path] = data.extractfile(entry).read()
+    if vite:
+        vite_index(files)
     if require_index:
         require(
             any(path.name == "index.html" and value for path, value in files.items()),
@@ -360,8 +433,11 @@ def build_env(*, workspace_copy=False):
     return env
 
 
-def frontend_assets(sb, rel, image, angular=None):
-    if angular:
+def frontend_assets(sb, rel, image, angular=None, *, vite=None):
+    if vite:
+        require(vite==vite_destination(sb.root,rel), "前端输出声明已改变")
+        dest,cmd=vite["destination"],build_command(sb.root,rel)
+    elif angular:
         dest, cmd = angular
     else:
         dest = output_path(sb.root, rel)
@@ -369,6 +445,8 @@ def frontend_assets(sb, rel, image, angular=None):
             return False
         cmd = build_command(sb.root, rel)
     row = dict(workdir=rel, output=dest, command=cmd, image=image, state="blocked")
+    if vite:
+        row.update(vite=vite)
     sb.info.setdefault("static_builds", []).append(row)
     try:
         with workspace(
@@ -377,6 +455,7 @@ def frontend_assets(sb, rel, image, angular=None):
             compile_tools=True,
             node_compile=True,
             large_build=bool(angular) or member_build(sb.root, rel),
+            long_tests=True,
         ) as handle:
             args = (
                 "exec",
@@ -385,7 +464,12 @@ def frontend_assets(sb, rel, image, angular=None):
                 "/tmp/project/" + rel,
                 handle,
             )
+            row["phase"]="prepare"
             mount_modules(sb.root, rel, args, shared=bool(angular))
+            from . import build_steps
+            prep=row["preparation"]=build_steps.prepare(sb.root,rel,args)
+            require(all(x["exit_code"]==0 for x in prep),"前端构建前置条件未完成")
+            row["phase"]="build"
             result = docker(
                 *args,
                 "sh",
@@ -394,7 +478,7 @@ def frontend_assets(sb, rel, image, angular=None):
                 "builder",
                 *cmd,
                 capture=True,
-                timeout=220,
+                timeout=345,
                 check=False,
             )
             row.update(
@@ -402,6 +486,7 @@ def frontend_assets(sb, rel, image, angular=None):
                 output_sha256=hashlib.sha256(result.stdout).hexdigest(),
             )
             require(result.returncode == 0, "前端离线构建退出异常")
+            row["phase"]="transfer"
             raw = docker(
                 "exec",
                 handle,
@@ -414,8 +499,11 @@ def frontend_assets(sb, rel, image, angular=None):
                 capture=True,
                 timeout=60,
             ).stdout
-            row["files"] = unpack(raw, sb.root / dest)
-            row["state"] = "ready"
+            row["files"] = unpack(raw, sb.root / dest, require_index=not vite, vite=bool(vite))
+            if vite:
+                for f in row["files"]:
+                    f["path"] = dest+"/"+f["path"]
+            row.update(state="ready",phase="delivered")
             return True
     except (ValueError, OSError, tarfile.TarError) as exc:
         row["reason"] = str(exc) if type(exc) is ValueError else type(exc).__name__

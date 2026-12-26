@@ -44,7 +44,7 @@ CHALLENGE = re.compile(
     r"(?i)(?:captcha|altcha|verification code|one.time (?:code|password)|verify your email|check your inbox|two.factor|otp\b|验证码|邮箱验证|邮件激活)"
 )
 AUTH_PATH = re.compile(
-    r"(?i)/(?:[^/]+/)*(?:setup(?:[-_]\w+)?|install(?:ation)?|sign[-_]?(?:up|in)|register|log[-_]?in|signup|auth)(?:\.php)?/?$"
+    r"(?i)/(?:[^/]+/)*(?:setup(?:[-_]\w+)?|install(?:ation)?|sign[-_]?(?:up|in)|register|log[-_]?in(?:[-_]check)?|signup|auth)(?:\.php)?/?$"
 )
 SESSION = re.compile(
     r"\b(?:log[\s-]?out|sign[\s-]?out|my account|account settings)\b|退出登录|注销",
@@ -60,7 +60,12 @@ KIND = re.compile(
     r"(?i)^(?:emailorusername|usernameoremail|loginid|accountname)\s*$|(?:^|[^a-z])(?:user(?:name)?|account|login|e-?mail|nickname|name)(?:$|[^a-z])|用户名|账户|邮箱"
 )
 FORM_JS = """form => [...form.querySelectorAll('input,textarea,select')].map((x,n)=>({
-    n,type:x.type,name:[x.name,x.id,x.placeholder,x.autocomplete,...(x.labels||[])].map(v=>typeof v==='string'?v:v?.innerText).join(' '),
+    n,type:x.type,name:[x.name,x.id,x.placeholder,x.autocomplete,...(x.labels||[])].map(v=>typeof v==='string'?v:
+      x.type!=='password'?v?.innerText:(()=>{
+        const l=v.cloneNode(true);
+        l.querySelectorAll('a,button').forEach(el=>el.remove());
+        return l.textContent
+      })()).join(' '),
     visible:!!(x.getClientRects().length && getComputedStyle(x).visibility!='hidden'),
     required:x.required,disabled:x.disabled,empty:!x.value,checked:x.checked,
     choices:x.tagName==='SELECT'?[...x.options].map(o=>o.value):x.type==='radio'?[x.value]:[]
@@ -146,6 +151,8 @@ def root_sign_in(destination, labels):
         r"(?i)sign[-_ ]?up|register|setup|install|create|初始化|注册|创建", labels[0]
     ):
         return False
+    if re.fullmatch(r"(?i)/(?:[\w-]+/)*log[-_]?in[-_]check/?",destination):
+        return bool(SIGN_IN.fullmatch(labels[0].strip()))
     return bool(
         re.fullmatch(
             r"(?i)/(?:[^/]+/)*(?:log[-_]?in|sign[-_]?in|session|auth)(?:\.php)?/?",
@@ -1044,13 +1051,17 @@ async def prepare(sb, *, entry="/"):
                     )
                     and (login := await _artisan_login(page, sb.origin))
                 ):
-                    from .artisan_identity import provision
-
+                    is_console=sb.info["php_initialization"].get("profile",{}).get("kind")=="doctrine_migrate"
+                    if is_console:
+                        from .console_identity import provision
+                    else:
+                        from .artisan_identity import provision
+                    source="console" if is_console else "artisan"
                     fixture = await asyncio.to_thread(provision, sb)
                     if fixture:
                         values = fixture
-                        role = sb.info["identity_artisan"]["actor"]
-                        evidence["method"] = "declared_artisan"
+                        role = sb.info["identity_"+source]["actor"]
+                        evidence["method"] = "declared_"+source
                         await context.close()
                         context = await browser.new_context(
                             service_workers="block", accept_downloads=False
@@ -1058,7 +1069,7 @@ async def prepare(sb, *, entry="/"):
                         network = dict(
                             phase="inspect",
                             provisioned=True,
-                            prefer_email=True,
+                            prefer_email=not is_console or "username" not in sb.info["identity_console"]["arguments"],
                             entry=login[0],
                             artisan_form=login,
                         )

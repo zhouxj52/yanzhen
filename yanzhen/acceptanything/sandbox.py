@@ -115,8 +115,9 @@ def dependency_files(root, kind):
         return mod + b"\0" + lock, {"go.mod": mod, "go.sum": lock}
     package = (root / "package.json").read_bytes()
     data = json.loads(package)
-    require(not str(data.get("packageManager","")).startswith("yarn@") and not (root / "yarn.lock").is_file(),
-            "缺少 Yarn 离线安装器，不使用 npm 替代")
+    if str(data.get("packageManager","")).startswith("yarn@") or (root / "yarn.lock").is_file():
+        from .classic_yarn import material
+        return material(root, package)
     workspace_lock = (root / "pnpm-lock.yaml").is_file() and (
         root / "pnpm-workspace.yaml"
     ).is_file()
@@ -162,7 +163,10 @@ def dependency_files(root, kind):
         lock = (root / "pnpm-lock.yaml").read_bytes()
         from . import pnpm
 
-        table = pnpm.load(lock, data)
+        from .node_tools import selected
+
+        tool, _ = selected(root, data)
+        table = pnpm.load(lock, {**data, "packageManager": tool})
         files["pnpm-lock.yaml"] = lock
         members = set(table["importers"]) - {"."}
         if members:
@@ -194,7 +198,7 @@ def dependency_files(root, kind):
     return package, files
 
 
-def deps(root, kind, record, *, public=False, npm=None):
+def deps(root, kind, record, *, public=False, npm=None, snapshot=None):
     key, files = dependency_files(root, kind)
     runtime = None
     if kind == "go":
@@ -246,15 +250,25 @@ def deps(root, kind, record, *, public=False, npm=None):
                     )
                 )
             key += b"\0" + image.encode()
+    executable = npm_version = None
     if kind == "js":
         data = json.loads(files["package.json"])
         version = data.get("devEngines", {}).get("runtime", {}).get(
             "version"
         ) or data.get("engines", {}).get("node", "")
-        if not version and "pnpm-lock.yaml" in files:
-            from .pnpm import manager
-
-            if manager(data).startswith(("pnpm@11.", "pnpm@12.")):
+        from .node_tools import selected, npm_pin
+        if "pnpm-lock.yaml" in files:
+            executable, pin = selected(root, data)
+            if pin:
+                record.append(pin)
+                version = version or pin["node"]
+                key += b"\0" + executable.encode()
+            if not version and executable.startswith(("pnpm@11.", "pnpm@12.")):
+                version = "24"
+        if "package-lock.json" in files and (npm_version := npm_pin(data)):
+            key += b"\0" + npm_version.encode() + b"\0" + files["package.json"]
+            record.append(dict(stack="js",source="engines.npm",selected=npm_version))
+            if not version and npm_version.startswith(("npm@11.", "npm@12.")):
                 version = "24"
         if not version and "pnpm-workspace.yaml" in files:
             declared = set(
@@ -265,8 +279,25 @@ def deps(root, kind, record, *, public=False, npm=None):
             )
             if len(declared) == 1:
                 version = declared.pop()
+        if "yarn.lock" in files:
+            if not version:
+                from .node_tools import node_ci
+                pin = node_ci(snapshot or root)
+                if pin:
+                    record.append(pin)
+                    version = pin["selected"]
+                else:
+                    version = "24"
         match = re.match(r"^\s*(?:>=|\^|~|=|v)?\s*(\d+)", str(version))
-        if match and int(match[1]) in {20, 24, 26}:
+        require("yarn.lock" not in files or match, "无法确定 Yarn 所需 Node 版本")
+        if match and (int(match[1]) in {20, 24, 26} or "yarn.lock" in files):
+            if "yarn.lock" in files:
+                require(match[1] in {"20","22","24"}, "当前 Yarn Classic 运行时不满足 Node 声明")
+                from . import classic_yarn
+                entries = classic_yarn.sources(files["yarn.lock"])
+                record.append(dict(stack="js",source="offline-yarn",manager="yarn@"+classic_yarn.PIN,
+                                   packages=len(entries),legacy_integrity=sum(x[1]=="sha1" for x in entries.values()),
+                                   lock_sha256=hashlib.sha256(files["yarn.lock"]).hexdigest()))
             tag = "node:" + match[1] + "-alpine"
             image, runtime = obtain(tag, ["mirror.gcr.io/library/" + tag])
             key += b"\0" + image.encode() + b"\0" + files["package.json"]
@@ -324,10 +355,10 @@ def deps(root, kind, record, *, public=False, npm=None):
                         integrity="go.sum + go mod verify",
                     )
                 )
+            if npm_version:
+                recipe = recipe.replace("WORKDIR /deps", "RUN npm install --global --ignore-scripts --no-audit --no-fund "
+                                        + npm_version + " && test $(npm -v) = " + npm_version.split("@")[1] + "\nWORKDIR /deps")
             if "pnpm-lock.yaml" in files:
-                from .pnpm import manager
-
-                executable = manager(json.loads(files["package.json"]))
                 recipe = recipe.replace(
                     "COPY package*.json ./", "COPY package.json pnpm-lock.yaml ./"
                 ).replace(
@@ -382,6 +413,9 @@ def deps(root, kind, record, *, public=False, npm=None):
                 record.append(
                     dict(stack="js", source="offline-native", packages=addons)
                 )
+            if "yarn.lock" in files:
+                classic_yarn.mirror(Path(tmp), files["yarn.lock"])
+                recipe = classic_yarn.recipe(runtime)
             (Path(tmp) / "Dockerfile").write_text(recipe)
             platform = []
             if runtime:
@@ -632,6 +666,32 @@ def services_env(s, services, dbpass):
     return result
 
 
+class StartupProgress:
+    """Credit actual stage transitions and increasing compiler units only.
+
+    Requests, CPU time, an alive PID, a repeated marker and a changing log of
+    HTTP errors cannot reset the idle window. Service readiness still needs HTTP.
+    """
+    def __init__(self, stages):
+        self.remaining=list(stages)
+        self.stage=None
+        self.units=0
+
+    def observe(self, marker, units=""):
+        changed=False
+        if marker in self.remaining:
+            self.stage=marker
+            self.units=0
+            self.remaining=self.remaining[self.remaining.index(marker)+1:]
+            changed=True
+        if (marker==self.stage and marker in ("compile","migrate") and re.fullmatch(r"[0-9]{1,12}",units)
+                and int(units)>self.units):
+            self.units=int(units)
+            changed=True
+        if changed:
+            return dict(stage=self.stage,**({"units":self.units} if self.stage in ("compile","migrate") else {}))
+
+
 class Sandbox:
     def __init__(self, identifier, project):
         self.project = project
@@ -778,14 +838,16 @@ class Sandbox:
             self.info["warnings"].append(
                 tag + " 不可用，使用本机 " + actual + "，不核验对象存储兼容性"
             )
-        args, env, probe = [], {}, None
+        args, env = [], {}
         if kind == "postgres":
             env = dict(
                 POSTGRES_USER="runner",
                 POSTGRES_DB="test",
                 POSTGRES_PASSWORD=self.secret,
             )
-            probe = ["pg_isready", "-U", "runner", "-d", "test"]
+        elif kind == "mysql":
+            env = dict(MYSQL_DATABASE="test", MYSQL_USER="runner", MYSQL_PASSWORD=self.secret,
+                       MYSQL_RANDOM_ROOT_PASSWORD="yes")
         elif kind == "mariadb":
             env = dict(
                 MARIADB_DATABASE="test",
@@ -793,10 +855,8 @@ class Sandbox:
                 MARIADB_PASSWORD=self.secret,
                 MARIADB_RANDOM_ROOT_PASSWORD="yes",
             )
-            probe = ["healthcheck.sh", "--connect", "--innodb_initialized"]
         elif kind == "redis":
             args = ["redis-server", "--appendonly", "yes"]
-            probe = ["redis-cli", "ping"]
         elif kind == "minio/minio":
             args = ["server", "/data"]
             env = dict(MINIO_ROOT_USER="runner", MINIO_ROOT_PASSWORD=self.secret)
@@ -805,18 +865,14 @@ class Sandbox:
                 QDRANT__SERVICE__HOST="0.0.0.0",
                 QDRANT__STORAGE__PERFORMANCE__MAX_SEARCH_THREADS="2",
             )
-        ident = self.start(
+        self.start(
             name, image, args, env, provider=not actual.startswith("yz-provider:")
         )
         self.info["services"][-1].update(
             provider=actual, requested=kind + ":" + version
         )
-        if probe:
-            for _ in range(50):
-                if docker("exec", ident, *probe, check=False).returncode == 0:
-                    return
-                time.sleep(0.35)
-            raise ValueError(name + " 未通过就绪检查")
+        from .provider_readiness import wait_for_provider
+        wait_for_provider(self.info["services"][-1], kind)
 
     def prepare(self):
         copy_snapshot(
@@ -917,7 +973,7 @@ class Sandbox:
                     runner.startswith("npm-build")
                     and any(
                         (self.root / rel / lock).is_file()
-                        for lock in ("package-lock.json", "pnpm-lock.yaml")
+                        for lock in ("package-lock.json", "pnpm-lock.yaml", "yarn.lock")
                     )
                 )
                 or runner in {"mocha", "jest", "vitest", "tap"}
@@ -937,6 +993,7 @@ class Sandbox:
                         "js",
                         self.info["dependencies"],
                         npm=inputs.get("npm", {}).get(rel),
+                        **({"snapshot": self.root} if (self.root / rel / "yarn.lock").is_file() else {}),
                     )
                 except (
                     ValueError,
@@ -1348,12 +1405,12 @@ class Sandbox:
         self.primary = (name, 8080)
         self.library = rows
 
-    def go(self, name, path, image):
+    def go(self, name, path, image, *, trial=None):
         runners = self.project["runners"]
         runners.pop("undetected", None)
         runners["go-test"] = image
         self.project["workdirs"]["go-test"] = path.relative_to(self.root).as_posix()
-        if any(
+        if not trial and any(
             re.search(
                 r'\bexec\.Command(?:Context)?\([^\n]*?"(?:git|bash|ssh-keygen)"',
                 read(p),
@@ -1375,6 +1432,10 @@ class Sandbox:
         ]
         origin = go_container_root(self.root, path, candidates)
         ports = port_hints(origin)
+        if trial is not None:
+            require(trial["port"] in ports, "端口不在声明范围")
+            candidates = [p for p in candidates if p.relative_to(path).as_posix() == trial["entry"]]
+            ports = [trial["port"]]
         require(
             len(ports) == 1 and 1024 <= ports[0] <= 65535 and len(candidates) == 1,
             "Go 服务需要唯一 main 入口和 EXPOSE 端口",
@@ -1475,9 +1536,9 @@ class Sandbox:
             [
                 "-c",
                 setup
-                + "go build "
+                + "echo compile > /tmp/.yz-stage; go build -v "
                 + ("-tags " + embedded["tag"] + " " if embedded else "")
-                + '-ldflags="$2" -p=1 -mod=readonly -o /tmp/app "$1" && shift 2 && cd /tmp && exec /tmp/app "$@"',
+                + '-ldflags="$2" -p=2 -mod=readonly -o /tmp/app "$1" 2>/tmp/.yz-compile && shift 2 && cd /tmp && echo serve > /tmp/.yz-stage && exec /tmp/app "$@" || { tail -n 20 /tmp/.yz-compile >&2; exit 1; }',
                 "launch",
                 target,
                 flags,
@@ -1492,6 +1553,7 @@ class Sandbox:
         self.primary = (name, ports[0])
         self.info["services"][-1].update(
             entry="go build " + target,
+            stages=["compile","serve"],
             port=ports[0],
             metadata=metadata,
             arguments=extra,
@@ -1539,6 +1601,9 @@ class Sandbox:
             "proxy_pass ",
             "proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection $connection_upgrade; proxy_pass ",
         )
+        from . import static_delivery
+        routing,mounts=static_delivery.edge(self)
+        front+=routing
         path.write_text(
             "map $http_upgrade $connection_upgrade { default upgrade; '' close; } server { listen 80; "
             + front
@@ -1551,6 +1616,7 @@ class Sandbox:
             extras=[
                 "--mount",
                 f"type=bind,source={path},target=/etc/nginx/conf.d/default.conf,readonly",
+                *mounts,
             ],
         )
         call("network", "connect", self.network(False), gateway)
@@ -1621,38 +1687,46 @@ class Sandbox:
             def home_ok(response):
                 if page_ok(response):
                     return True
-                if not response.is_redirect:
-                    return False
-                # Rebuild only a local GET, using the same path constraints
-                # as the read-only explorer. Never forward opaque parameters.
-                location = response.headers.get("location", "")
-                if not location or re.search(r"[\x00-\x20\\]", location):
-                    return False
-                try:
-                    dest = urlsplit(location)
-                except ValueError:
-                    return False
-                if (
-                    dest.netloc or dest.scheme
-                ) and f"{dest.scheme}://{dest.netloc}" != self.origin:
-                    return False
-                if not path_ok(dest.path) or location.startswith("//") or dest.fragment:
-                    return False
-                if dest.query and not re.fullmatch(
-                    r"(?i)(next|return_url)=(?:/|%2f)", dest.query
-                ):
-                    return False
-                if combined and (
-                    dest.path.startswith("/api/") or dest.path == "/openapi.json"
-                ):
-                    return False
-                landing = client.get(
-                    dest.path + ("?" + dest.query if dest.query else "")
-                )
-                history["redirect_" + str(landing.status_code)] = (
-                    history.get("redirect_" + str(landing.status_code), 0) + 1
-                )
-                return page_ok(landing)
+                # Login and locale selectors can redirect in sequence. Check every
+                # hop before issuing a fresh local GET, including loop detection.
+                seen = {response.request.url.raw_path}
+                for _ in range(client.max_redirects):
+                    if not response.is_redirect:
+                        return False
+                    location = response.headers.get("location", "")
+                    if not location or re.search(r"[\x00-\x20\\]", location):
+                        return False
+                    try:
+                        dest = urlsplit(location)
+                    except ValueError:
+                        return False
+                    if (
+                        dest.netloc or dest.scheme
+                    ) and f"{dest.scheme}://{dest.netloc}" != self.origin:
+                        return False
+                    if not path_ok(dest.path) or location.startswith("//") or dest.fragment:
+                        return False
+                    if dest.query and not re.fullmatch(
+                        r"(?i)(next|return_url)=(?:/|%2f)", dest.query
+                    ):
+                        return False
+                    if combined and (
+                        dest.path.startswith("/api/") or dest.path == "/openapi.json"
+                    ):
+                        return False
+                    path = dest.path + ("?" + dest.query if dest.query else "")
+                    raw_path = httpx.URL(path).raw_path
+                    if raw_path in seen:
+                        return False
+                    seen.add(raw_path)
+                    response = client.get(path)
+                    key = "redirect_" + str(response.status_code)
+                    history[key] = history.get(key, 0) + 1
+                    if page_ok(response):
+                        history["landing"] = dict(path=dest.path, status=response.status_code,
+                                                  hops=len(seen)-1)
+                        return True
+                return False
 
             def alternate():
                 entries = ["/api/", "/api/v1/", "/api/v2/"]
@@ -1707,14 +1781,33 @@ class Sandbox:
                 MANAGED_ORIGINS.add(self.origin)
 
             alternate_path = None
-            for _ in range(
-                600
-                if any(
-                    str(s.get("entry", "")).startswith("go build ")
-                    for s in self.info["services"]
-                )
-                else 200
-            ):
+            primary = next((s for s in self.info["services"] if self.primary and s.get("name") == self.primary[0]), {})
+            progress = StartupProgress(primary.get("stages", []))
+            start_time = time.monotonic()
+            retries = 600 if str(primary.get("entry", "")).startswith("go build ") or progress.remaining else 200
+            count = 0
+            while count < retries:
+                count += 1
+                if progress.remaining and (not progress.stage and count==1 or count % 15 == 0):
+                    cid = self.services[self.primary[0]]
+                    marker = call("exec",cid,"sh","-c",
+                                  "test -f /tmp/.yz-stage && test ! -L /tmp/.yz-stage && head -c 20 /tmp/.yz-stage",check=False)
+                    units = ""
+                    if marker in ("compile","migrate") and (marker==progress.stage or marker in progress.remaining):
+                        progress_command = (
+                            "test -f /tmp/.yz-compile && test ! -L /tmp/.yz-compile && wc -l < /tmp/.yz-compile"
+                            if marker=="compile" else
+                            "test -f /tmp/.yz-migrations && test ! -L /tmp/.yz-migrations && "
+                            "grep -Ec 'Applying [[:alnum:]_.]+.* OK|\\[info\\] Migration [^ ]+ migrated|[.] +DONE' /tmp/.yz-migrations || true"
+                        )
+                        units=call("exec",cid,"sh","-c",progress_command,check=False).strip()
+                    event = progress.observe(marker,units)
+                    if event:
+                        self.info.setdefault("startup", []).append(dict(
+                            service=self.primary[0], **event,
+                            elapsed_ms=round((time.monotonic()-start_time)*1000)))
+                        count=0
+                        retries=600 if progress.remaining else 200
                 try:
                     response = client.get("/openapi.json" if combined else "/")
                     code = str(response.status_code)

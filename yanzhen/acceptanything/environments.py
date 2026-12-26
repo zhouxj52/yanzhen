@@ -173,7 +173,7 @@ def _django_manifest(snapshot, *, runtime=False, version=None):
 
 
 def framework_image(
-    root, stack, record, *, runtime=False, version=None, tools=True, pin=None
+    root, stack, record, *, runtime=False, version=None, tools=True, pin=None, build_tools=()
 ):
     recipe = (ROOT / "scripts" / "fusion-runner" / ("Dockerfile." + stack)).read_bytes()
     files = {"Dockerfile": recipe}
@@ -182,6 +182,7 @@ def framework_image(
         manifest, folder, declaration = _django_manifest(
             root, runtime=runtime, version=version
         )
+        requirements_digest = hashlib.sha256(manifest).hexdigest()
         files["requirements.txt"] = manifest
         version_tag = (
             python_tag(folder)
@@ -224,7 +225,7 @@ def framework_image(
                 hashed=len(declaration.hashes),
                 python=version_tag,
                 profile="runtime" if runtime else "full",
-                manifest_sha256=hashlib.sha256(manifest).hexdigest(),
+                manifest_sha256=requirements_digest,
                 selected=[Requirement(v).name for v in manifest.decode().splitlines()],
             )
         )
@@ -271,7 +272,7 @@ def framework_image(
                 b"libpq5 libcurl4 ca-certificates " + " ".join(libs).encode(),
             )
             record.append(dict(stack=stack, source="shared-libraries", packages=libs))
-        extend(files, folder, version_tag, arch, record)
+        extend(files, folder, version_tag, arch, record, build_tools=build_tools)
         recipe = files["Dockerfile"]
     if stack == "django":
         from .configuration import system_packages
@@ -334,6 +335,13 @@ def framework_image(
                 raise ValueError("框架依赖构建超时") from exc
             if build.returncode:
                 reason = diagnostic(build.stderr)
+                wheel_error = None
+                if stack == "django" and b"AS wheels" in recipe:
+                    from .build_profiles import missing
+                    uv = next((r for r in reversed(record) if r.get("source") == "uv-direct"), {})
+                    wheel_error = missing(build.stderr, uv.get("archives", []))
+                    if wheel_error:
+                        reason = "隔离源码构建缺少工具 " + wheel_error["tool"]
                 record.append(
                     dict(
                         stack=stack,
@@ -342,11 +350,17 @@ def framework_image(
                         exit=build.returncode,
                         reason=reason,
                         diagnostic_sha256=hashlib.sha256(build.stderr).hexdigest(),
+                        **(dict(requirement_sha256=requirements_digest,
+                                profile="runtime" if runtime else "full")
+                           if stack == "django" else {}),
+                        **(dict(wheel_error=wheel_error, lock_sha256=uv["lock_sha256"])
+                           if wheel_error else {}),
                     )
                 )
                 if (
                     stack == "django"
                     and packages
+                    and not wheel_error
                     and not reason.startswith(
                         ("缺少可安装发行包", "依赖摘要与锁文件不符")
                     )
@@ -367,6 +381,7 @@ def framework_image(
                         version=version,
                         tools=False,
                         pin=pin,
+                        build_tools=build_tools,
                     )
                 raise ValueError("框架构建未完成 " + reason)
             image = local(tag)
@@ -430,6 +445,15 @@ def stage_static(sb):
             continue
         root = sb.root / rel
         image = sb.project["runners"].get(runner)
+        if image and (root/"package.json").is_file():
+            from .assets import vite_destination, frontend_assets
+            try:
+                if endpoint := vite_destination(sb.root,rel):
+                    frontend_assets(sb,rel,image,vite=endpoint)
+                    continue
+            except (TypeError, ValueError, KeyError, AttributeError, OSError, RecursionError):
+                sb.issues.append("前端构建交付目标未核验 " + rel)
+                continue
         if image and (root / "angular.json").is_file():
             from .assets import angular_bundle, frontend_assets
 
@@ -444,7 +468,7 @@ def stage_static(sb):
         lock = next(
             (
                 v
-                for v in ("package-lock.json", "pnpm-lock.yaml")
+                for v in ("package-lock.json", "pnpm-lock.yaml", "yarn.lock")
                 if (root / v).is_file()
             ),
             None,
@@ -465,7 +489,8 @@ def stage_static(sb):
                 cmd = (
                     ["pnpm", "--config.verify-deps-before-run=false", "run", "build"]
                     if lock == "pnpm-lock.yaml"
-                    else ["npm", "--offline", "run", "build"]
+                    else ["yarn", "--offline", "--non-interactive", "run", "build"]
+                    if lock == "yarn.lock" else ["npm", "--offline", "run", "build"]
                 )
                 cmd[-1] = declared_asset_build(root)
                 row["command"] = cmd
@@ -646,6 +671,46 @@ def serve_django(sb, app):
     raise ValueError("框架运行环境不可用，见环境尝试记录")
 
 
+def django_command(root, app):
+    """Bind a complete declared suite. Never expand arbitrary wrappers or test labels."""
+    import shlex
+
+    local = app / "pyproject.toml"
+    if local.is_file() and not local.is_symlink():
+        try:
+            spec = tomllib.loads(read(local))
+        except (ValueError, RecursionError):
+            spec = {}
+        tool = spec.get("tool")
+        # A nested module may be invoked via a task runner from its own cwd.
+        for name in ("taskipy", "poe"):
+            config = tool.get(name) if isinstance(tool, dict) else None
+            tasks = config.get("tasks") if isinstance(config, dict) else None
+            value = tasks.get("test") if isinstance(tasks,dict) else None
+            if isinstance(value,dict):
+                value = value.get("cmd")
+            if not isinstance(value,str):
+                continue
+            try:
+                args = shlex.split(value)
+            except ValueError:
+                continue
+            if (args[:3] in (["python","manage.py","test"], ["python3","manage.py","test"])
+                    and all(x in {"--pattern=test*.py", "--noinput", "--no-input"} for x in args[3:])):
+                return local.relative_to(root).as_posix() + "#tool." + name + ".tasks.test"
+    paths = [*sorted((app / ".github/workflows").glob("*.y*ml")), *sorted(app.glob("README*")), app / "tox.ini"]
+    suite = re.compile(
+        r"(?m)^[ \t]*(?:(?:- )?run:[ \t]*|\$[ \t]+|commands[ \t]*=[ \t]*)?"
+        r"(?:python(?:3(?:\.\d+)?)?[ \t]+)?(?:\./)?manage\.py[ \t]+test"
+        r"(?:[ \t]+(?:--no-?input|--pattern=test\*\.py))*[ \t]*$"
+    )
+    for path in paths:
+        if (not path.is_symlink() and path.is_file() and path.resolve().is_relative_to(root.resolve())
+                and suite.search(read(path))):
+            return path.relative_to(root).as_posix()
+    return None
+
+
 def launch(sb, image, rel, module):
     runners = sb.project["runners"]
     for k in ["undetected", "pytest"]:
@@ -656,16 +721,8 @@ def launch(sb, image, rel, module):
     sb.project["workdirs"]["django-test"] = rel
     sb.project["django_settings"] = module[1]
     project = sb.project
-    docs = [
-        *(sb.root / ".github/workflows").glob("*.y*ml"),
-        *sb.root.glob("README*"),
-        sb.root / "tox.ini",
-    ]
-    basis = next(
-        (p for p in docs if re.search(r"\bmanage\.py\s+test\b", read(p))), None
-    )
-    if basis and rel == ".":
-        project["django_command"] = basis.relative_to(sb.root).as_posix()
+    if command := django_command(sb.root, sb.root / rel):
+        project["django_command"] = command
     from .configuration import (
         django_storage,
         django_variables,
@@ -741,7 +798,11 @@ def launch(sb, image, rel, module):
         and ":memory:" not in storage.values()
         or postgres
     )
-    init = "python manage.py migrate --noinput --verbosity=0; " if pre_migrate else ""
+    from . import static_delivery
+    settings=(sb.root/rel).joinpath(*module[1].split(".")).with_suffix(".py")
+    static_delivery.stage(sb,settings,sb.root/rel)
+    init = ("echo migrate > /tmp/.yz-stage; python -u manage.py migrate --noinput --verbosity=1 > /tmp/.yz-migrations; "
+            if pre_migrate else "")
     ident = sb.start(
         "application",
         image,
@@ -750,7 +811,9 @@ def launch(sb, image, rel, module):
             binding
             + 'cp -R /source /tmp/project; cd "/tmp/project/$1"; '
             + init
-            + "python /runner.py; exec python manage.py runserver --noreload 0.0.0.0:8000",
+            + "echo fixtures > /tmp/.yz-stage; python /runner.py; echo serve > /tmp/.yz-stage; "
+            + "exec python manage.py runserver --noreload "
+            + "0.0.0.0:8000",
             "runner",
             rel,
         ],
@@ -763,15 +826,22 @@ def launch(sb, image, rel, module):
             f"type=bind,source={runner},target=/runner.py,readonly",
             "--mount",
             f"type=bind,source={runner.with_name('declared_data.py')},target=/declared_data.py,readonly",
+            "--mount",
+            f"type=bind,source={runner.with_name('runtime_catalog.py')},target=/runtime_catalog.py,readonly",
         ],
     )
     sb.primary = ("application", 8000)
-    sb.info["services"][-1].update(entry=rel + "/manage.py runserver", port=8000)
+    sb.info["services"][-1].update(entry=rel + "/manage.py runserver", port=8000,
+                                  staticfiles=bool(getattr(sb,"delivery_root",None)),
+                                  stages=(["migrate"] if pre_migrate else []) + ["fixtures","serve"])
     sb.gateway()
+    static_delivery.verify(sb)
     data = call("exec", ident, "cat", "/tmp/.fixtures")
     import json
 
     state = json.loads(data)
+    sb.catalog = state.pop("catalog", {})
+    sb.principals = state.pop("principals", {})
     sb.project["runtime_directories"] = state.get("directories", [])
     sessions = state.pop("sessions")
     for name, pair in sessions.items():
@@ -800,7 +870,9 @@ def launch(sb, image, rel, module):
         if session_id != cookie:
             sb.sessions[actor] = {session_id: session, cookie: value}
             sb.headers[actor] = {"X-CSRFToken": token}
-    sb.info["state"] = dict(framework="django", roles=list(sb.sessions), **state)
+    from .prerequisites import identities
+    sb.info["state"] = dict(framework="django", roles=list(sb.sessions),
+                            principals=identities(sb), **state)
     sb.issues.extend("测试身份准备失败 " + x for x in state["issues"])
 
 
@@ -931,7 +1003,7 @@ def serve_php(sb, *, runtime=None, profile=None):
         require(not configs and vendor == "vendor", "PHP 多种初始化方式冲突")
         name = ""
         php_runtime.prepare(sb, profile, extras)
-        install += php_runtime.bundle(sb, extras) + php_runtime.SETUP
+        install = "echo install > /tmp/.yz-stage; " + install + php_runtime.bundle(sb, extras) + php_runtime.SETUP
     elif configs:
         sample = configs[0]
         name = sample.name.replace("-sample.php", ".php")
@@ -987,6 +1059,8 @@ def serve_php(sb, *, runtime=None, profile=None):
     )
     sb.primary = ("application", 8080)
     sb.info["services"][-1].update(entry=str(Path(entry) / "index.php"), port=8080)
+    if profile:
+        sb.info["services"][-1]["stages"] = ["install","migrate","serve"]
     try:
         sb.gateway()
     except Exception:

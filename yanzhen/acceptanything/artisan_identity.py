@@ -137,7 +137,7 @@ def select(raw):
         return options[0]
 
 
-def _owned(sb):
+def _owned(sb, *, framework="artisan"):
     setup = sb.info.get("php_initialization") or {}
     if (
         sb.origin not in MANAGED_ORIGINS
@@ -146,7 +146,8 @@ def _owned(sb):
         or not sb.info.get("ready")
         or sb.primary != ("application", 8080)
         or setup.get("state") != "service_responded"
-        or setup.get("profile", {}).get("kind") != "artisan_migrate"
+        or framework not in ("console","artisan")
+        or setup.get("profile", {}).get("kind") != ("doctrine_migrate" if framework=="console" else "artisan_migrate")
         or setup.get("profile", {}).get("mode") != "isolated_new_database"
         or sb.sessions
         or sb.library
