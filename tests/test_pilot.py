@@ -439,3 +439,32 @@ def test_stalled_client_reopened_without_resubmitting(monkeypatch):
     assert observed[0] is not observed[1]
     assert observed[0].network_budget >= observed[1].network_budget
     assert not any(x["kind"] == "create" for x in j["steps"][1]["choices"])
+
+
+def test_navigation_dedupe_does_not_starve_next_batch(monkeypatch):
+    def pairs(groups):
+        first = list(groups)[0]
+        yield [first]
+        yield [dict(first, id="next-goal")]
+
+    monkeypatch.setattr(pilot, "chunks", pairs)
+    j, _ = asyncio.run(
+        site(Decisions([("reload", ""), ("stop", ""), ("reload", ""), ("stop", "")]))
+    )
+    assert [b["operations"] for b in j["batches"]] == [1, 1]
+    assert [b["decisions"] for b in j["batches"]] == [2, 2]
+    assert j["steps"][2]["goal"] == "next-goal"
+    assert all(not b["unattempted"] for b in j["batches"])
+
+
+def test_uncertain_write_stays_blocked_in_new_batch(monkeypatch):
+    monkeypatch.setattr(pilot, "chunks", lambda groups: [list(groups)] * 2)
+    j, values = asyncio.run(
+        site(Decisions([("create", ""), ("stop", ""), ("stop", "")]), refuse=True)
+    )
+    assert not values
+    assert j["steps"][0]["write_unconfirmed"]
+    assert len(j["batches"]) == 2
+    assert j["batches"][1]["operations"] == 0
+    assert j["batches"][1]["unattempted"] == ["spec"]
+    assert not any(o["kind"] == "create" for o in j["steps"][-1]["choices"])

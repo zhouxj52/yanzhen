@@ -721,8 +721,12 @@ class Explorer:
         return digest([view["actor"], view["path"], self.public([action])[0]])
 
     async def explore(self, group, j):
+        # Navigating away from a view while investigating one goal must not
+        # close that view to a later, independent goal. Submission locks,
+        # stalled actions and object identities stay global to the job.
         self.directory.focus(group)
         self.visited.clear()
+        self.explored.clear()
         stale = 0
         seen = set()
         history = []
@@ -1160,6 +1164,7 @@ class Explorer:
                 batch = {"goals": [x["id"] for x in group], "stop": "pending"}
                 j["batches"].append(batch)
                 prior_calls = len(self.model.calls)
+                prior_steps = len(j["steps"])
                 try:
                     async with asyncio.timeout(900):
                         batch["stop"] = await self.explore(group, j)
@@ -1169,6 +1174,22 @@ class Explorer:
                         leaf = self.model.calls[-1].get("underlying_call") or {}
                         if leaf.get("outcome") == "unknown":
                             batch["stop"] = "model_unknown"
+                finally:
+                    observations = j["steps"][prior_steps:]
+                    batch["decisions"] = len(observations)
+                    batch["operations"] = sum(
+                        row["status"] == "executed" for row in observations
+                    )
+                    batch["unattempted"] = [
+                        goal
+                        for goal in batch["goals"]
+                        if not any(
+                            row.get("goal") == goal
+                            and row["status"] == "executed"
+                            and row["action"]["kind"] not in {"switch", "catalog"}
+                            for row in observations
+                        )
+                    ]
                 if batch["stop"] == "model_unknown":
                     break
         finally:

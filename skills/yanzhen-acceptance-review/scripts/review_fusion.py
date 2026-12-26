@@ -2231,6 +2231,27 @@ def verify_pilot(s, p):
         len(calls) == len(j["steps"]) and len(leaves) == len(j["receipts"]),
         "探索调用数量不符",
     )
+    if any("decisions" in b for b in j["batches"]):
+        offset = 0
+        for batch in j["batches"]:
+            length = batch["decisions"]
+            check(type(length) is int and length >= 0, "探索批次长度不符")
+            window = j["steps"][offset : offset + length]
+            offset += length
+            used = [row for row in window if row["status"] == "executed"]
+            touched = {
+                r["goal"]
+                for r in used
+                if r["action"]["kind"] not in {"switch", "catalog"}
+            }
+            check(
+                all(row["batch"] == batch["goals"] for row in window)
+                and len(used) == batch["operations"]
+                and batch["unattempted"]
+                == [key for key in batch["goals"] if key not in touched],
+                "探索目标与批次执行情况不一致",
+            )
+        check(offset == len(j["steps"]), "探索批次遗漏或多算步骤")
     reads = []
     writes = {}
     markers = set()

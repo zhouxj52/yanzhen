@@ -655,9 +655,21 @@ function explorationPanel(s) {
   const labels={catalog:"入口目录",fill:"填写",enter:"确认输入",open:"打开",reload:"刷新",home:"回到首页",reveal:"展开",switch:"切换身份",create:"创建",create_api:"接口创建",read_api:"接口读取",search:"检索"};
   const status={thinking:"规划中",dispatched:"执行中",executed:"已操作",stop:"已停止",blocked:"受阻"};
   const counts=steps.filter(r=>r.status==="executed").length;
+  const groups=j.batches || [];
+  const touched=new Set(steps.filter(r=>r.status==="executed" && !["switch","catalog"].includes(r.action?.kind)).map(r=>r.goal));
+  const planned=new Set(groups.flatMap(b=>b.goals||[]));
+  const policy=s.plan?.pilot;
+  if (policy) {
+    for (const id of policy.drafts || []) planned.add(id);
+    const covered=new Set((s.automation?.discovery?.blueprints || [])
+      .filter(b=>planned.has(b.id)).flatMap(b=>b.refs||[]));
+    for (const id of policy.required || []) if (!covered.has(id)) planned.add(id);
+  }
+  const pending=[...planned].filter(k=>!touched.has(k));
   return card("自主探索",
     '<div class="basis"><p>'+counts+' 步操作 · '+reads.length+' 次标记读回 · '+reads.filter(r=>r.cross_session).length+' 次跨会话读回</p>'+
     '<p class="muted">探索结果仅供复核，不计入验收通过。</p>'+
+    (pending.length?'<p>'+esc(pending.length+" 个探索目标尚无页面或接口操作")+'</p>':"")+
     steps.map((r,i)=>'<details><summary>'+esc([i+1,r.actor,labels[r.action?.kind],r.action?.label || r.action?.field || r.action?.actor,status[r.status]].filter(Boolean).join(" · "))+
     '</summary><p>'+esc([r.move?.purpose,r.reason,r.http && "HTTP "+r.http,r.action?.source==="inventory" && "路由清单",r.after?.path].filter(Boolean).join(" · "))+'</p>'+
     (r.countercheck?'<p>'+esc("检索对照 · "+r.countercheck.object+" · "+r.countercheck.actor+" · 上次命中 "+(r.countercheck.observed??"—")+" · 待核对"+(r.countercheck.next_query==="absent"?"无匹配条件":"清空后的结果"))+'</p>':"")+
