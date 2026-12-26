@@ -274,6 +274,27 @@ def fixture_plugins(root):
     return [p for name, p in providers.items() if name in requested]
 
 
+def build_issue(raw, code, resources):
+    """Separate shell launch failures from application test failures, without raw logs."""
+    from .runtime import diagnostic
+
+    if resources.get("oom_kill_delta", 0) > 0:
+        return "构建期间容器发生内存不足终止事件"
+    if code in (137, 143):
+        return "构建进程被信号终止，检查容器资源和日志"
+    if code == 127:
+        missing = re.search(
+            rb"(?im)^(?:/bin/)?(?:sh|bash): (?:(?:line )?[0-9]+: )?[a-z0-9_.-]+: (?:command )?not found\s*$",
+            raw,
+        )
+        if missing:
+            return "构建命令未找到，请核对隔离环境中的开发依赖和可执行路径"
+        return "构建进程退出码 127，待核对命令可用性和脚本返回值"
+    if code == 126:
+        return "构建进程退出码 126，待核对工具执行权限和脚本返回值"
+    return diagnostic(raw)
+
+
 def execute(project, runner, external=(), assets=None):
     image = project["runners"][runner]
     task = runner
@@ -495,8 +516,6 @@ def execute(project, runner, external=(), assets=None):
                     and len(diagnostics) == lines.count("error TS")
                     and all(code in TYPE_DIAGNOSTICS for _, code in diagnostics)
                 )
-                from .runtime import diagnostic
-
                 ok = proc.returncode == 0 and not resources.get("oom_kill_delta", 0)
                 return dict(
                     format="build",
@@ -506,13 +525,7 @@ def execute(project, runner, external=(), assets=None):
                     resources=resources,
                     diagnostic=None
                     if ok or mismatch
-                    else (
-                        "构建期间容器发生内存不足终止事件"
-                        if resources.get("oom_kill_delta", 0) > 0
-                        else "构建进程被信号终止，检查容器资源和日志"
-                        if proc.returncode in {137, 143}
-                        else diagnostic(raw)
-                    ),
+                    else build_issue(raw, proc.returncode, resources),
                     workdir=subdir,
                     complete=(ok or mismatch)
                     and not any(p["exit_code"] for p in prerequisites),

@@ -616,3 +616,13 @@ def test_local_asset_target_requires_both_ci_and_documentation(tmp_path):
     assert declared_asset_build(tmp_path) == "build"
     (tmp_path / "README.md").write_text("Use `npm run build:dev`.")
     assert declared_asset_build(tmp_path) == "build:dev"
+
+
+def test_shell_launch_failure_preserves_uncertainty_and_omits_log_text():
+    text = b"sh: 1: custom-build-helper: not found\n"
+    diagnostic = native.build_issue(text, 127, {})
+    assert "构建命令未找到" in diagnostic and "custom" not in diagnostic
+    assert "待核对" in native.build_issue(b"", 127, {})
+    assert "待核对" in native.build_issue(text, 126, {})
+    assert "内存不足" in native.build_issue(text, 127, {"oom_kill_delta": 1})
+    assert "构建命令未找到" not in native.build_issue(text, 1, {})
