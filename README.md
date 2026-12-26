@@ -6,6 +6,8 @@
 
 从首页进入「交付验收」或直接打开 `/fusion`。选择公开仓库后，可指定分支或完整提交号。工作台记录源码版本、独立需求出处、模型草案、可执行用例和逐步证据。需要手工审阅契约与操作计划时，可从首页进入「通用验收 Agent」。
 
+[openJiuwen 组件与安装说明](docs/生态使用与贡献说明.md) · [环境预演 Plugin](integrations/environment-plugin/environment-plugin/README.md) · [业务验收 Skill](skills/yanzhen-business-acceptance/SKILL.md) · [离线证据复核 Skill](skills/yanzhen-acceptance-review/SKILL.md) · [双角色 SwarmSkill](skills/yanzhen-acceptance-swarm/SKILL.md) · [只读 MCP](integrations/acceptance-mcp/README.md)
+
 在 Python 3.12 虚拟环境中，从仓库根目录启动工作台。以下示例使用 macOS 或 Linux，默认关闭模型调用。
 
 ```sh

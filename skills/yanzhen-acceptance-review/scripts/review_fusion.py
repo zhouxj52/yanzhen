@@ -436,12 +436,71 @@ def verify_drafts(s, d):
         "草案调用清单不完整",
     )
     expected = []
+    v2 = d.get("draft_version") == 2
+    check(
+        v2
+        or (
+            "draft_version" not in d
+            and all("material" not in b and "declined" not in b for b in batches)
+        ),
+        "草案版本不一致",
+    )
+    literal_pattern = re.compile(
+        r"(?<![A-Za-z0-9_./])(?:(?i:GET|POST|PUT|PATCH|HEAD|DELETE|OPTIONS)[ \t]+`?)?"
+        r"(?!(?<=[一-龥])/[A-Z][A-Za-z]*/?(?=[一-龥]))"
+        r"(?:https?://|/)[A-Za-z0-9_./:{}%~?&=+\-]*[A-Za-z0-9_/:}%~&=+\-]"
+        r"|`([^\n`]+)`"
+    )
+    seen = set()
+    retry = None
     for b in batches:
         call = b["call"]
         check(
             all(k in items and items[k]["origin"] != "withheld" for k in b["sources"]),
             "草案材料不存在",
         )
+        if v2:
+            material = digest(
+                [
+                    {
+                        "id": k,
+                        "version": items[k]["version"],
+                        "path": items[k].get("path", "@requirements"),
+                        "line": items[k]["line"],
+                        "text": items[k]["text"],
+                    }
+                    for k in b["sources"]
+                ]
+            )
+            check(
+                b["sources"]
+                and material == b["material"]
+                and not any(items[k].get("conflict") for k in b["sources"]),
+                "草案输入材料有变化",
+            )
+            if b["attempt"] == 1:
+                check(not seen.intersection(b["sources"]), "草案重复提交")
+                seen.update(b["sources"])
+            else:
+                check(b["attempt"] == 2 and retry == material, "草案重试无依据")
+            retry = None
+            c = calls[call - 1]
+            known = "unknown" not in (
+                c.get("outcome"),
+                (c.get("underlying_call") or {}).get("outcome"),
+            )
+            if b["state"] == "unavailable":
+                check(
+                    not b["declined"] and b["rejected"] == 0, "未获取草案却报告了拒收项"
+                )
+                if (
+                    known
+                    and b["attempt"] == 1
+                    and b["error"] in ("JSONDecodeError", "ValidationError")
+                ):
+                    retry = material
+            else:
+                check(known and b["state"] == "read", "草案调用未确认")
         if b["state"] != "read":
             check(calls[call - 1]["status"] != "completed", "已完成草案被隐藏")
             continue
@@ -459,9 +518,22 @@ def verify_drafts(s, d):
         declared = [x for x in d["blueprints"] if x["call"] == call]
         check(len(declared) + b["rejected"] == len(raw["flows"]), "草案计数变化")
         check(
-            [x["index"] for x in declared] == sorted(set(x["index"] for x in declared)),
+            [x["index"] for x in declared] == sorted({x["index"] for x in declared}),
             "重复草案",
         )
+        if v2:
+            accepted = {x["index"] for x in declared}
+            check(
+                [r["index"] for r in b["declined"]]
+                == [i for i in range(len(raw["flows"])) if i not in accepted]
+                and all(
+                    isinstance(r.get("reason"), str) and r["reason"].strip()
+                    for r in b["declined"]
+                ),
+                "拒收草案索引或理由缺失",
+            )
+            if b["attempt"] == 1 and not declared and b["rejected"]:
+                retry = material
         for x in declared:
             pos = x["index"]
             check(
@@ -477,6 +549,63 @@ def verify_drafts(s, d):
                 "草案引文越界",
             )
             refs = [b["sources"][i - 1] for i in indices]
+            if v2:
+                flow = x["flow"]
+                fields = [
+                    flow["title"],
+                    flow["expected"],
+                    flow["counterexample"],
+                    *flow["roles"],
+                    *flow["steps"],
+                    *flow["preconditions"],
+                ]
+                check(
+                    len(set(indices)) == len(indices)
+                    and flow["expected"].strip() != flow["counterexample"].strip()
+                    and all(
+                        t.strip().strip("。.!！").strip()
+                        not in {
+                            "",
+                            "业务目标",
+                            "可观察结果",
+                            "可推翻预期的现象",
+                            "角色",
+                            "前置数据",
+                            "操作",
+                            "预期结果",
+                            "反例",
+                            "前置条件",
+                            "测试步骤",
+                            "TODO",
+                            "TBD",
+                            "…",
+                        }
+                        for t in fields
+                    ),
+                    "草案引文重复、占位或反例无效",
+                )
+                for field in fields:
+                    for match in literal_pattern.finditer(field):
+                        literal = match[1] or match[0].replace("`", "")
+                        pattern = (
+                            r"(?<![A-Za-z0-9_./-])"
+                            + re.escape(literal)
+                            + r"(?![A-Za-z0-9_/?&=-]|\.[A-Za-z0-9])"
+                        )
+                        check(
+                            any(
+                                re.search(
+                                    pattern,
+                                    re.sub(
+                                        r'"([A-Z]+)" request to "([^"\n]+)"',
+                                        r"\1 \2",
+                                        items[k]["text"].replace("`", ""),
+                                    ),
+                                )
+                                for k in refs
+                            ),
+                            "草案包含原文未声明的入口或引用",
+                        )
             linked = [
                 c["id"]
                 for c in d["cases"]
@@ -2074,6 +2203,14 @@ def verify_pilot(s, p):
         and j["digest"] == digest({k: v for k, v in j.items() if k != "digest"}),
         "探索授权或摘要不一致",
     )
+    check(
+        "directory_version" not in policy
+        or (
+            type(policy["directory_version"]) is int
+            and policy["directory_version"] == 1
+        ),
+        "未知入口目录版本",
+    )
     d = p["automation"]["discovery"]
     refs = {x["id"]: x["refs"] for x in d.get("blueprints", [])}
     check(policy["drafts"] == list(refs), "探索草案清单不一致")
@@ -2097,6 +2234,10 @@ def verify_pilot(s, p):
     reads = []
     writes = {}
     markers = set()
+    actor = policy["actors"][0]
+    routes = d.get("inventory", {}).get("routes", [])
+    cursors = {}
+    last_group = None
     for n, r in enumerate(j["steps"], 1):
         call = calls[n - 1]
         leaf = call.get("underlying_call") or {}
@@ -2110,6 +2251,28 @@ def verify_pilot(s, p):
             in ("stop", "blocked", "executed", "dispatched", "thinking"),
             "探索步骤无效",
         )
+        if policy.get("directory_version") == 1:
+            check(actor == r["actor"], "角色切换与上一操作不一致")
+            if last_group != r["batch"]:
+                cursors.clear()
+                last_group = r["batch"]
+            for option in r["choices"]:
+                if option.get("source") == "inventory":
+                    idx = option["route"]
+                    check(
+                        type(idx) is int
+                        and 0 <= idx < len(routes)
+                        and isinstance(routes[idx], str),
+                        "路由来源无效",
+                    )
+                    raw = routes[idx]
+                    path = raw if raw.startswith("/") else "/" + raw
+                    check(
+                        option["kind"] == "open"
+                        and option["path"] == option["label"] == path
+                        and re.fullmatch(r"/(?:[\w-]+/)*[\w-]*", path),
+                        "探索入口与冻结路由不一致",
+                    )
         if leaf:
             check(leaves[leaf["call_record"]]["metadata"] == leaf, "探索模型元数据不符")
         if r.get("move"):
@@ -2145,6 +2308,7 @@ def verify_pilot(s, p):
                 "open",
                 "reload",
                 "home",
+                "catalog",
                 "reveal",
                 "fill",
                 "enter",
@@ -2158,7 +2322,24 @@ def verify_pilot(s, p):
             and r["after"]["actor"] in policy["actors"],
             "未知工具或身份",
         )
+        if kind == "catalog":
+            check(
+                policy.get("directory_version") == 1
+                and a["offset"] == cursors.get(actor, 0) + 10
+                and a["offset"] < a["total"] <= len(routes)
+                and r["before"] == r["after"],
+                "目录翻页记录不一致",
+            )
+            cursors[actor] = a["offset"]
+        if kind == "open" and a.get("source") == "inventory":
+            check(
+                policy.get("directory_version") == 1 and 200 <= r["http"] < 400,
+                "路由入口缺少读取回执",
+            )
+        if kind == "switch":
+            actor = a["actor"]
         if kind in ("create", "create_api"):
+            cursors.clear()
             check(
                 r["refs"]
                 and a["slot"] not in writes
@@ -2181,15 +2362,15 @@ def verify_pilot(s, p):
                 and slot in writes
                 and kind in ("open", "reload", "home", "search", "read_api")
             ):
-                first, actor = writes[slot]
+                first, writer = writes[slot]
                 reads.append(
                     dict(
                         slot=slot,
                         write=first,
                         read=n,
-                        writer=actor,
+                        writer=writer,
                         reader=r["actor"],
-                        cross_session=actor != r["actor"],
+                        cross_session=writer != r["actor"],
                         count=count,
                     )
                 )
@@ -2696,6 +2877,9 @@ def verify_publication(s, p):
         "counts": [0, 1, 1],
         "negative": [0, 0, 0],
     }
+    observing = "observation" in row["contract"]
+    if observing:
+        contract["observation"] = "public-heading-body/v1"
     check(
         row["contract"] == contract
         and result
@@ -2722,7 +2906,19 @@ def verify_publication(s, p):
     )
     complete = len(rows) == len(expected)
     correct = True
-    for r in rows:
+    diagnostic = result.get("revalidation", [])
+    check(
+        isinstance(diagnostic, list)
+        and (not diagnostic or (observing and complete))
+        and [r["kind"] for r in diagnostic] == sel["order"][: len(diagnostic)]
+        and all(
+            r["phase"] == "revalidate" and r.get("request_cache_control") == "no-cache"
+            for r in diagnostic
+        )
+        and not any("request_cache_control" in r for r in rows),
+        "重验证请求不符",
+    )
+    for r in rows + diagnostic:
         check(
             r["actor"] == "anonymous"
             and r["path"] == opt["feeds"][r["kind"]]
@@ -2730,7 +2926,8 @@ def verify_publication(s, p):
             "读回地址或身份不符",
         )
         if "matches" not in r:
-            complete = False
+            if r["phase"] != "revalidate":
+                complete = False
             continue
         items = r["matches"]
         hashes = r["title_digests"]
@@ -2753,7 +2950,7 @@ def verify_publication(s, p):
         if r["phase"] == "before":
             if items:
                 complete = False
-        elif items != [m]:
+        elif r["phase"] != "revalidate" and items != [m]:
             correct = False
     w = result.get("write")
     if w:
@@ -2768,6 +2965,86 @@ def verify_publication(s, p):
     check(received or len(rows) <= len(sel["order"]), "没有提交回执")
     verdict = ("pass" if correct else "review") if complete and received else "blocked"
     check(result["verdict"] == verdict, "发布结论不符")
+
+    check(not diagnostic or verdict == "review", "无待复核的订阅读回")
+    if not observing:
+        check(
+            "article" not in result and "revalidation" not in result, "未授权的发布观察"
+        )
+        return
+    article = result.get("article")
+    check(
+        isinstance(article, dict) and article.get("actor") == "anonymous",
+        "匿名观察缺失",
+    )
+    body = article.get("body_marker", "")
+    check(body not in (m, n) and re.fullmatch("qa-[0-9a-f]{20}", body), "正文标记不符")
+    if w:
+        check(
+            w.get("payload_digest") == digest([m, "Test content " + body]),
+            "正文与写入不符",
+        )
+    reads = article["observations"]
+    check(
+        [r["phase"] for r in reads] == ["before", "after", "repeat"][: len(reads)]
+        and (received or len(reads) <= 1)
+        and len({r["session"] for r in reads}) == len(reads)
+        and all(
+            r.get("actor") == "anonymous" and re.fullmatch("[a-f0-9]{32}", r["session"])
+            for r in reads
+        ),
+        "匿名会话不符",
+    )
+
+    def count(v):
+        return type(v) is int and v >= 0
+
+    for r in reads:
+        if "error" in r:
+            check(r["error"], "观察异常无说明")
+            continue
+        check(
+            re.fullmatch("[a-f0-9]{64}", r["home_digest"])
+            and all(count(r.get(k)) for k in ("negative", "title_count", "body_count")),
+            "首页观察不完整",
+        )
+        if r["phase"] == "before":
+            check("objects" not in r, "发布前已访问详情")
+            continue
+        check(count(r.get("targets")), "标题链接数量缺失")
+        if "objects" in r:
+            check(
+                r["targets"] == 1
+                and count(r.get("detail_negative"))
+                and all(
+                    re.fullmatch("[a-f0-9]{64}", r[k])
+                    for k in ("path_digest", "detail_digest")
+                )
+                and isinstance(r["objects"], list)
+                and all(
+                    isinstance(pair, list) and len(pair) == 2 and all(map(count, pair))
+                    for pair in r["objects"]
+                ),
+                "正文详情不完整",
+            )
+    state = "blocked"
+    if len(reads) == 3 and not any(r.get("error") for r in reads):
+        before, after, repeat = reads
+        if (
+            before["title_count"]
+            or before["body_count"]
+            or any(r["negative"] for r in reads)
+        ):
+            state = "review"
+        elif "objects" in after and "objects" in repeat:
+            confirmed = after["path_digest"] == repeat["path_digest"] and all(
+                r["title_count"] > 0
+                and not r["detail_negative"]
+                and [obj for obj in r["objects"] if any(obj)] == [[1, 1]]
+                for r in (after, repeat)
+            )
+            state = "reobserved" if confirmed else "review"
+    check(article["state"] == state, "匿名观察结论不符")
 
 
 def verify_inventory(s, p):
@@ -3660,6 +3937,9 @@ def review(path, source=None):
             and m["digest"] is None
             and s["status"] in {"blocked", "interrupted", "cancelled"}
             and s["decision"] == "inconclusive"
+            and s.get("project_decision", "inconclusive") == "inconclusive"
+            and not s.get("acceptance")
+            and not s.get("pilot")
             and s["integrity"] is False
             and not s.get("approval")
             and not s.get("run_id")
@@ -3674,7 +3954,7 @@ def review(path, source=None):
             verified=False,
             status=s["status"],
             reason="工作流在方案冻结前结束，只有状态记录，不能核实业务结果",
-            gaps=s.get("gaps", []),
+            gap_count=len(s.get("gaps", [])),
         )
     p = s["plan"]
     check(
@@ -3700,6 +3980,8 @@ def review(path, source=None):
         for k in ("command", "publication","lookup")
         if (r := s.get(k + "_result"))
     }
+    if (s.get("publication_result") or {}).get("article"):
+        scoped_observations["article"] = s["publication_result"]["article"]["state"]
     references = []
     for key in ("publication", "command","lookup"):
         option = (p.get("automation") or {}).get(key)

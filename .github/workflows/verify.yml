@@ -17,6 +17,13 @@ jobs:
       # Only official E2A schemas/codec are exercised in protocol unit tests.
       # This does not install or claim to run a full JiuwenSwarm agent server.
       - run: python -m pip install --no-deps jiuwenswarm==0.2.3 websockets==17.3
+      - name: Validate extracted workflow and build local ecosystem packages
+        run: |
+          VALIDATOR=$(python -c 'import importlib.util as u; from pathlib import Path; print(Path(u.find_spec("jiuwenswarm").origin).parent / "resources/agent/workspace/skills/swarmskill-creator/scripts/validate_swarmskill.py")')
+          python "$VALIDATOR" skills/yanzhen-acceptance-swarm
+          python scripts/package_ecosystem.py "$RUNNER_TEMP/ecosystem"
+          (cd "$RUNNER_TEMP/ecosystem" && sha256sum --check SHA256SUMS)
+          python -I -S skills/yanzhen-acceptance-review/scripts/review.py --self-test
       - run: python -m playwright install --with-deps chromium
       - name: Install OPA for delivery gate tests
         run: |

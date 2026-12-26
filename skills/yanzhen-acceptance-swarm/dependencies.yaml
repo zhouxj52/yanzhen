@@ -1,0 +1,10 @@
+skills:
+  - name: yanzhen-business-acceptance
+    source: ../yanzhen-business-acceptance/
+    required: true
+    purpose: 核对任务和归档清单，获取必验范围和缺口计数。
+  - name: yanzhen-acceptance-review
+    source: ../yanzhen-acceptance-review/
+    required: true
+    purpose: 复算原始判定，核查证据一致性与可选源码快照。
+tools: []

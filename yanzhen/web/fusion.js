@@ -620,6 +620,9 @@ function recoveryPanel(s) {
     html+=card("发布与匿名订阅",'<div class="basis"><b>'+esc(selected.title)+'</b><p>'+esc(option.basis.path+" · "+option.basis.line+" · "+option.basis.quote)+'</p><p>'+
       esc(option.actor+" → 匿名读者 · "+(status[run?.verdict]||"等待执行"))+'</p>'+
       (run?.reads||[]).map(r=>'<p>'+esc([phase[r.phase],r.kind.toUpperCase(),"HTTP "+r.http,"新标题 "+(r.matched??"—"),"无匹配对照 "+(r.negative??"—")].join(" · "))+'</p>').join("")+
+      (run?.article ? '<p>'+esc("匿名正文 · "+({reobserved:"两个新会话读回同一标题和正文",review:"观测不一致，待复核",blocked:"证据不足"}[run.article.state]||"等待执行"))+'</p>'+
+        details("正文与反例",run.article) : "")+
+      (run?.revalidation ? details("订阅缓存复查（仅诊断）",run.revalidation) : "")+
       details("模型选择与订阅回执",{selected,option,run})+'</div>');
   }
   if(env?.assembly){
@@ -649,14 +652,15 @@ function explorationPanel(s) {
   const j=s.pilot;
   if (!j) return "";
   const steps=j.steps || [], reads=j.readbacks || [];
-  const labels={fill:"填写",enter:"确认输入",open:"打开",reload:"刷新",home:"回到首页",reveal:"展开",switch:"切换身份",create:"创建",create_api:"接口创建",read_api:"接口读取",search:"检索"};
+  const labels={catalog:"入口目录",fill:"填写",enter:"确认输入",open:"打开",reload:"刷新",home:"回到首页",reveal:"展开",switch:"切换身份",create:"创建",create_api:"接口创建",read_api:"接口读取",search:"检索"};
   const status={thinking:"规划中",dispatched:"执行中",executed:"已操作",stop:"已停止",blocked:"受阻"};
   const counts=steps.filter(r=>r.status==="executed").length;
   return card("自主探索",
     '<div class="basis"><p>'+counts+' 步操作 · '+reads.length+' 次标记读回 · '+reads.filter(r=>r.cross_session).length+' 次跨会话读回</p>'+
     '<p class="muted">探索结果仅供复核，不计入验收通过。</p>'+
     steps.map((r,i)=>'<details><summary>'+esc([i+1,r.actor,labels[r.action?.kind],r.action?.label || r.action?.field || r.action?.actor,status[r.status]].filter(Boolean).join(" · "))+
-    '</summary><p>'+esc(r.move?.purpose || r.reason || "")+'</p>'+
+    '</summary><p>'+esc([r.move?.purpose,r.reason,r.http && "HTTP "+r.http,r.action?.source==="inventory" && "路由清单",r.after?.path].filter(Boolean).join(" · "))+'</p>'+
+    (r.countercheck?'<p>'+esc("检索对照 · "+r.countercheck.object+" · "+r.countercheck.actor+" · 上次命中 "+(r.countercheck.observed??"—")+" · 待核对"+(r.countercheck.next_query==="absent"?"无匹配条件":"清空后的结果"))+'</p>':"")+
     details("依据、候选操作与前后状态",r)+'</details>').join("")+
     (j.client_resets?.length?details("会话重建记录",j.client_resets):"")+details("分组与停止原因",j.batches)+details("同一对象读回",reads)+details("检索对照",j.contrasts || [])+(j.replays?.length?details("独立会话复读 · "+j.replays.filter(r=>r.state==="reobserved").length+" / "+j.replays.length+" 一致",j.replays):"")+'</div>');
 }

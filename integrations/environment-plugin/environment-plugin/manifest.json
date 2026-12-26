@@ -1,0 +1,10 @@
+{
+  "package_type": "plugin",
+  "id": "environment-plugin",
+  "version": "1.0.0",
+  "name": "验真 · 环境预演",
+  "description": "检查已绑定的工程快照，按宿主授权预演隔离启动并回收。只报告环境证据。",
+  "tools": [
+    {"file": "tools/environment.py", "class": "EnvironmentTool", "name": "yz_environment"}
+  ]
+}

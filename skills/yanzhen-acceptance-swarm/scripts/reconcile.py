@@ -1,0 +1,105 @@
+"""Bind two independent local checks of one fusion-v1 archive for SwarmFlow."""
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+SKILLS = Path(__file__).resolve().parents[2]
+
+
+def invoke(skill, script, args):
+    path = SKILLS / skill / "scripts" / script
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", str(path), *args], capture_output=True, check=True
+    )
+    return json.loads(result.stdout)
+
+
+def reconcile(archive, expected=None, source=None):
+    archive = str(archive.resolve(strict=True))
+    receipt = invoke(
+        "yanzhen-business-acceptance",
+        "acceptance.py",
+        ["inspect", archive] + (["--sha256", expected] if expected is not None else []),
+    )
+    report = invoke(
+        "yanzhen-acceptance-review",
+        "review.py",
+        [archive, "--expect-sha256", receipt["sha256"]]
+        + (["--source", str(source.resolve(strict=True))] if source else []),
+    )
+    initial = report["initial"]
+    metadata = report["inputs"]["initial"]
+    if not (
+        report["verification"] == "consistent"
+        and report["format"] == "fusion-v1"
+        and metadata["sha256"] == receipt["sha256"]
+        and initial["id"] == receipt["id"]
+        and initial["decision"] == receipt["decision"]
+        and receipt["manifest_checked"] is True
+    ):
+        raise ValueError("复核结果与任务不匹配")
+    # A pre-plan interruption has no evidence to review. Neither a fabricated
+    # project outcome nor stray acceptance fields should survive this boundary.
+    if receipt.get("plan_checked") is not True:
+        return {
+            "id": receipt["id"],
+            "sha256": receipt["sha256"],
+            "status": receipt["status"],
+            "verification": "consistent",
+            "manifest_checked": True,
+            "plan_checked": False,
+            "verified": False,
+            "snapshot_checked": False,
+            "expected_digest_checked": receipt["expected_digest_checked"],
+            "decision": "inconclusive",
+            "project_decision": "inconclusive",
+        }
+    # Only structured counters reach model roles. No repository URL, raw text or trace.
+    return dict(
+        receipt,
+        verification="consistent",
+        verified=initial["verified"],
+        snapshot_checked=metadata["snapshot_checked"],
+        blocked_checks=len(initial.get("blocked_checks", [])),
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("archive", type=Path)
+    parser.add_argument("--sha256")
+    parser.add_argument("--source", type=Path)
+    args = parser.parse_args()
+    try:
+        result = reconcile(args.archive, args.sha256, args.source)
+    except (
+        subprocess.SubprocessError,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+    ) as exc:
+        reason = "本地核对失败，请分别检查技能和输入"
+        if isinstance(exc, subprocess.CalledProcessError):
+            reason = Path(exc.cmd[3]).name + " 核验失败，请单独检查输入"
+        print(
+            json.dumps(
+                {
+                    "error": reason,
+                    "verification": "unresolved",
+                    "project_decision": "inconclusive",
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

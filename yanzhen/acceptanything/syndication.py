@@ -63,7 +63,7 @@ def requirements(scope):
         yield citation(scope.root, path, start, n), kinds
 
 
-def route(base, url):
+def route(base, url, *, marker=None):
     dest = urlsplit(urljoin(base, url))
     root = urlsplit(base)
     if (dest.scheme, dest.netloc) != (root.scheme, root.netloc) or dest.fragment:
@@ -74,9 +74,10 @@ def route(base, url):
         path,
     ):
         return
-    if not safe(path) or re.search(
+    candidate = path.replace(marker, "qa") if marker else path
+    if not safe(candidate) or re.search(
         r"(?i)\.\.|//|[a-z0-9_-]{22}|delete|logout|edit|remove|token|key=|reset|invite|billing|password|install|payment|upgrade|import|export|purge|secret",
-        path,
+        candidate,
     ):
         return
     return path
@@ -251,7 +252,7 @@ async def plan(job, save):
     answer = await model.complete(
         "publication_plan",
         {
-            "instruction": '根据原文选择适合验证发布后订阅内容的角色、入口与原文组合。网页仅供定位。choice 为组合编号，无有效组合填0。order 列出所选 feeds 全部键的读取顺序，每项一次，如 ["rss","atom"]。将使用隔离身份发布新标题，再以全新匿名会话读取各订阅源。中文说明标题、依据与反例。',
+            "instruction": '根据原文选择适合验证发布后订阅内容的角色、入口与原文组合。网页仅供定位。choice 为组合编号，无有效组合填0。order 列出所选 feeds 全部键的读取顺序，每项一次，如 ["rss","atom"]。将使用隔离身份发布新标题，再以全新匿名会话读取各订阅源。另经首页标题链接核对正文两次，只保留独立观察，不替代订阅预期。中文说明标题、依据与反例。',
             "options": {str(i): o for i, o in enumerate(options, 1)},
         },
         Publication,
@@ -273,6 +274,7 @@ async def plan(job, save):
         "order": answer.order,
         "counts": [0, 1, 1],
         "negative": [0, 0, 0],
+        "observation": "public-heading-body/v1",
     }
 
 
@@ -286,6 +288,110 @@ def titles(raw, kind):
     else:
         raise ValueError("订阅格式不符")
     return ["".join(v.itertext()).strip() for v in entries]
+
+
+async def observe_article(job, record, phase, lease):
+    """Observe one anonymous navigation, without inferring a publication SLA."""
+    article = record["article"]
+    marker = record["marker"]
+    control = record["control"]
+    body = "Test content " + article["body_marker"]
+    observer = reader(job)
+    observer.actor = "anonymous"
+    observer.tool.server_forms = True
+    row = {"actor": "anonymous", "phase": phase, "session": observer.tool.run.id}
+    article["observations"].append(row)
+    try:
+        async with asyncio.timeout(22):
+            lease()
+            page = await visit(observer, "/")
+            row["home_digest"] = hashlib.sha256(
+                (await page.content()).encode()
+            ).hexdigest()
+            visible = await page.locator("body").inner_text()
+            row["negative"] = visible.count(control)
+            row["title_count"] = visible.count(marker)
+            row["body_count"] = visible.count(article["body_marker"])
+            if phase == "before":
+                return
+            # A title can appear more than once in the same page. Only a
+            # single distinct public destination can witness the object.
+            links = await page.locator("a[href]").evaluate_all(
+                """(nodes,id)=>nodes.filter(n=>(n.closest('h1,h2,h3,h4,h5,h6,[role=heading]') || n.querySelector('h1,h2,h3,h4,h5,h6,[role=heading]')) && n.checkVisibility() && n.innerText.trim()===id && !n.hasAttribute('download')).map(n=>n.href)""",
+                marker,
+            )
+            paths = {
+                route(page.url, link.split("#", 1)[0], marker=marker) for link in links
+            }
+            row["targets"] = len(paths)
+            if len(paths) != 1:
+                return
+            path = paths.pop()
+            if (
+                not path
+                or path == "/"
+                or re.search(
+                    r"(?i)admin|delete|logout|remove|reset|submit|action=|purge|confirm|activate|unsubscribe|pay|order-now|download|execute",
+                    path,
+                )
+            ):
+                return
+            lease()
+            row["path_digest"] = digest(path)
+            page = await visit(observer, path)
+            row["detail_digest"] = hashlib.sha256(
+                (await page.content()).encode()
+            ).hexdigest()
+            # Require title and independently generated body in the same
+            # article container. No whole-document substring matching.
+            items = await page.locator(
+                'article,[itemscope][itemtype*="Article"],[itemscope][itemtype*="Posting"],[role=article],main,[role=main]'
+            ).evaluate_all(
+                """(els,[id,body])=>els.filter(el=>el.checkVisibility() && !el.querySelector('article,[itemscope][itemtype*="Article"],[itemscope][itemtype*="Posting"],[role=article]')).map(el=>[
+                [...el.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading]')].filter(t=>t.checkVisibility() && t.innerText.trim()===id).length,
+                el.innerText.split(body).length-1])""",
+                [marker, body],
+            )
+            row["detail_negative"] = (await page.locator("body").inner_text()).count(
+                control
+            )
+            row["objects"] = items
+    except asyncio.CancelledError:
+        row["error"] = "CancelledError"
+        raise
+    except Exception as exc:  # noqa: BLE001 - preserve isolated browser errors only
+        row["error"] = type(exc).__name__
+    finally:
+        await observer.tool.close()
+
+
+def article_state(record):
+    observations = record["article"]["observations"]
+    if len(observations) != 3 or any(
+        r.get("error") or "negative" not in r for r in observations
+    ):
+        return "blocked"
+    first, *reads = observations
+    if (
+        first["title_count"]
+        or first["body_count"]
+        or any(r["negative"] for r in observations)
+    ):
+        return "review"
+    if any("objects" not in r for r in reads):
+        return "blocked"
+    if reads[0]["path_digest"] != reads[1]["path_digest"]:
+        return "review"
+    if all(
+        r["title_count"] > 0
+        and r["objects"].count([1, 1]) == 1
+        and not r["detail_negative"]
+        and sum(x for x, _ in r["objects"]) == 1
+        and sum(x for _, x in r["objects"]) == 1
+        for r in reads
+    ):
+        return "reobserved"
+    return "review"
 
 
 async def run(job, save):
@@ -303,6 +409,17 @@ async def run(job, save):
         "reads": [],
         "verdict": "blocked",
     }
+    # Previously approved plans must not gain extra browser actions on resume.
+    observe = contract.get("observation") == "public-heading-body/v1"
+    payload = "Test content " + marker
+    if observe:
+        article = record["article"] = {
+            "actor": "anonymous",
+            "body_marker": "qa-" + secrets.token_hex(10),
+            "state": "blocked",
+            "observations": [],
+        }
+        payload = "Test content " + article["body_marker"]
     start = time.monotonic()
     browser = reader(job)
     browser.actor = contract["actor"]
@@ -339,6 +456,7 @@ async def run(job, save):
         save()
 
     async def check(phase):
+        diagnostic = phase == "revalidate"
         for kind in contract["order"]:
             lease()
             path = option["feeds"][kind]
@@ -346,7 +464,10 @@ async def run(job, save):
             async with httpx.AsyncClient(
                 trust_env=False, timeout=25, follow_redirects=False
             ) as client:
-                result = await client.get(browser.tool.policy.validate(path))
+                result = await client.get(
+                    browser.tool.policy.validate(path),
+                    headers={"Cache-Control": "no-cache"} if diagnostic else {},
+                )
             receipt = {
                 "offset_ms": round(1000 * (time.monotonic() - start)),
                 "kind": kind,
@@ -357,7 +478,19 @@ async def run(job, save):
                 "digest": hashlib.sha256(result.content).hexdigest(),
                 "duration_ms": round(1000 * (time.monotonic() - t)),
             }
-            record["reads"].append(receipt)
+            receipt["cache"] = {
+                "age": result.headers.get("age", "")
+                if re.fullmatch(r"\d{1,10}", result.headers.get("age", ""))
+                else None,
+                "etag_digest": digest(result.headers["etag"])
+                if "etag" in result.headers
+                else None,
+            }
+            if diagnostic:
+                receipt["request_cache_control"] = "no-cache"
+                record.setdefault("revalidation", []).append(receipt)
+            else:
+                record["reads"].append(receipt)
             require(result.status_code == 200, "订阅读取失败")
             items = titles(result.content, kind)
             receipt.update(
@@ -372,7 +505,9 @@ async def run(job, save):
                 require(not receipt["matches"], "测试数据已存在")
 
     try:
-        async with asyncio.timeout(145):
+        async with asyncio.timeout(210):
+            if observe:
+                await observe_article(job, record, "before", lease)
             await home("before")
             await check("before")
             lease()
@@ -392,13 +527,14 @@ async def run(job, save):
                 "提交目标不唯一",
             )
             await title.fill(marker)
-            await body.fill("Test content " + marker)
+            await body.fill(payload)
             tool = browser.tool
             tool.form_owner = page
             tool.form_guard = ("POST", tool.policy.validate(option["editor"]))
             tool.form_sent = False
             record["write"] = {
                 "state": "dispatched",
+                "payload_digest": digest([marker, payload]),
                 "actor": browser.actor,
                 "path": option["editor"],
             }
@@ -415,17 +551,36 @@ async def run(job, save):
             finally:
                 tool.allow_mutations = False
                 save()
-            await check("after")
-            await home("after")
-            await asyncio.sleep(10)
+            if observe:
+                await observe_article(job, record, "after", lease)
+                save()
+            # A malformed feed must not discard an independent repeat visit.
+            try:
+                await check("after")
+                await home("after")
+            finally:
+                task = asyncio.current_task()
+                if observe and task and not task.cancelling():
+                    lease()
+                    await asyncio.sleep(10)
+                    await observe_article(job, record, "repeat", lease)
+                    article["state"] = article_state(record)
+                    save()
+            if not observe:
+                await asyncio.sleep(10)
             await check("repeat")
-            await home("repeat")
             observed = all(
                 v["matched"] == 1 and v["negative"] == 0
                 for v in record["reads"]
                 if v["phase"] != "before"
             )
             record["verdict"] = "pass" if observed else "review"
+            await home("repeat")
+            # Revalidation is diagnostic only, on the identical canonical URL.
+            # Never bypass the cache with a made-up URL or upgrade a failed read.
+            if observe and not observed:
+                save()
+                await check("revalidate")
     except Exception as exc:  # noqa: BLE001 - preserve uncertainty, never repeat the post
         record["error"] = (
             str(exc)
