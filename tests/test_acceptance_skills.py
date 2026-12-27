@@ -198,6 +198,36 @@ def test_standalone_reconciliation_of_interrupted_job(tmp_path):
         assert b"danger_key" not in result.stderr
 
 
+def test_scoped_observations_keep_each_fact_separate_and_no_hidden_text():
+    project = runpy.run_path(str(SWARM / "reconcile.py"))["observations"]
+    result = project(
+        {
+            "scoped_observations": {
+                "detail_pair_1": "consistent",
+                "detail_pair_2": "insufficient",
+                "detail_pair_3": "consistent",
+                "pairs": "inconclusive",
+                "server_table_4": "returned",
+                "record_fields_4": "matched",
+                "role_recheck_5": "control_missing",
+                "continuation_2_17": "observed",
+                "untrusted_value": "untrusted_value",
+                "member_read_2": "verified",
+            }
+        }
+    )
+    assert result == {
+        "detail_pair": {"consistent": 2, "insufficient": 1},
+        "server_table": {"returned": 1},
+        "record_fields": {"matched": 1},
+        "role_recheck": {"control_missing": 1},
+        "continuation": {"observed": 1},
+        "other": {"other": 1},
+        "member_read": {"verified": 1},
+    }
+    assert project({}) == {}
+
+
 def checked_receipt():
     return {
         "id": JOB,
@@ -355,6 +385,10 @@ def test_strict_openjiuwen_workflow_no_free_text_from_receipt(tmp_path):
             {"gaps": {"basis": "untrusted_value"}},
             {"native": {"passed": -1}},
             {"native": []},
+            {"scoped_observations": []},
+            {"scoped_observations": {"untrusted_value": {"matched": 1}}},
+            {"scoped_observations": {"record_fields": {"matched": True}}},
+            {"scoped_observations": {"member_read": {"verified": -1}}},
             *[
                 {field: 1}
                 for field in (
@@ -374,6 +408,13 @@ def test_strict_openjiuwen_workflow_no_free_text_from_receipt(tmp_path):
             ({"counts": {"pass": 1, "untrusted_value": 0}}, 2),
             ({"native": {"passed": 1, "untrusted_value": 1}}, 2),
             ({"gaps": {"untrusted_value": 2}}, 2),
+            (
+                {
+                    "scoped_observations": {"server_table": {"untrusted_value": 1}},
+                    "status": "blocked",
+                },
+                2,
+            ),
         ]
         for i, (override, expected_calls) in enumerate(cases):
             backend = InspectPrompts()

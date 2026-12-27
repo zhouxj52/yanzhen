@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -15,6 +16,56 @@ def invoke(skill, script, args):
         [sys.executable, "-I", "-S", str(path), *args], capture_output=True, check=True
     )
     return json.loads(result.stdout)
+
+
+def observations(initial):
+    """Count only reviewed facts, never trust an archive's free-form grouping."""
+    counters = {}
+    families = {
+        "command",
+        "publication",
+        "lookup",
+        "broadcast",
+        "article",
+        "visibility",
+        "transfer",
+        "member_read",
+        "continuation",
+        "role_recheck",
+        "server_table",
+        "record_fields",
+        "detail_pair",
+    }
+    states = {
+        "verified",
+        "observed",
+        "returned",
+        "matched",
+        "control_forbidden",
+        "control_missing",
+        "both_visible",
+        "consistent",
+        "insufficient",
+        "unsupported",
+        "unstable",
+        "identity",
+        "difference",
+        "unavailable",
+        "unverified",
+        "inconclusive",
+        "blocked",
+        "error",
+    }
+    # 'pairs' summarizes the whole group; counting it again would double-count trials.
+    for key, state in initial.get("scoped_observations", {}).items():
+        if key == "pairs":
+            continue
+        name = re.sub(r"(?:_[1-9][0-9]*){1,2}$", "", key)
+        name = name if name in families else "other"
+        state = state if isinstance(state, str) and state in states else "other"
+        bucket = counters.setdefault(name, {})
+        bucket[state] = bucket.get(state, 0) + 1
+    return counters
 
 
 def reconcile(archive, expected=None, source=None):
@@ -64,6 +115,7 @@ def reconcile(archive, expected=None, source=None):
         verified=initial["verified"],
         snapshot_checked=metadata["snapshot_checked"],
         blocked_checks=len(initial.get("blocked_checks", [])),
+        scoped_observations=observations(initial),
     )
 
 

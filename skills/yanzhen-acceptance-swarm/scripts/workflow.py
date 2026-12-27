@@ -118,7 +118,59 @@ def valid_receipt(data):
     )
     if counts is None or native is None or gaps is None:
         return {}
-    return dict(data, counts=counts, native=native, gaps=gaps)
+    scoped = data.get("scoped_observations", {})
+    if type(scoped) is not dict:
+        return {}
+    # SwarmFlow also accepts direct arguments. Revalidate the nested keys at
+    # this trust boundary before forwarding any part of an external receipt.
+    observations = {}
+    for family, states in scoped.items():
+        if family not in (
+            "command",
+            "publication",
+            "lookup",
+            "broadcast",
+            "article",
+            "visibility",
+            "transfer",
+            "member_read",
+            "continuation",
+            "role_recheck",
+            "server_table",
+            "record_fields",
+            "detail_pair",
+            "other",
+        ):
+            return {}
+        values = bounded_counts(
+            states,
+            (
+                "verified",
+                "observed",
+                "returned",
+                "matched",
+                "control_forbidden",
+                "control_missing",
+                "both_visible",
+                "consistent",
+                "insufficient",
+                "unsupported",
+                "unstable",
+                "identity",
+                "difference",
+                "unavailable",
+                "unverified",
+                "inconclusive",
+                "blocked",
+                "error",
+            ),
+        )
+        if values is None:
+            return {}
+        observations[family] = values
+    return dict(
+        data, counts=counts, native=native, gaps=gaps, scoped_observations=observations
+    )
 
 
 async def run(args):
@@ -152,6 +204,7 @@ async def run(args):
         decision=args.get("decision"),
         verified=args.get("verified"),
         blocked_checks=args.get("blocked_checks"),
+        scoped_observations=args["scoped_observations"],
         gaps=args.get("gaps"),
         snapshot_checked=args.get("snapshot_checked"),
         expected_digest_checked=args.get("expected_digest_checked"),
@@ -166,7 +219,12 @@ async def run(args):
                 schema=ROLE_RESULT_SCHEMA,
             ),
             lambda: agent(
-                prompt("核对执行终态与复核证据，区分内部一致与独立来源。", evidence),
+                prompt(
+                    "核对执行终态与复核证据，区分内部一致与独立来源。scoped_observations 是各类局部观测，"
+                    "同一业务可对应多项，不能相加作为用例数或作为放行依据。control_missing 表示 404，"
+                    "不证明拒绝访问。returned 表示服务端返回，matched 表示字段吻合，均不证明页面可见。",
+                    evidence,
+                ),
                 label="执行证据",
                 phase="独立复核",
                 schema=ROLE_RESULT_SCHEMA,
