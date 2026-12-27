@@ -112,7 +112,7 @@ def removable_container():
 
 
 @contextmanager
-def workspace(source, image, *, compile_tools=False, pytest_events=None, go_compile=False, node_compile=False, long_tests=False, large_build=False, private_network=None, build_cache=None, watch_build=False):
+def workspace(source, image, *, compile_tools=False, pytest_events=None, go_compile=False, node_compile=False, long_tests=False, large_build=False, private_network=None, build_cache=None, watch_build=False, loopback=None, shared=()):
     with removable_container() as name:
         limits = LIMITS
         if compile_tools:
@@ -156,6 +156,24 @@ def workspace(source, image, *, compile_tools=False, pytest_events=None, go_comp
                 raise ValueError("离线构建资源仅可在单独的构建容器内挂载")
             extras.extend(["--mount", f"type=bind,source={build_cache.resolve()},target=/yz-build-cache,readonly"])
         network = "--network=none"
+        if shared and not loopback:
+            raise ValueError("没有关联独立服务")
+        if loopback is not None:
+            if (not node_compile or not compile_tools or private_network is not None
+                    or not re.fullmatch("[a-f0-9]{64}", loopback)
+                    or docker("inspect", "--format", "{{.Id}} {{.HostConfig.NetworkMode}} {{.State.Running}} {{.HostConfig.ReadonlyRootfs}}",
+                              loopback, capture=True).stdout.decode().strip() != f"{loopback} none true true"):
+                raise ValueError("原生自测仅允许连接当次独立服务的回环网络")
+            network = "--network=container:" + loopback
+            if shared:
+                if any(not re.fullmatch(r"(?i)data|storage|var|uploads|media|public|cache|logs|runtime|tmp",d)
+                       or (source/d).exists() or (source/d).is_symlink() for d in shared):
+                    raise ValueError("共享测试目录与快照冲突")
+                volume = docker("inspect","--format",'{{range .Mounts}}{{if and (eq .Type "volume") (eq .Destination "/var/tmp")}}{{.Name}}{{end}}{{end}}',
+                                loopback, capture=True).stdout.decode().strip()
+                if not re.fullmatch("[0-9a-f]{64}",volume):
+                    raise ValueError("没有可核对的独立服务临时卷")
+                extras.extend(["--mount", "type=volume,source="+volume+",destination=/var/tmp"])
         if private_network is not None:
             if not re.fullmatch("[a-f0-9]{64}", private_network) or docker(
                     "network", "inspect", "--format", "{{.Internal}}", private_network,
@@ -178,6 +196,8 @@ def workspace(source, image, *, compile_tools=False, pytest_events=None, go_comp
         # A bind mount backed by a VM or remote volume can need substantially
         # longer than Docker metadata commands even before collection starts.
         docker("exec", name, "cp", "-R", "/source", "/tmp/project", timeout=180 if compile_tools else 75)
+        for directory in shared:
+            docker("exec", name, "ln", "-s", "/var/tmp/"+directory, "/tmp/project/"+directory)
         yield name
 
 

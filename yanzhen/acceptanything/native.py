@@ -477,11 +477,12 @@ def execute(project, runner, external=(), assets=None):
         elif php_profile:
             from . import symfony_runtime
             require(php_profile in symfony_runtime.options(source), "PHP 配置与快照不符")
-        from . import build_cache
-        with build_cache.prepare(source / subdir, enabled=runner.startswith("npm-build")) as (mount, web_assets), isolated_database(project,source/subdir,bind_db, **({"php_profile":php_profile} if php_profile else {})) as db, workspace(
+        from . import build_cache, local_suites
+        with local_suites.start(source, project, task) as trial, build_cache.prepare(source / subdir, enabled=runner.startswith("npm-build")) as (mount, web_assets), isolated_database(project,source/subdir,bind_db, **({"php_profile":php_profile} if php_profile else {})) as db, workspace(
             source,
             image,
             private_network=db["network"] if db else None,
+            **({"loopback":trial["container"], "shared":trial["shared"]} if trial else {}),
             go_compile=runner == "go-test",
             long_tests=django or bool(php_profile) or runner=="go-test"
             or isinstance(node_suite, dict)
@@ -732,6 +733,8 @@ def execute(project, runner, external=(), assets=None):
                 )
                 for c in catalogs
             ]
+            if trial:
+                preparation.append(dict(command=["local","service"],exit_code=0,record=trial))
             if revision_info:
                 preparation.append(dict(command=["git","revision"],exit_code=0,record=revision_info))
             if site_profile:
@@ -842,10 +845,10 @@ def execute(project, runner, external=(), assets=None):
                 from . import test_tools
                 test_tools.check(runner,binary,base,container,common,source/subdir,image,docker,
                     supplemental=bool(local_modules and not project.get("js_arguments") and not db))
-                command = [
-                    binary,
-                    *project.get("js_arguments", []),
-                ]
+                arguments = project.get("js_arguments", [])
+                if runner == "jest":
+                    arguments = local_suites.suite_args(source / subdir, arguments)
+                command = [binary, *arguments]
                 if runner == "jest":
                     command += ["--runInBand", "--json", "--outputFile=/tmp/result.xml"]
                 else:
@@ -1093,7 +1096,7 @@ def execute(project, runner, external=(), assets=None):
                 proc = run_suite(
                     *common,
                     *command,
-                    timeout=720 if django else 545 if php_profile else 275 if php or runner == "vitest" else 90,
+                    timeout=720 if django else 545 if php_profile or trial else 275 if php or runner == "vitest" else 90,
                     check=False,
                 )
             xml = docker(

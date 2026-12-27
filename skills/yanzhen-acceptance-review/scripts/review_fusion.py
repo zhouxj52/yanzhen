@@ -3882,6 +3882,14 @@ def verify_recovery_trial(env, row, action):
     kind=action["kind"]
     services=env.get("services",[])
     trial=row.get("trial")
+    if kind=="local_suite":
+        listener = env["listener_trial"]
+        check(row["observed"]["snapshot"] == action["snapshot"] == env["snapshot"]
+              and row["observed"]["service"] == listener and listener["image"] == action["image"]
+              and listener["listener"]["declared_port"] == action["port"] == row["observed"]["observed_port"]
+              and action["protocol"] == 1 and action["transport"] == "none"
+              and row["state"] == "scheduled" and row["result"] == digest(action), "独立服务的模型选择或部署基础不符")
+        return
     if kind=="local_member":
         check(row["state"] in ("provisioned", "unconfirmed", "blocked"), "身份准备没有明确状态")
         return
@@ -4095,8 +4103,102 @@ def verify_supplemental(task,project,key,source):
     verify_jest_suites(dict(format="jest",jest_suites=row["suites"],tests=results,complete=False))
 
 
+def verify_local_suites(tasks, p, source):
+    project = p.get("project") or {}
+    planned = project.get("local_suites") or {}
+    env = (p.get("automation") or {}).get("environment") or {}
+    decisions = [numbered(r["options"], r["selection"]["choice"]) for r in env.get("recovery",[])
+                 if r.get("state")=="scheduled"]
+    check(len(decisions) == len(planned)
+          and planned == {d["runner"]:d for d in decisions}, "独立服务计划和模型选择不一致")
+    native_tasks = [t for t in tasks if t["id"].startswith("native-")]
+    by_key = {t["id"][7:]:t for t in native_tasks}
+    check(len(native_tasks) == len(by_key) and set(planned) <= by_key.keys(),
+          "独立服务套件缺少执行记录或存在重复回执")
+    seen = {v.get("container") for v in env.get("services", [])}
+    for key, task in by_key.items():
+        report = task.get("report") or {}
+        steps = [r for r in report.get("preparation", []) if r.get("command") == ["local","service"]]
+        if key not in planned:
+            check(not steps and "service_trial" not in task, "额外的测试前置实例")
+            continue
+        choice = planned[key]
+        check(choice["kind"]=="local_suite" and choice["runner"]==key
+              and type(choice["port"]) is int and 1024<=choice["port"]<=65535
+              and type(choice["protocol"]) is int
+              and choice["snapshot"]==project["source_sha256"]
+              and choice["suite"]==project["runners"][key]
+              and choice["workdir"]==project["workdirs"][key]
+              and choice["image"]==project["runners"]["go-test"]
+              and choice["transport"]=="none" and choice["protocol"]==1 and choice["service"]=="go"
+              and project["nested_tests"][key]["tool"]=="jest"
+              and any(v.get("entry")=="go build ./." and v.get("port")==choice["port"]
+                      and v.get("image")==choice["image"] and v.get("source_readonly") is True
+                      for v in env["services"]) and "go.mod" in choice["files"]
+              and re.fullmatch(r"/(?:[A-Za-z0-9_-]+/)*(?:health|ready|status|healthz|readyz|ping)",choice["probe"]),
+              "测试前置实例与已观察服务不一致")
+        verify_attested_paths(choice["files"], source)
+        check(sorted(set(choice["shared"]))==choice["shared"]
+              and all(re.fullmatch(r"(?i)data|storage|var|uploads|media|public|cache|logs|runtime|tmp",directory)
+                      and (source is None or not (Path(source)/directory).exists())
+                      for directory in choice["shared"]), "测试共享路径不得来自已有快照")
+        args = project["nested_tests"][key].get("args",[])
+        if args != choice["arguments"]:
+            check(len(args)==1 and re.fullmatch(r"(\*|[a-zA-Z0-9_-]+\*)\.(?:spec|test)\.(?:js|cjs|mjs|jsx|ts|tsx)",args[0])
+                  and choice["arguments"][:1]==["--runTestsByPath"] and len(choice["arguments"])>1
+                  and all(re.fullmatch("[A-Za-z0-9_][A-Za-z0-9_.-]*",s) for s in choice["arguments"][1:]),
+                  "套件文件参数无效")
+            if source is not None:
+                matches=sorted(s.name for s in (Path(source)/choice["workdir"]).glob(args[0]) if s.is_file() and not s.is_symlink())
+                check(matches==choice["arguments"][1:], "测试文件展开不等于声明的全部文件")
+        media=choice.get("media")
+        if media is not None:
+            check(all(type(media[dim]) is int and 0<media[dim]<=upper
+                      for dim,upper in [("width",3840),("height",2160),("fps",120)])
+                  and not media["width"]%2 and not media["height"]%2
+                  and media["transport"]=="rtmp" and media["scope"]=="loopback"
+                  and media["source"]=="synthetic_test_pattern" and media["path"] in choice["files"]
+                  and re.fullmatch(r"[a-zA-Z_]\w*",media["flag"])
+                  and type(media["port"]) is int and 1024<=media["port"]<=65535
+                  and media["port"]!=choice["port"],"没有回环合成输入的声明")
+        if not report:
+            check(task["state"]!="completed" and not steps, "缺少报告的独立服务被计为完成")
+            if "service_trial" in task:
+                blocked=task["service_trial"]
+                check(blocked["binding"] == digest(choice) and blocked["snapshot"] == choice["snapshot"]
+                      and blocked["state"]=="blocked" and blocked["failed_at"] in
+                      ("pending","compiling","starting","publishing"), "服务中断记录不完整")
+            continue
+        check("service_trial" not in task and len(steps)==1 and type(steps[0]["exit_code"]) is int
+              and steps[0]["exit_code"]==0 and report["format"]=="jest" and report["image"]==choice["suite"]
+              and report["command"]==["node_modules/.bin/jest",*choice["arguments"],"--runInBand","--json","--outputFile=/tmp/result.xml"],
+              "本地服务测试与命令不匹配")
+        proof=steps[0]["record"]
+        check(type(proof["protocol"]) is int and proof["protocol"]==1 and proof["binding"]==digest(choice) and proof["snapshot"]==choice["snapshot"]
+              and proof["shared"]==choice["shared"] and ("signal" in proof)==bool(media)
+              and proof["state"]=="ready" and proof["network"]=="none" and proof["container"] not in seen
+              and re.fullmatch("[a-f0-9]{64}", proof["container"]) and type(proof["build_exit"]) is int
+              and proof["build_exit"]==0 and ("after" in proof)==bool(media),"未核对专用服务就绪状态")
+        seen.add(proof["container"])
+        for phase in (["before","after"] if media else ["before"]):
+            record = proof[phase]
+            check(record["probe"]==choice["probe"] and re.fullmatch("[a-f0-9]{64}", record["response"])
+                  and record["online"] is ((phase=="after") if media else None),
+                  "验证前置服务响应时状态未按测试要求改变")
+        if media:
+            check(all(type(proof["signal"][k]) is int for k in ("width","height","fps"))
+                  and proof["signal"] == {k:media[k] for k in ("width","height","fps")}
+                  and proof["before"]["response"]!=proof["after"]["response"], "合成输入格式或前后响应不符")
+            if source is not None:
+                declaration=(Path(source)/media["path"]).read_text()
+                values = set(re.findall(r"\btestsrc2?=size=(\d{2,4})x(\d{2,4}):rate=(\d{1,3})(?![0-9./])", declaration))
+                check(values == {tuple(str(media[k]) for k in ("width","height","fps"))},
+                      "测试输入与选用的媒体声明不符")
+
+
 def verify_native_context(tasks,p,source):
     project=p.get("project") or {}
+    verify_local_suites(tasks,p,source)
     for task in tasks:
         if not task["id"].startswith("native-"):
             check("tool_diagnostic" not in task,"辅助工具记录仅适用于原生检查")
@@ -4249,7 +4351,7 @@ def verify_recovery(s, p):
                         check(row["state"] != "observed", "错误的观察回执")
                 check(
                     bool(i)
-                    == (row["state"] in ("ready", "verified", "selected", "blocked", "observed", "seeded", "present", "unconfirmed", "advanced", "provisioned")),
+                    == (row["state"] in ("ready", "verified", "selected", "blocked", "observed", "seeded", "present", "unconfirmed", "advanced", "provisioned", "scheduled")),
                     "恢复方式与选择不符",
                 )
                 if row.get("builds"):

@@ -560,8 +560,9 @@ class Job:
                 return
             if not self.scope:
                 raise ValueError("独立材料清单无法读取")
-            from . import role_fixture
+            from . import local_suites, role_fixture
 
+            await local_suites.plan(self.sandbox, self.flow_model, progress)
             await role_fixture.prepare(self.sandbox, self.scope.report, self.flow_model, progress)
             self.target = Target(
                 name="临时隔离部署",
@@ -1089,7 +1090,11 @@ class Job:
             except Exception as exc:
                 from .provider_readiness import ServiceUnavailable
                 from .test_tools import Unavailable
-                if isinstance(exc, Unavailable):
+                from .local_suites import NotReady
+                if isinstance(exc, NotReady):
+                    item["service_trial"] = exc.facts
+                    self.gap(runner, str(exc), kind="environment")
+                elif isinstance(exc, Unavailable):
                     item["tool_diagnostic"]=exc.evidence
                     self.gap(runner,reason(exc),kind="environment")
                 elif isinstance(exc, ServiceUnavailable):
