@@ -44,3 +44,5 @@ python scripts/review_swarm.py ARCHIVE --sha256 HASH --output NEWDIR --authorize
 ## Files
 
 [执行步骤](workflow.md) · [约束](bind.md) · [依赖](dependencies.yaml) · [本地核对](scripts/reconcile.py) · [双角色工作流](scripts/workflow.py)
+
+复核时，`relationship_* = matched` 仅计入已核实的记录关联和字段。没有独立依据时，不能据此认定样本语义、整条用例或项目通过。

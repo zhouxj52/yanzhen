@@ -1686,10 +1686,8 @@ class Job:
             await sdk_runtime.release(s["workflow_id"])
 
     async def work(self):
-        from ..verifyagent import dispatch
         try:
-            with dispatch.attached(self.directory, self.model_activity):
-                await self.run_to_archive()
+            await self.run_to_archive()
         finally:
             if self.host_slot is not None:
                 try:
@@ -1698,9 +1696,12 @@ class Job:
                     self.host_slot = self.host_turn = None
 
     async def run_to_archive(self):
+        from ..verifyagent import dispatch
+
         s = self.state
         try:
-            await self.execute()
+            with dispatch.attached(self.directory, self.model_activity):
+                await self.execute()
         except asyncio.CancelledError:
             s.update(status="interrupted", decision="inconclusive")
             raise
@@ -1746,7 +1747,6 @@ class Job:
             s["finished"] = now()
             from .interruption import record
             if s["status"] in ("blocked", "interrupted") and s.get("workflow_state") != "COMPLETED":
-                from ..verifyagent import dispatch
                 dispatch.preserve(s, self.directory)
                 if not interrupted_intake(s):
                     record(s)
