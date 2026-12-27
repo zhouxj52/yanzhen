@@ -672,4 +672,10 @@ def handoff(s, *, witnessed=False):
         from .documented_pairs import summary as pair_summary
 
         summaries.append(pair_summary(pairs))
+    scoped=s.get("role_collection_result")
+    if scoped and scoped.get("chain")==digest(scoped.get("events")) and scoped.get("state")!="running":
+        test=s["plan"]["automation"]["role_collection"]["contract"]
+        summaries.append(dict(channel="role_collection",scope="isolated_collection_sample",
+                              actors=test["actors"],path=test["path"],records=test["records"],state=scoped["state"],
+                              goals=[test["domain"],test["roles"]],steps=len(scoped["events"])))
     return summaries

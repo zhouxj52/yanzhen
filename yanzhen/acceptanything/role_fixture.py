@@ -65,6 +65,17 @@ SHAPE = "f => (" + _FORM_SHAPE + ")(f, false)"
 SETUP_SHAPE = "f => (" + _FORM_SHAPE + ")(f, true)"
 
 
+def _matches(permit, req):
+    if permit.get("matrix"):
+        from .matrix_fixture import authorize
+
+        try:
+            return authorize(permit, req)
+        except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
+            return False
+    return matches(req, ENCODING, permit["pairs"])
+
+
 def authorizes(permit, req):
     """Called by the Playwright route handler, never after the request has left."""
     if (
@@ -75,7 +86,7 @@ def authorizes(permit, req):
         or req.frame != permit["frame"]
         or req.resource_type != "document"
         or req.redirected_from is not None
-        or not matches(req, ENCODING, permit["pairs"])
+        or not _matches(permit, req)
     ):
         return False
     permit["sent"] = True
@@ -216,9 +227,15 @@ async def open_form(page, url, group):
     res = await page.goto(url, wait_until="domcontentloaded", timeout=14000)
     require(res and res.status == 200 and page.url == url, "新建入口未就绪")
     await page.wait_for_load_state("networkidle", timeout=10000)
-    key = "input[name^='permissions[']" if group else 'input[type="password"]'
+    key = "input[name^='permission']" if group else 'input[type="password"]'
     form = page.locator("form").filter(has=page.locator(key))
     require(await form.count() == 1, "新建表单不唯一")
+    if await page.locator("form:visible input[type=radio][name^=permission]").count():
+        from . import matrix_fixture
+
+        return await matrix_fixture.open_form(
+            page, page.url[: -len(urlsplit(url).path)], urlsplit(url).path, group
+        )
     if not group:
         toggle = form.locator("input[type=checkbox]:not([name])")
         require(
@@ -266,7 +283,36 @@ async def inspect(page, origin, report):
                     if u.startswith(origin + "/") and NAV.fullmatch(u[len(origin) :])
                 }
             )
-            report.append(dict(entry=entry, status=res.status, links=links))
+            button = None
+            if (
+                GROUP.search(entry)
+                and page.url == origin + entry
+                and not any(GROUP.search(u) and NEW.search(u) for u in links)
+            ):
+                from . import create_buttons
+
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=4500)
+                    hint = await create_buttons.one(page)
+                    if hint:
+                        landing = await create_buttons.follow(
+                            page, origin, entry, hint[1]
+                        )
+                        if NAV.fullmatch(landing):
+                            links.append(landing)
+                            button = dict(**hint[1], landing=landing)
+                except Exception as exc:
+                    report.append(
+                        dict(entry=entry, state="unavailable", reason=reason(exc))
+                    )
+            report.append(
+                dict(
+                    entry=entry,
+                    status=res.status,
+                    links=links,
+                    **({"create_button": button} if button else {}),
+                )
+            )
             queue.extend(u for u in links if u not in seen)
         except Exception as exc:  # page data is untrusted; do not log field values
             report.append(dict(entry=entry, state="unsupported", reason=reason(exc)))
@@ -402,12 +448,14 @@ async def submit(sb, page, network, form, raw, shape, values, item, receipt):
         network.pop("permit", None)
 
 
-async def authenticate(browser, sb, values, receipt):
+async def authenticate(browser, sb, values, receipt, *, entry=None):
     steps = [
         r
         for r in sb.info["onboarding"]["steps"]
         if r["operation"] == "login" and r["completed"]
     ]
+    if entry is not None:
+        steps = [entry]
     require(len(steps) == 1, "缺少已核验的登录入口")
     login = steps[0]["path"], steps[0]["definition"]
     ctx = await browser.new_context(service_workers="block", accept_downloads=False)
@@ -541,7 +589,7 @@ async def prepare(sb, report, model, save):
         audit = sb.info["member_setup"] = dict(
             version=1, state="discovering", navigation=[]
         )
-        async with asyncio.timeout(100), async_playwright() as driver:
+        async with asyncio.timeout(100) as timer, async_playwright() as driver:
             browser = await driver.chromium.launch(
                 args=[
                     "--no-proxy-server",
@@ -558,7 +606,21 @@ async def prepare(sb, report, model, save):
                 log = audit["transport"] = {"denied": 0, "requests": {}}
                 page = await bootstrap.connect(ctx, sb.origin, log, network)
                 subject, group = await inspect(page, sb.origin, audit["navigation"])
-                actions = options(subject, group, refs)
+                login = {}
+                if (subject or {}).get("protocol") == "permission_matrix" or (
+                    group or {}
+                ).get("protocol") == "permission_matrix":
+                    from . import matrix_fixture
+
+                    actions, refs = matrix_fixture.grounding(
+                        report, refs, subject, group
+                    )
+                    if actions:
+                        login["login"] = await matrix_fixture.login_entry(browser, sb)
+                        deltas = {q["blueprint"]: q for q in refs}
+                        require(len(deltas) == len(refs), "重复身份参照")
+                else:
+                    actions = options(subject, group, refs)
                 if not actions:
                     audit.update(
                         state="unsupported",
@@ -572,15 +634,21 @@ async def prepare(sb, report, model, save):
                     subject=subject,
                     group=group,
                     navigation=audit["navigation"],
+                    **login,
                 )
                 history = sb.info.setdefault("recovery", [])
                 audit.update(state="planning")
+                # A model attempt has its own deadline. Slow responses must not consume
+                # the browser budget for preparing and proving both new identities.
+                timer.reschedule(None)
                 choice = await recovery.choose(model, history, observed, actions, save)
+                timer.reschedule(asyncio.get_running_loop().time() + 120)
                 row = history[-1]
                 audit.update(call=row["call"], state=row["state"])
                 if not choice:
                     return
-                sessions = await execute(
+                apply = matrix_fixture.execute if login else execute
+                sessions = await apply(
                     sb, page, network, browser, choice, subject, group, row, save
                 )
             finally:

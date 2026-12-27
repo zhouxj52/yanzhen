@@ -243,7 +243,7 @@ function pipeline(s) {
     esc(s.sdk_version) +
     (s.host_slot?.state === "waiting" ? " · 等待隔离环境" : "") +
     '</span></div><div class="pipe">' +
-    Object.entries(stages)
+    (s.execution_order || s.plan?.execution_order || Object.keys(stages)).map(k=>[k,stages[k]])
       .map(([k, title]) => {
         const stage = s.stages.find((t) => t.name === k),
           status =
@@ -572,6 +572,20 @@ function batchSummary(s, d, env) {
   );
 }
 function strategyView(s, c) {
+  if (c.kind==="linked-views") {
+    const ledger=(s.plan?.automation || s.automation)?.discovery?.linked_views;
+    const round=ledger?.rounds?.find(x=>x.case===c.id);
+    const pair=round?.options?.[(round?.selection?.choice || 0)-1];
+    if (!pair) return "";
+    const controls=new Set(c.counterexample?.contrast_assertions||[]);
+    const checks=(s.coverage||[]).flatMap(row=>row.checks||[]).filter(x=>x.contract_id===c.id);
+    const witnessed=new Set(checks.filter(x=>controls.has(x.predicate_id) && x.evidence?.length && !x.ambiguous &&
+      !x.operation_gaps?.length && ["pass","fail"].includes(x.verdict)).map(x=>x.predicate_id));
+    const order=round.selection.first===1 ? pair.items : [...pair.items].reverse();
+    return '<p>'+esc("访客 · 列表中抽取 2 / "+pair.population+" 条记录 · 异组对照取证 "+witnessed.size+" / "+controls.size)+
+      '</p><p>'+esc(round.selection.reason)+'</p><ol>'+order.map(item=>'<li>'+esc(item.detail+" → "+item.group+" → 刷新核对")+'</li>').join("")+
+      '</ol>'+details("列表、分组和对照判据",{入口:pair.listing,原文:pair.quote,反向检查:c.counterexample?.contrast_assertions||[]});
+  }
   const plan = c.strategy;
   if (!plan) return "";
   const variants = Object.keys(plan.choices).length;
@@ -714,6 +728,33 @@ function recoveryPanel(s) {
             details("操作依据与回执",{draft,row})+'</details>';
         }).join("")+(!f.rounds?.length?'<p>'+esc(f.error||"未取得可执行动作")+'</p>':"")+'</div>';
     }).join("")+'<p class="muted">操作记录仅说明观测到的状态，不计入通过用例。</p>');
+  }
+  const rolePlan=s.automation?.role_collection;
+  if(rolePlan){
+    const res=s.role_collection_result, sample=rolePlan.selection, actors={
+      seed_admin:"创建者",reader:"读取成员",control:"对照成员"
+    }, outcome={consistent:"样本一致",needs_review:"出现意外可见记录，待复核",
+      inconclusive:"证据不足",blocked:"执行受阻",running:"执行中",unavailable:"条件不足",
+      declined:"模型未选择",planned:"已冻结",planning:"设计中",discovery:"正在发现入口"},
+      reply={accepted:"提交已受理",denied:"访问被拒",matched:"读回一致",
+        unexpected_visibility:"出现意外可见记录",blocked:"执行受阻",inconclusive:"证据不足"};
+    const body=(res?.events||[]).map(ev=>{
+      const event=ev.kind==="create"?"新建记录 "+ev.after:
+        ev.kind==="recheck"?"独立会话复核":ev.after?"第 "+ev.after+" 次写入后":"写入前";
+      const hits=ev.visible?.map((v,i)=>v?String.fromCharCode(65+i):null).filter(Boolean);
+      return '<p>'+esc([event,actors[ev.actor],ev.status&&"HTTP "+ev.status,reply[ev.result]||"执行中",
+        hits?.length&&"可见 "+hits.join("、"),ev.ms!=null&&ev.ms+" ms",ev.error].filter(Boolean).join(" · "))+'</p>';
+    }).join("");
+    const scope=rolePlan.contract;
+    html+=card("跨角色业务核对",'<div class="basis"><p><b>'+esc(sample?.title||"读取权限与对照")+'</b> · '+
+      esc(outcome[res?.state||rolePlan.state]||"尚未执行")+'</p>'+
+      (scope?'<p>'+esc(scope.path+' · '+scope.records+' 条样本 · '+scope.permission)+'</p>':'')+
+      (sample?.expected?'<p>预期　'+esc(sample.expected)+'</p>':'')+
+      (sample?.counterexample?'<p>反例　'+esc(sample.counterexample)+'</p>':'')+
+      (sample?.reason?'<p>'+esc(sample.reason)+'</p>':'')+
+      (body?'<details open><summary>执行记录 · '+res.events.length+'</summary>'+body+'</details>':'')+
+      (res?'<p class="muted">仅核对本次样本的列表可见性。详情、其他权限和完整需求仍需分别验证。</p>':'')+
+      details("模型计划、依据与回执",{plan:rolePlan,result:res})+'</div>');
   }
   const pairs=s.automation?.pairs;
   if (pairs) {

@@ -331,6 +331,11 @@ def qualify(bundle, scope):
             if row.get("control_kind") in {"create", "row_count"} and rules
             else None,
         )
+        if row.get("control_kind") == "linked-views":
+            row["counterexample"].update(
+                reason="异组记录作为反向对照，须核对实际页面证据和刷新结果。",
+                contrast_assertions=[q["id"] for q in rules if q["expected"] is False],
+            )
         if row.get("filter_trial"):
             row["counterexample"].update(
                 submitted_control=dict(

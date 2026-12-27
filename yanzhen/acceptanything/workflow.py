@@ -33,6 +33,10 @@ from .sandbox import Sandbox
 
 LOG = logging.getLogger("uvicorn.error")
 STAGES = ("intake", "design", "confirm", "native", "business", "verify", "gate")
+# Prepared browser sessions have a finite lifetime. Run their frozen checks
+# before potentially hours of unrelated source tests, without running two
+# resource-heavy lanes on the same host slot or skipping any required stage.
+MANAGED_STAGES = ("intake", "design", "confirm", "business", "native", "verify", "gate")
 TERMINAL = {"completed", "blocked", "interrupted", "cancelled"}
 
 
@@ -217,7 +221,7 @@ def independent_checks(automation, *, include_command=True):
     """Count only bound cases and contracts, never a proposal or a draft."""
     return any((automation.get(key) or {}).get("cases") for key in ("visibility", "transfers")) or any(
         (automation.get(key) or {}).get("contract")
-        for key in ("publication", "lookup", "command", "broadcast", "pairs")
+        for key in ("publication", "lookup", "command", "broadcast", "pairs", "role_collection")
         if include_command or key != "command"
     )
 
@@ -278,6 +282,7 @@ class Job:
         self.state = dict(
             id=self.identifier,
             workflow_id="delivery-" + self.identifier,
+            execution_order=list(MANAGED_STAGES if self.auto else STAGES),
             sdk_version=runtime_version(),
             input=submission.model_dump(),
             created=now(),
@@ -682,6 +687,12 @@ class Job:
                 except Exception as exc:
                     self.gap("collection-plan", type(exc).__name__, kind="planning")
                 from .interactive import plan as plan_interactions
+                from . import linked_views
+
+                try:
+                    await linked_views.plan(self, progress)
+                except Exception as exc:
+                    self.gap("linked-views", type(exc).__name__, kind="planning")
 
                 try:
                     await plan_interactions(
@@ -726,7 +737,11 @@ class Job:
                         await visibility.plan(self,progress)
                     except Exception as exc:
                         self.gap("visibility-plan",type(exc).__name__,kind="planning")
-                    from . import syndication
+                    from . import role_collection, syndication
+                    try:
+                        await role_collection.plan(self, progress)
+                    except Exception as exc:
+                        self.gap("role-collection-plan", type(exc).__name__, kind="planning")
                     try:
                         await syndication.plan(self, progress)
                     except Exception as exc:
@@ -1002,6 +1017,7 @@ class Job:
             parent_run=self.parent["run_id"] if self.parent else None,
         )
         if self.auto:
+            plan["execution_order"] = list(MANAGED_STAGES)
             plan["automation"] = self.state["automation"]
             plan["batches"] = b.discovery.get("batches", []) if b else []
             plan["feedback_version"] = 3
@@ -1285,6 +1301,13 @@ class Job:
                     await stream_trial.run(self, lambda: save(self.state))
                 except Exception as exc:
                     self.gap("broadcast", type(exc).__name__, kind="execution")
+            if (self.auto and not asyncio.current_task().cancelling()
+                and self.state.get("plan",{}).get("automation",{}).get("role_collection",{}).get("contract")):
+                from . import role_collection
+                try:
+                    await role_collection.run(self, lambda:save(self.state))
+                except Exception as exc:
+                    self.gap("role-collection",type(exc).__name__,kind="execution")
             # Keep exploratory writes out of frozen checks and their original readbacks.
             if (
                 self.auto
@@ -1626,6 +1649,8 @@ class Job:
 
         job, s = self, self.state
 
+        stages=MANAGED_STAGES if self.auto else STAGES
+
         class Node(sdk.WorkflowComponent):
             def __init__(self, name):
                 super().__init__()
@@ -1641,7 +1666,7 @@ class Job:
                         "openJiuwen 回执不匹配",
                     )
                 require(
-                    len(s["stages"]) == STAGES.index(self.name),
+                    len(s["stages"]) == stages.index(self.name),
                     "禁止重复执行工作流节点",
                 )
                 return await job.step(self.name)
@@ -1649,11 +1674,11 @@ class Job:
         flow = sdk.Workflow(
             card=sdk.WorkflowCard(id=s["workflow_id"], name="验真交付验收", version="1")
         )
-        flow.set_start_comp(STAGES[0], Node(STAGES[0]))
-        for name in STAGES[1:-1]:
+        flow.set_start_comp(stages[0], Node(stages[0]))
+        for name in stages[1:-1]:
             flow.add_workflow_comp(name, Node(name), max_retries=0)
-        flow.set_end_comp(STAGES[-1], Node(STAGES[-1]))
-        for left, right in zip(STAGES, STAGES[1:]):
+        flow.set_end_comp(stages[-1], Node(stages[-1]))
+        for left, right in zip(stages, stages[1:]):
             flow.add_connection(left, right)
         # The SDK default is shorter than even one allowed source transfer.
         # Scope timeouts to this session, keep individual transport/step limits.
@@ -1700,7 +1725,7 @@ class Job:
             confirmation.update("confirm", self.receipt)
             output = await flow.invoke(confirmation, session)
             require(
-                output.state.value == "COMPLETED" and len(s["stages"]) == len(STAGES),
+                output.state.value == "COMPLETED" and len(s["stages"]) == len(stages),
                 "SDK 工作流未完整结束",
             )
             decision = (

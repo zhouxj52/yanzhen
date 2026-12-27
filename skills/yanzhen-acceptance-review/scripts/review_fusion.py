@@ -1919,6 +1919,160 @@ def verify_creation_option(option, root=None):
               "方法或状态码与集合契约不一致")
 
 
+def verify_view_contract(opt,first,c,plan):
+    """Rebuild the expected controls independently, without importing the live driver."""
+    cid=c["id"]
+    check(re.fullmatch(r"req-[1-9][0-9]*",cid) and c.get("assumption")
+          and c["actors"]==["anonymous"] and c["obligation"]==opt["source"]
+          and c["view_draft"]==opt["draft"] and c["control_kind"]=="linked-views","反向视图用例绑定错误")
+    n=cid[4:]
+    a,b=opt["items"][::1 if first==1 else -1]
+    rows=[("list",opt["listing"],a["detail"],b["detail"],True)]
+    for label,x,y in (("a",a,b),("b",b,a)):
+        rows.append(("forward_"+label,x["detail"],x["group"],y["group"],False))
+    for label,x,y in (("a",a,b),("b",b,a)):
+        rows.extend([("group_"+label,x["group"],x["detail"],y["detail"],False),
+                     ("reload_"+label,None,x["detail"],y["detail"],False)])
+    steps=["c"+n+"_"+x[0] for x in rows]
+    check(c["steps"]==steps,"分组对照的刷新或重读被省略")
+    source=plan["input"]["catalog"]
+    operations={v["action"]["id"]:v["action"] for v in source["operations"]}
+    queries={x["probe"]["id"]:x for x in source["checks"]}
+    frozen=next((v for v in plan["contracts"] if v["id"]==cid),None)
+    if frozen:
+        scenario=plan["scenarios"][cid]
+        check(len(frozen["probes"])==len(frozen["postconditions"])==14
+              and scenario["actions"]==[operations[k] for k in steps],"冻结分组用例与操作目录不符")
+    k=0
+    contrasts=[]
+    for idx,(_,url,pos,neg,control) in enumerate(rows):
+        key=steps[idx]
+        act=operations[key]
+        check(act["actor"]=="anonymous" and act["kind"]==("navigate" if url else "reload")
+              and act["method"]=="GET" and not act.get("json_body") and not act.get("locator")
+              and act.get("url")== ((url[1:] or ".") if url else None)
+              and act["value"]==("exact_page" if url else "fresh_read")
+              and act["depends_on"]==steps[max(0,idx-1):idx],"分组视图入口、身份或依赖被替换")
+        for path,truth in [(pos,True),(neg,control)]:
+            qid=f"condition{n}_{k}"
+            check(qid in queries,"分组对照缺少判据")
+            if not truth:contrasts.append(qid)
+            query=queries[qid]
+            probe=query["probe"]
+            expected=':is(main,[role="main"]) a[href="'+path+'"]:not(:is(nav *,header *,footer *,aside *,form *)):visible'
+            check(query["expected"] is truth and query["criterion"]==f"【验收{int(n):02d}】"
+                  and probe["source_type"]=="dom_visible" and probe["actor"]=="anonymous"
+                  and probe["locator"]["by"]=="css" and probe["locator"]["value"]==expected and
+                  probe["phase"]==("checkpoint" if idx<6 else "after")
+                  and probe["after_action"]==(act["kind"] if idx<6 else None)
+                  and probe["after_action_id"]==(key if idx<6 else None),
+                  "缺少指定页面上的本组命中或异组缺失对照")
+            if frozen:
+                rule=frozen["postconditions"][k]
+                check(frozen["probes"][k]==probe and rule["id"]==rule["left"]==qid and rule["op"]=="eq"
+                      and rule["expected"] is truth and rule["source"]["basis"]=="assumption"
+                      and not rule.get("right_probe"),"视图对照被替换或错误提升为直接依据")
+            k+=1
+    if frozen:
+        check(c["counterexample"]["contrast_assertions"]==contrasts
+              and all(x["ref"]==opt["source"] and x["basis"]=="assumption" for x in c["assertions"]),
+              "异组对照缺少反向判据或依据变化")
+
+
+def verify_linked_views(s,p,d):
+    cases={c["id"]:c for c in d["cases"] if c["kind"]=="linked-views"}
+    calls=s.get("model",{}).get("calls",[])
+    indices=[i+1 for i,call in enumerate(calls) if call["task"]=="linked_view_plan"]
+    records=s.get("design_review",[])
+    ledger=d.get("linked_views")
+    if not ledger:
+        check(not cases and not indices,"视图对照缺少浏览记录")
+        return
+    check(ledger["protocol"]==1 and [r["call"] for r in ledger["rounds"]]==indices,
+          "分组视图模型选择缺失或额外")
+    items={v["id"]:v for v in d["obligations"]}
+    drafts={v["id"]:v for v in d["blueprints"]}
+    def path_ok(path):
+        return bool(len(path)<=127 and re.fullmatch(r"/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]*",path) and path!="/"
+             and not re.search(r"(?i)/(?:login|admin|me|private|edit|users?|profile|new|token|secret|api|redirect|preview|billing|checkout|verify|purchase|mail|oauth|account)(?:/|$)|delete|remove|logout|reset|cancel|confirm|destroy|export|import|activate|install|submit|unsubscribe|purge",path))
+    def prefix(k):
+        return k.rstrip("/").rsplit("/",1)[0]+"/"
+    seen={}
+    seeds={"/",*((p["automation"]["environment"].get("state")or {}).get("sample_entries",[]))}
+    offered=set(seeds)
+    for record in ledger["observations"]:
+        path=record["page"]
+        urls=record["links"]
+        check(path in offered and path not in seen and (path=="/" or path_ok(path))
+              and all(path_ok(x) for x in urls) and record["count"]==len(urls) and record["hash"]==digest(urls),
+              "分组浏览脱离公开入口或链接清单变化")
+        seen[path]=urls
+        offered.update(urls)
+    visited=set(seen)|{v["page"] for v in ledger["unresolved"]}
+    planned=[]
+    for row in ledger["rounds"]:
+        n=row["call"]
+        call=numbered(calls,n)
+        leaf=call.get("underlying_call")or {}
+        question={}
+        for number,opt in enumerate(row["options"],1):
+            question[str(number)]={key:opt[key] for key in ("quote","intent","expectation","actor","listing","records","groups","population")}
+            src=items[opt["source"]]
+            draft=drafts[opt["draft"]]
+            check(not src.get("conflict") and src["origin"] not in ("withheld","example")
+                  and src["id"] in draft["refs"] and opt["intent"]==draft["flow"]["title"]
+                  and opt["expectation"]==draft["flow"]["expected"] and opt["quote"] and opt["quote"] in src["text"]
+                  and opt["version"]==src["version"]==digest(src["text"]) and opt["actor"]=="anonymous"
+                  and re.search(r"(?i)\b(?:public(?:ly)?|anonymous(?:ly)?|unauthenticated|everyone|visitor[s]?|anyone|guest[s]?)\b|公开|访客|匿名|无需登录|任何人",opt["quote"])
+                  and not re.search(r"(?i)\b(?:cannot|never|not yet|not supported|deprecated|unsupported|planned|todo)\b|不支持|尚未|计划中|暂未|不能|禁止",opt["quote"]),
+                  "公开分组需求或草案不符")
+            fields=("actor","listing","records","groups","population","items")
+            check({k:opt[k] for k in fields} in ledger["pairs"] and opt["listing"] in seen,"样本没有来自同一列表")
+            links=seen[opt["listing"]]
+            left,right=opt["items"]
+            check(len({left["detail"],right["detail"],left["group"],right["group"],opt["listing"]})==5
+                  and opt["records"]!=opt["groups"] and opt["population"]==len({l for l in links if prefix(l)==opt["records"] and links.count(l)==1})>=2,
+                  "异组对照的两个对象不独立或分母变化")
+            for obj in opt["items"]:
+                detail,group=obj["detail"],obj["group"]
+                check(links.count(detail)==1 and detail in seen and group not in visited and group not in links
+                      and prefix(detail)==opt["records"] and prefix(group)==opt["groups"]
+                      and [x for x in seen[detail] if prefix(x)==opt["groups"]]==[group],
+                      "详情与分组指向不明确，或已预读反向结果")
+        expected=digest(dict(instruction=row["instruction"],options=question))
+        check(question and row["input_digest"]==expected==call.get("input_digest")
+              and (not leaf or leaf.get("input_digest")==expected),"分组模型未见本次观察与原文")
+        if row["state"]=="unavailable" and not row.get("selection"):
+            _unavailable_call(row,call,records)
+            continue
+        if row["state"]=="rejected":
+            raw=next((r["unvalidated_model_candidate"] for r in records if r["metadata"]==leaf),None)
+            model_choice(calls,records,"linked_view_plan",n,raw)
+            check(not row.get("case") and row.get("error")=="InvalidSelection","无效答复不能生成用例")
+            continue
+        answer=row["selection"]
+        model_choice(calls,records,"linked_view_plan",n,answer)
+        check(type(answer["first"]) is int and answer["first"] in (1,2)
+              and type(answer["choice"]) is int and 0<=answer["choice"]<=len(row["options"])
+              and re.search("[一-龥]",answer["reason"]), "视图选择不合法")
+        if not answer["choice"]:
+            check(row["state"]=="declined" and "case" not in row,"拒绝的方案被执行")
+            continue
+        if row["state"]=="unavailable":
+            check(row.get("error") and not row.get("case"),"不可绑定的方案不可计入用例")
+            continue
+        opt=numbered(row["options"],answer["choice"])
+        check(row["state"]=="planned" and row["case"] in cases,"视图用例缺少正式记录")
+        c=cases[row["case"]]
+        ref=items[opt["source"]]
+        check(c["binding"]==digest([opt,answer]) and len(c["basis"])==1
+              and c["basis"][0]["quote"]==ref["text"] and c["basis"][0]["line"]==ref["line"]
+              and c["basis"][0]["path"]==ref.get("path","@requirements"),"分组用例与决策或原文脱离")
+        verify_view_contract(opt,answer["first"],c,p)
+        planned.append(c["id"])
+    check(len(planned)==len(set(planned)) and set(planned)==set(cases),"多计或漏计了分组视图检验")
+
+
 def verify_collections(s, p, d):
     cases = {c["id"]: c for c in d["cases"] if c["kind"] == "collection-flow"}
     ledger = d.get("collections", {})
@@ -2846,6 +3000,11 @@ def prior_business(s, p):
         expected.append(dict(channel="collection_detail",scope="two_observed_records",
            trials=[dict(actor=v["actor"],path=v["path"],state=v["state"],steps=len(v["events"]))
                    for v in pairs["trials"]]))
+    if scoped:=s.get("role_collection_result"):
+        test=s["plan"]["automation"]["role_collection"]["contract"]
+        expected.append(dict(channel="role_collection",scope="isolated_collection_sample",
+             actors=test["actors"],path=test["path"],records=test["records"],state=scoped["state"],
+             goals=[test["domain"],test["roles"]],steps=len(scoped["events"])))
     return expected
 
 
@@ -4432,6 +4591,106 @@ def verify_time_install(p,root=None):
 
 
 
+
+def verify_matrix_members(row,action,claims,audit):
+    """Reconstruct decision -> visible entry -> new groups -> sessions from receipts."""
+    obs=row["observed"]
+    subj,group=obs["subject"],obs["group"]
+    data=row["result"]
+    login=obs["login"]
+    check(login==dict(path=login["path"],definition=login["path"],status=200,source="/")
+          and re.fullmatch(r"/(?:[a-z]{2}/)?(?:(?:auth/)?(?:log[-_]?in|sign[-_]?in)(?:\.php)?/?)?",login["path"],re.I),
+          "缺少独立登录入口")
+    offered={"/"}
+    for r in obs["navigation"]:
+        check(r["entry"] in offered,"测试成员入口没有导航依据")
+        if r.get("status")==200:
+            offered.update(r["links"])
+            if cb:=r.get("create_button"):
+                check(cb["landing"] in r["links"] and re.fullmatch(
+                    re.escape(r["entry"].rstrip("/"))+r"/(?:new|create|add)/?",cb["landing"])
+                      and re.fullmatch("[0-9a-f]{64}",cb["button"])
+                      and re.fullmatch(r"(?i)(?:create|new|add)(?: new)?|新建|添加|创建|新增",cb["label"]),
+                      "权限组新建按钮没有可重放依据")
+    for route,form in (("groups?|roles?",group),("users?|members?|accounts?",subj)):
+        dest=form["destination"]
+        check(form["protocol"]=="permission_matrix" and form["group"] is (form is group)
+              and form["encoding"]=="multipart/form-data"
+              and re.fullmatch(r"/(?:[A-Za-z_-]+/)*(?:"+route+")",dest)
+              and re.fullmatch(re.escape(dest)+r"/(?:new|create|add)/?",form["path"])
+              and re.fullmatch(r"[a-f0-9]{64}",form["matrix"])
+              and type(form["radio_count"]) is int and form["radio_count"]>0
+              and form["base_fields"].count(form["token"])==1
+              and form["token"] in {"_token","_csrf","csrf","csrf_token","csrfmiddlewaretoken","authenticity_token","_wpnonce"}
+              and sum(n.get("shape")==digest(form) and n.get("entry")==form["path"] and n.get("state")=="observed"
+                      for n in obs["navigation"])==1,"权限矩阵或新建表单不一致")
+    check(subj["notice"] not in subj["base_fields"] and subj["activate"] not in subj["base_fields"]
+          and re.fullmatch("(?i)send_?(?:invite|invitation|welcome|email)(?:_?(?:email|mail))?",subj["notice"])
+          and re.fullmatch("(?i)enabled|active|activated|can_login|enable_login",subj["activate"])
+          and set(subj["return_fields"])<={"redirect","redirect_option"}
+          and set(subj["edits"])<={"username","first_name","last_name","name","email","password","password_confirm","password_confirmation"}
+          and subj["edits"]["username"]=="name" and subj["edits"]["email"]=="email" and subj["edits"]["password"]=="password"
+          and sum(v=="password" for v in subj["edits"].values())==2 and group["edits"]=={"name":"name"}
+          and all(not re.search(r"(?i)admin|groups?|roles?|permissions?",k) for f in (subj,group) for k in f["base_fields"]),
+          "成员表单参数异常")
+    perm=action["permission"]
+    m=re.fullmatch(r"permissions?\[([a-z][a-z0-9_-]{1,64})\.(?:view|read)\]",perm)
+    check(m and not re.search("(?i)admin|role|account|user|member|group|security|system|setting|bill|auth|log|secret|"
+            "password|key|permission|credential|session|private|backup|token|export|email|audit|invite|report|integration|"
+            "webhook|import|payment|sso|config|file|history|licen[sc]e",m[1])
+          and perm in group["permissions"] and action["strategy"]=="paired_read"
+          and action["group"]==group["path"] and action["group_shape"]==digest(group)
+          and action["role_goals"] and action["domain_goals"]
+          and sorted(set(action["domain_goals"]+action["role_goals"]))==action["refs"],
+          "选择不是经授权的读取对照")
+    terms={m[1],m[1].removesuffix("s")}
+    if m[1].endswith("ies"):terms.add(m[1][:-3]+"y")
+    check(all(any(re.search(r"(?i)\b"+re.escape(t)+r"\b","\n".join(claims[g]["basis"])) for t in terms)
+              for g in action["domain_goals"]) and
+          all(re.search(r"(?i)permission|access|权限|可见|授权|对照",claims[g]["title"]+" "+claims[g]["expected"])
+              for g in action["role_goals"]),"权限或业务对象无对应的需求")
+    markers=set()
+    groups=set()
+    views=set()
+    requests=Counter()
+    for op in data["operations"]:
+        grant=op["group"]
+        choice=perm if op["actor"]=="reader" else None
+        link=op["link"]
+        check(op["choice"]==link["role"] and re.fullmatch(r"(?:groups?|roles?)(?:\[(?:[1-9][0-9]*)?\])?",link["role"])
+              and op["invite"] is False and link["label"]==grant["marker"]
+              and re.fullmatch("[a-f0-9]{64}",link["identifier"]) and link["identifier"] not in groups
+              and grant["choice"]==choice and set(op["returns"])==set(subj["return_fields"])
+              and set(op["returns"].values())<={"back","index","item"} and op["inherited"]==subj["radio_count"],
+              "绑定成员的组、默认权限或邀请不符")
+        groups.add(link["identifier"])
+        for part,form,extra in ((grant,group,[choice] if choice else []),(op,subj,[op["choice"],subj["activate"]])):
+            check(part["marker"] not in markers and re.fullmatch("[0-9a-f]{64}",part["marker"]) and
+                  part["sent"] is True and type(part["status"]) is int and part["status"] in (200,201,302,303) and
+                  part["path"]==form["destination"] and part["shape"]==digest(form)
+                  and Counter(part["fields"])==Counter(form["base_fields"]+extra),"新建成员或组的提交与批准字段不符")
+            markers.add(part["marker"])
+            requests[f"POST {part['path']} {part['status']}"]+=1
+        session=op["login"]
+        member,guest=session["comparison"]
+        executed=[x for x in session["steps"] if x["operation"]=="login"]
+        sent={k:n for k,n in session["requests"].items() if k.startswith("POST ")}
+        check(len(executed)==1 and executed[0]["completed"] is True
+              and executed[0]["path"]==executed[0]["definition"]==login["path"]
+              and len(sent)==1 and list(sent.values())==[1]
+              and list(sent)[0] in ("POST "+login["path"]+" "+str(i) for i in (200,302,303))
+              and session["result"]=="candidate" and session["api_session"]=="cookies"
+              and member["actor"]=="member" and member["status"]==200 and not member["sign_in"]
+              and {"avatar","account"}.intersection(member["signals"]) and guest["actor"]=="anonymous"
+              and guest["status"] in (200,401,403) and not guest["signals"]
+              and re.fullmatch("[a-f0-9]{64}",member["view_sha256"])
+              and member["view_sha256"]!=guest["view_sha256"] and member["view_sha256"] not in views,
+              "未证明独立成员与匿名对照")
+        views.add(member["view_sha256"])
+    check(requests=={k:v for k,v in audit["transport"]["requests"].items() if k.startswith("POST ")},
+          "成员准备存在遗漏或额外写入")
+
+
 def verify_new_members(p, history):
     """Replay member preparation independently; no credential is part of the report."""
     automation = p.get("automation") or {}
@@ -4488,6 +4747,8 @@ def verify_new_members(p, history):
           and d["test_identities"] == dict(source="seed_admin", mode=action["strategy"],
               actors=actors, read=action.get("permission"), references=action["refs"], binding=digest(data)),
           "多身份选择与实际发布的角色不符")
+    if action.get("form")=="matrix":
+        return verify_matrix_members(row,action,claims,audit)
     if paired:
         permission = re.fullmatch(r"permissions\[([a-z][a-z_]{1,40})-(?:view|read)-all\]", action["permission"])
         check(permission and action["permission"] in group["permissions"] and action["group"] == group["path"]
@@ -5162,6 +5423,46 @@ def verify_supplemental(task,project,key,source):
 
 
 
+def selected_ci_step(raw,name,index):
+    """Review the supported block-style workflow subset without a YAML runtime.
+
+    Anchor relative indentation at each mapping and sequence. Do not accept a
+    command in a different job, neighboring step, literal script or comment.
+    """
+    lines=[l.rstrip() for l in raw.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+    check(lines and not any(re.match(r"^ *\t",l) for l in lines),"CI 缩进不明确")
+    def pad(line):return len(line)-len(line.lstrip(" "))
+    def block(nodes,key):
+        check(nodes,"空 CI 配置")
+        depth=min(map(pad,nodes))
+        starts=[i for i,t in enumerate(nodes) if pad(t)==depth
+                 and re.fullmatch(re.escape(key)+r":[ ]*(?:#.*)?",t.strip())]
+        check(len(starts)==1,"CI 声明不唯一")
+        pos=starts[0]+1
+        end=next((i for i in range(pos,len(nodes)) if pad(nodes[i])<=depth),len(nodes))
+        return nodes[pos:end]
+    entries=block(block(block(lines,"jobs"),name),"steps")
+    check(entries and index>0,"缺少步骤")
+    level=min(map(pad,entries))
+    starts=[i for i,t in enumerate(entries) if pad(t)==level]
+    check(index<=len(starts) and all(entries[i].lstrip().startswith("- ") for i in starts),"步骤编号不符")
+    start=starts[index-1]
+    chunk=entries[start:starts[index] if index<len(starts) else None]
+    chunk[0]=" "*(level+2)+chunk[0].lstrip()[2:]
+    settings=block(chunk,"env")
+    check(settings and len({pad(k) for k in settings})==1,"步骤环境存在嵌套")
+    variables={}
+    for field in settings:
+        m=re.fullmatch(r""" *([A-Z][A-Z0-9_]+):\s*(?:"([^"\\]*)"|'([^']*)'|([^\s"'#]+))(?:\s+#.*)?""",field)
+        check(m and m[1] not in variables,"步骤环境必须是单值声明")
+        variables[m[1]]=next(v for v in m.groups()[1:] if v is not None)
+    run=[i for i,line in enumerate(chunk) if pad(line)==level+2 and re.fullmatch(r"run: *[|][-+]?\s*(?:#.*)?",line.strip())]
+    check(len(run)==1,"CI 运行块不唯一")
+    start=run[0]+1
+    end=next((i for i in range(start,len(chunk)) if pad(chunk[i])<=level+2),len(chunk))
+    return variables,"\n".join(chunk[start:end])
+
+
 def verify_go_ci(project, env, task, key, choice, steps, source, seen):
     port=choice["port"]
     mod=project["go_modules"][key]
@@ -5198,17 +5499,33 @@ def verify_go_ci(project, env, task, key, choice, steps, source, seen):
           and all(not v.startswith("temporary-") or v in server for v in client),
           "子模块服务没有可核对的回环地址或临时存储")
     if source is not None:
-        text=(Path(source)/choice["workflow"]).read_text()
-        check(re.search(r"(?m)^\s*"+re.escape(choice["job"])+r":\s*$",text)
-              and re.search(r"http://(?:127\.0\.0\.1|localhost):"+str(port)+re.escape(choice["probe"])+r"(?=\s|;|$)",text)
+        full=(Path(source)/choice["workflow"]).read_text()
+        values,text=selected_ci_step(full,choice["job"],choice["step"])
+        check(re.search(r"http://(?:127\.0\.0\.1|localhost):"+str(port)+re.escape(choice["probe"])+r"(?=\s|;|$)",text)
               and re.search(r"\./"+re.escape(choice["program"])+(" "+choice["arguments"][0] if choice["arguments"] else "")+r"(?=\s)",text)
               and re.search(r"\bcd\s+(?:\./)?"+re.escape(choice["workdir"])+r"\s*&&",text)
-              and all(re.search(r"(?m)^\s*"+re.escape(k)+r"\s*:",text) for side in roles.values() for k in side),
+              and set(values)==set(roles["server"])|set(roles["client"]) and not roles["server"].keys()&roles["client"].keys(),
               "服务配置与 CI 声明不一致")
-        for name,amount in roles["server"].items():
-            if amount.isdigit():
-                match=re.findall(r"""(?m)^[ \t]*"""+re.escape(name)+r"""[ \t]*:[ \t]*["']?(\d+)["']?[ \t]*(?:#.*)?$""",text)
-                check(match and set(match)=={amount},"测试服务的限流值与 CI 声明不符")
+        temporary={}
+        for k,raw in sorted(values.items()):
+            label=roles["server"].get(k,roles["client"].get(k))
+            name=k.replace("_","")
+            if re.search(r"(?:TOKEN|JWTSECRET|SECRETKEY|SESSIONSECRET)$",name):
+                check(re.fullmatch(r"[\w.+/-]{12,180}",raw),"临时变量来源不明确")
+                expected="temporary-"+str(temporary.setdefault(raw,len(temporary)+1))
+            elif name.endswith(("URL","ENDPOINT")):
+                check(raw.rstrip("/") in {f"http://localhost:{port}",f"http://127.0.0.1:{port}"} and
+                      not raw.endswith("//"),"测试服务出口不同")
+                expected="origin-slash" if raw.endswith("/") else "origin"
+            elif name.endswith(("INTERFACE","PORT","LISTEN","ADDRESS")):
+                check(raw in (str(port),":"+str(port),"127.0.0.1:"+str(port)),"测试实例监听不一致")
+                expected="port" if raw.isdigit() else "listen"
+            elif name.endswith("ENABLED"):
+                expected=raw.casefold()
+                check(expected=="false","不能启用额外的外部服务")
+            else:
+                expected=raw
+            check(label==expected,"测试服务的参数与所选步骤不符")
         imports="\n".join((Path(source)/k).read_text() for k in files if k.endswith(".go"))
         check(all(re.search(r'\bos\.(?:Getenv|LookupEnv)\("'+re.escape(k)+r'"\)',imports)
                   for k in roles["client"]), "测试侧缺少环境变量读取声明")
@@ -5650,9 +5967,12 @@ def verify_recovery(s, p):
                             observations.append(view)
                     else:
                         check(row["state"] != "observed", "错误的观察回执")
+                if row["state"]=="opened":
+                    check(i and row["options"][i-1]["kind"]=="first_run" and "binding" in row,
+                          "只有已核对的安装向导可使用此状态")
                 check(
                     bool(i)
-                    == (row["state"] in ("ready", "verified", "selected", "blocked", "observed", "seeded", "present", "unconfirmed", "advanced", "provisioned", "scheduled")),
+                    == (row["state"] in ("ready", "verified", "selected", "blocked", "observed", "seeded", "present", "unconfirmed", "advanced", "provisioned", "scheduled", "opened")),
                     "恢复方式与选择不符",
                 )
                 if row.get("builds"):
@@ -7285,6 +7605,146 @@ def verify_pair_rows(trial,subject,route):
     check(trial["state"]==state, "详情匹配、样本对照或结果归因错误")
 
 
+
+def check_collection_events(test,option,operations,out):
+    markers,events=out["markers"],out["events"]
+    n=test["records"]
+    check(len(markers)==len(set(markers))==n and all(re.fullmatch(r"qa-[0-9a-f]{16}",m) for m in markers)
+          and digest(events)==out["chain"] and digest(test)==out["contract"],"角色集合样本或摘要不符")
+    schedule=[]
+    for i in range(n+1):
+        if i:schedule.append(("create","seed_admin",i))
+        schedule.extend(("read",a,i) for a in test["actors"])
+    schedule.extend(("recheck",a,n) for a in test["actors"])
+    check([(e["kind"],e["actor"],e["after"])for e in events]==schedule[:len(events)],"角色读回缺失、重复或乱序")
+    flags=[]
+    for pos,e in enumerate(events):
+        k,a,i=e["kind"],e["actor"],e["after"]
+        check(type(e["ms"]) is int and e["ms"]>=0 and type(i) is int,"缺少执行耗时")
+        if k=="create":
+            check(all(t in ("matched","accepted","denied") for t in flags),"失败后仍发出写入")
+        elif "posts" in e:
+            check(not e["posts"],"读取中发出了写请求")
+        if e.get("error"):
+            outcome="blocked"
+        elif k=="create":
+            check(e["marker"]==markers[i-1] and e["shape"]==digest(option["form"]) and e["sent"] is True
+                  and e["status"] in (200,201,302,303)
+                  and e["posts"]=={f"POST {option['collection']} {e['status']}":1},
+                  "没有核实单次写入的实际载荷或回执")
+            outcome="accepted"
+        else:
+            if a!="seed_admin":
+                op=operations[a]
+                check(e["identity"]==dict(path=op["login"]["comparison"][0]["path"],status=200,marker=op["marker"]),
+                      "读回没有与独立会话绑定")
+            status,visible,matches=e["status"],e["visible"],e["matches"]
+            check(status in (200,401,403,404) and re.fullmatch("[a-f0-9]{64}",e["response"])
+                  and (status!=200 or type(e["table"]["heads"]) is int and e["table"]["heads"]>0)
+                  and len(visible)==n and all(type(v)is int and v>=0 for v in visible)
+                  and all(row and all(type(x)is int and 0<=x<n for x in row) for row in matches),
+                  "角色读回缺少响应或表格回执")
+            outcome="inconclusive"
+            if a=="control":
+                if status==403 and not matches and not any(visible):outcome="denied"
+                elif status==200 and any(visible):outcome="unexpected_visibility"
+            elif status==200 and (i or e["table"]["empty"] is True) and (
+                    sorted(matches)==[[j]for j in range(i)] and visible==[1]*i+[0]*(n-i)):
+                outcome="matched"
+        check(outcome==e["result"],"角色读回与记录的分项判断不符")
+        flags.append(outcome)
+        if k=="create" and outcome!="accepted":check(pos==len(events)-1,"不能重试不明写入")
+    verdict=("needs_review" if "unexpected_visibility" in flags else
+             "blocked" if not flags or "blocked" in flags else
+             "inconclusive" if len(events)!=len(schedule) or "inconclusive" in flags else "consistent")
+    check(out["state"]==verdict,"读回范围或结论不符")
+
+
+def verify_role_collection(s,p):
+    a=p.get("automation",{})
+    proposed=a.get("role_collection")
+    out=s.get("role_collection_result")
+    calls=s.get("model",{}).get("calls",[])
+    indices=[i+1 for i,call in enumerate(calls) if call["task"]=="role_collection_plan"]
+    if not proposed:
+        check(not indices and out is None,"缺少角色集合方案")
+        return
+    env=a["environment"]
+    rows=[r for r in env["recovery"] if r.get("state")=="provisioned" and r.get("selection",{}).get("choice")]
+    check(proposed["version"]==1 and len(rows)==1 and env["snapshot"]==p["project"]["source_sha256"],
+          "角色集合与部署版本不同")
+    setup=rows[0]
+    selected=numbered(setup["options"],setup["selection"]["choice"])
+    check(selected.get("form")=="matrix" and selected["strategy"]=="paired_read"
+          and a["discovery"]["test_identities"]["binding"]==digest(setup["result"]),
+          "没有对应的测试身份")
+    opts=proposed["options"]
+    check(proposed["links"]==sorted(set(proposed["links"]))
+          and proposed["links"]==[t["entry"]for t in proposed["observed"]]
+          and [q["collection"]for q in opts]==[t["entry"]for t in proposed["observed"] if "form" in t],
+          "观测与入口不一致")
+    if not opts:
+        check(not indices and proposed["state"]=="unavailable" and proposed["error"]
+              and not proposed.get("contract") and out is None,"无候选的检查不能计为执行")
+        return
+    for q in opts:
+        path,form=q["collection"],q["form"]
+        step=next(t for t in proposed["observed"] if t["entry"]==path)
+        permission=re.fullmatch(r"permissions?\[([a-z][a-z0-9_-]{1,64})\.(?:read|view)\]",q["permission"])
+        check(step["status"]==200 and step["form"]==form and step["table"]["empty"] is True and step["table"]["heads"]>0
+              and permission and selected["permission"]==q["permission"]
+              and re.fullmatch(r"/(?:[A-Za-z_-]+/)*"+re.escape(permission[1])+"/?",path)
+              and form["destination"]==path and re.fullmatch(re.escape(path.rstrip("/"))+r"/(?:create|new|add)/?",form["path"])
+              and re.fullmatch("(?i)(?:create|new|add)(?: new)?|新建|添加|创建|新增",form["label"])
+              and re.fullmatch("[0-9a-f]{64}",form["button"])
+              and re.fullmatch("(?i)name|title|label|summary|subject|caption|heading",form["field"])
+              and form["fields"].count(form["field"])==1 and form["fields"].count(form["token"]) in (1,2)
+              and set(form["defaults"])<=set(form["fields"]) and
+              all(re.fullmatch(r"(?i)(?:webhook|integration|provider)_(?:selected|provider|type)",k)
+                  and re.fullmatch("[a-f0-9]{64}",v) for k,v in form["defaults"].items())
+              and q["roles"]==selected["role_goals"] and q["domain"]==selected["domain_goals"],"角色集合选项缺少来源")
+    check(indices==[proposed["call"]],"集合计划调用不完整")
+    i=indices[0]
+    req={"instruction":proposed["instruction"],"evidence":{},"goals":{},"options":{}}
+    goals={k for q in opts for t in ("roles","domain") for k in q[t]}
+    for c in setup["observed"]["claims"]:
+        if c["blueprint"] in goals:
+            req["goals"][c["blueprint"]]={k:c[k]for k in ("title","expected","refs")}
+            req["evidence"].update(zip(c["refs"],c["basis"],strict=True))
+    for j,q in enumerate(opts,1):
+        req["options"][str(j)]=dict(q,**{k:{str(l):v for l,v in enumerate(q[k],1)} for k in ("roles","domain")})
+    call=calls[i-1]
+    leaf=call.get("underlying_call") or {}
+    check(req["goals"].keys()==goals and digest(req)==proposed["input_digest"]==call.get("input_digest")
+          and (not leaf or leaf.get("input_digest")==digest(req)),"模型所见入口或独立依据不符")
+    if proposed["state"]=="unavailable":
+        unavailable_deployment(call,proposed,s["design_review"])
+        check("contract" not in proposed and out is None,"工具不可用时出现了执行结果")
+        return
+    answer=proposed["selection"]
+    model_choice(calls,s["design_review"],"role_collection_plan",i,answer)
+    if answer["choice"]==0:
+        check(proposed["state"]=="declined" and not proposed.get("contract") and out is None,"模型没有批准该操作")
+        return
+    option=numbered(opts,answer["choice"])
+    test=proposed["contract"]
+    n=answer["records"]
+    check(proposed["state"]=="planned" and type(n) is int and n in (1,2)
+          and sorted(answer["order"])==["control","reader"]
+          and all(re.search("[一-龥]",answer[k])for k in ("title","expected","reason","counterexample"))
+          and test==dict(protocol=1,binding=digest([option,answer,setup["result"]]),permission=option["permission"],
+                  domain=numbered(option["domain"],answer["domain"]),roles=numbered(option["roles"],answer["roles"]),
+                  path=option["collection"],actors=["seed_admin",*answer["order"]],records=n,
+                  evidence="isolated_collection_sample",basis="assumption"),"角色检查与模型方案不一致")
+    if not out:
+        check(any(g.get("source")=="role-collection" for g in s["gaps"]),"缺少角色读回结果或失败原因")
+        return
+    check(out["parent"]==s["digest"],"角色检查与方案无关")
+    check_collection_events(test,option,{v["actor"]:v for v in setup["result"]["operations"]},out)
+    if out["state"]!="consistent":
+        check(any(g.get("source")=="role-collection" for g in s["gaps"]),"缺少未覆盖原因")
+
+
 def verify_pairs(s,p):
     plan=p.get("automation") or {}
     proposed=plan.get("pairs")
@@ -7511,6 +7971,7 @@ def verify_inventory(s, p):
     verify_transfers(s,p)
     verify_broadcast(s,p)
     verify_pairs(s,p)
+    verify_role_collection(s,p)
     verify_continuation(s,p)
     verify_publication(s,p)
     verify_lookup(s,p)
@@ -7527,6 +7988,7 @@ def verify_inventory(s, p):
     verify_onboarding(p)
     verify_drafts(s, d)
     verify_interactions(s, p, d)
+    verify_linked_views(s, p, d)
     verify_collections(s, p, d)
     items = d["obligations"]
     baseline = a["baseline"]
@@ -8540,7 +9002,7 @@ def review_interruption(m, s):
           "中断方案、原审批或阶段记录不一致")
     pending = []
     for key in ("automation", "pilot", "transfer_results", "scenario_execution", "visibility_results",
-                "publication_result", "command_result", "lookup_result", "broadcast_result", "pairs_result", "live_decisions", "adaptive"):
+                "publication_result", "command_result", "lookup_result", "broadcast_result", "pairs_result", "role_collection_result", "live_decisions", "adaptive"):
         stack = [("/" + key, s.get(key))]
         while stack:
             current, item = stack.pop()
@@ -8605,10 +9067,14 @@ def review(path, source=None):
         "审批摘要不符",
     )
     check(sha(f["policy.rego"]) == p["policy"] == POLICY, "策略已改变")
+    order = (["intake", "design", "confirm", "business", "native", "verify", "gate"]
+             if "execution_order" in p else
+             ["intake", "design", "confirm", "native", "business", "verify", "gate"])
     check(
         s["workflow_state"] == "COMPLETED"
-        and [x["name"] for x in s["stages"]]
-        == ["intake", "design", "confirm", "native", "business", "verify", "gate"],
+        and [x["name"] for x in s["stages"]] == order
+        and s.get("execution_order",order) == p.get("execution_order",order) == order
+        and ("execution_order" not in p or "automation" in p),
         "工作流未完成",
     )
     check(
@@ -8626,6 +9092,8 @@ def review(path, source=None):
         if (r := s.get(k + "_result"))
     }
     scoped_observations.update(reviewed_relationships(s,p))
+    if role_result := s.get("role_collection_result"):
+        scoped_observations["role_collection"]=role_result["state"]
     if (s.get("publication_result") or {}).get("article"):
         scoped_observations["article"] = s["publication_result"]["article"]["state"]
     for index, item in enumerate(s.get("visibility_results", []), 1):

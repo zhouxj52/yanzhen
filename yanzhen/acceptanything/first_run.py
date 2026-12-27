@@ -251,6 +251,150 @@ async def select(sb, page, text, model, save, evidence, network, timer):
         save()
 
 
+def verified_admin(env):
+    """Recognize an installed browser seed without claiming a CLI-created account.
+
+    The live container, network and lease are checked separately by artisan_identity.
+    """
+    if not isinstance(env, dict) or "identity_artisan" in env:
+        return False
+    try:
+        setup = env["onboarding"]
+        steps = setup["steps"]
+        requests = setup["requests"]
+        rows = []
+        for r in env["recovery"]:
+            n = (r.get("selection") or {}).get("choice")
+            if type(n) is int and 0 < n <= len(r.get("options", ())):
+                opt = r["options"][n - 1]
+                if opt["kind"] == "first_run":
+                    rows.append((r, opt))
+        if len(rows) != 1:
+            return False
+        row, opt = rows[0]
+        action = row["wizard"]
+        start, db, account = opt["path"], opt["destination"], action["account"]
+        seen = row["observed"]
+        member, guest = setup["comparison"]
+
+        def once(endpoint, log):
+            status = log["status"]
+            hits = {
+                k: v
+                for k, v in requests.items()
+                if k.startswith("POST " + endpoint + " ")
+            }
+            return (
+                type(status) is int
+                and 200 <= status < 400
+                and type(log["count"]) is int
+                and log == dict(method="POST", path=endpoint, count=1, status=status)
+                and hits == {"POST " + endpoint + " " + str(status): 1}
+            )
+
+        return bool(
+            row.get("state") == "opened"
+            and row["binding"] == digest([seen, row["options"]])
+            and env.get("environment") == "isolated"
+            and env["php_initialization"]["state"] == "service_responded"
+            and env["php_initialization"]["profile"]["mode"] == "isolated_new_database"
+            and env["php_initialization"]["profile"]["kind"] == "artisan_migrate"
+            and setup["api_session"] == "cookies"
+            and guest["status"] in (200, 401, 403)
+            and all(
+                re.fullmatch("[0-9a-f]{64}", q["view_sha256"]) for q in [guest, member]
+            )
+            and all(
+                type(n) is int and n == 1
+                for k, n in requests.items()
+                if k.startswith("POST ")
+            )
+            and ENTRY.fullmatch(start)
+            and re.fullmatch(
+                re.escape(start.rstrip("/")) + r"/(?:migrate|database|schema|tables)/?",
+                db,
+            )
+            and re.fullmatch(
+                re.escape(start.rstrip("/"))
+                + r"/(?:admin|user|account|administrator|superuser)/?",
+                account,
+            )
+            and opt
+            == dict(
+                kind="first_run",
+                protocol=1,
+                path=start,
+                destination=db,
+                method="POST",
+                database="isolated_new_database",
+                actor="seed_admin",
+                mail=False,
+                strategy="schema_then_account",
+            )
+            and opt["mail"] is False
+            and action["link"] == "create_administrator"
+            and action["path"] == start
+            and seen
+            == dict(
+                snapshot=env["snapshot"],
+                path=start,
+                view_sha256=action["view_sha256"],
+                form="create_database_tables",
+                has_identity=False,
+                mail="local_log",
+                status=200,
+            )
+            and seen["has_identity"] is False
+            and all(
+                re.fullmatch(r"[0-9a-f]{64}", v)
+                for v in (action["before"], action["view_sha256"], env["snapshot"])
+            )
+            and steps[:2]
+            == [
+                dict(
+                    operation="database",
+                    path=start,
+                    definition=db,
+                    before=action["view_sha256"],
+                    completed=True,
+                ),
+                dict(
+                    operation="continue",
+                    path=db,
+                    definition=account,
+                    before=action["before"],
+                    completed=True,
+                ),
+            ]
+            and requests.get("GET " + start + " 200")
+            == requests.get("GET " + account + " 200")
+            == 1
+            and steps[2]["operation"] == "account"
+            and steps[2]["completed"] is True
+            and steps[2]["path"] == steps[2]["definition"] == account
+            and steps[2]["fields"].count("password") in (1, 2)
+            and steps[2]["fields"].count("email")
+            == steps[2]["fields"].count("account")
+            == 1
+            and set(steps[2]["fields"])
+            <= {"password", "account", "email", "name", "site"}
+            and once(db, action["submission"])
+            and once(account, steps[2]["submission"])
+            and setup["actor"] == "seed_admin"
+            and setup["method"] == "first_run"
+            and setup["state"] == "verified"
+            and member["actor"] == "member"
+            and guest["actor"] == "anonymous"
+            and member["status"] == 200
+            and member["signals"]
+            and not member["sign_in"]
+            and not guest["signals"]
+            and member["view_sha256"] != guest["view_sha256"]
+        )
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+        return False
+
+
 async def account(page, form, origin, network, values, fields):
     """Pin the observed controls and prevent mail, invitations and extra assignments."""
     from .role_fixture import SETUP_SHAPE

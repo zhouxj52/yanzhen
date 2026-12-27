@@ -1,11 +1,13 @@
 """Independent module ownership, non-executable CI metadata and local probe bindings."""
 
-from copy import deepcopy
 import hashlib
 import runpy
+from copy import deepcopy
 
 import pytest
-from yanzhen.acceptanything import go_ci, module_suites as mod, restoration, sandbox
+
+from yanzhen.acceptanything import go_ci, restoration, sandbox
+from yanzhen.acceptanything import module_suites as mod
 from yanzhen.verifyagent.schema import digest
 
 VERIFY = runpy.run_path("skills/yanzhen-acceptance-review/scripts/review_fusion.py")
@@ -219,3 +221,34 @@ def test_public_module_source_restore_only_for_exact_committed_bytes(tmp_path):
     make(tmp_path, names[0], "modified")
     with pytest.raises(ValueError):
         restoration.inventory(tmp_path, raw, {}, True)
+
+
+def test_reviewer_does_not_borrow_another_ci_step():
+    parser = VERIFY["selected_ci_step"]
+    combined = (
+        WORKFLOW
+        + """
+      - name: later trial
+        env:
+          SITE_RATE_LIMIT: "7"
+        run: |
+          echo later
+  other:
+    steps:
+      - name: other suite
+        env:
+          SITE_RATE_LIMIT: "250"
+        run: |
+          echo example
+"""
+    )
+    assert parser(combined, "check", 1)[0]["SITE_RATE_LIMIT"] == "600"
+    assert "echo later" not in parser(combined, "check", 1)[1]
+    assert parser(combined, "check", 2)[0]["SITE_RATE_LIMIT"] == "7"
+    assert parser(combined, "other", 1)[0]["SITE_RATE_LIMIT"] == "250"
+    with pytest.raises(ValueError):
+        parser(combined, "check", 3)
+    with pytest.raises(ValueError):
+        parser(
+            combined.replace("env:", "env:\n          SITE_RATE_LIMIT: 2"), "check", 1
+        )

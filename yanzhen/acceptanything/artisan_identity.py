@@ -137,7 +137,16 @@ def select(raw):
         return options[0]
 
 
-def _owned(sb, *, framework="artisan", verified_seed=False, verified_member=False):
+def _owned(
+    sb,
+    *,
+    framework="artisan",
+    verified_seed=False,
+    verified_member=False,
+    verified_pair=False,
+):
+    from .first_run import verified_admin
+
     setup = sb.info.get("php_initialization") or {}
     if (
         sb.origin not in MANAGED_ORIGINS
@@ -146,21 +155,39 @@ def _owned(sb, *, framework="artisan", verified_seed=False, verified_member=Fals
         or not sb.info.get("ready")
         or sb.primary != ("application", 8080)
         or setup.get("state") != "service_responded"
-        or framework not in ("console","artisan")
-        or setup.get("profile", {}).get("kind") != ("doctrine_migrate" if framework=="console" else "artisan_migrate")
+        or framework not in ("console", "artisan")
+        or setup.get("profile", {}).get("kind")
+        != ("doctrine_migrate" if framework == "console" else "artisan_migrate")
         or setup.get("profile", {}).get("mode") != "isolated_new_database"
-        or (sb.sessions and not (
-            verified_member and framework == "console" and set(sb.sessions) == {"member"}
-            and sb.info.get("onboarding", {}).get("actor") == "member"
-            and sb.info["onboarding"].get("method") == "declared_console"
-            and sb.info["onboarding"].get("state") == "verified"
-        ) and not (
-            verified_seed and framework == "artisan" and set(sb.sessions) == {"seed_admin"}
-            and sb.info.get("identity_artisan", {}).get("state") == "created"
-            and sb.info.get("onboarding", {}).get("actor") == "seed_admin"
-            and sb.info["onboarding"].get("method") in ("declared_artisan", "first_run")
-            and sb.info["onboarding"].get("state") == "verified"
-        ))
+        or (
+            sb.sessions
+            and not (
+                verified_member
+                and framework == "console"
+                and set(sb.sessions) == {"member"}
+                and sb.info.get("onboarding", {}).get("actor") == "member"
+                and sb.info["onboarding"].get("method") == "declared_console"
+                and sb.info["onboarding"].get("state") == "verified"
+            )
+            and not (
+                framework == "artisan"
+                and (
+                    verified_seed
+                    and set(sb.sessions) == {"seed_admin"}
+                    or verified_pair
+                    and set(sb.sessions) == {"seed_admin", "reader", "control"}
+                    and sb.info.get("member_setup", {}).get("state") == "provisioned"
+                )
+                and sb.info.get("onboarding", {}).get("actor") == "seed_admin"
+                and (
+                    sb.info["onboarding"].get("method") == "declared_artisan"
+                    and sb.info.get("identity_artisan", {}).get("state") == "created"
+                    or sb.info["onboarding"].get("method") == "first_run"
+                    and verified_admin(sb.info)
+                )
+                and sb.info["onboarding"].get("state") == "verified"
+            )
+        )
         or sb.library
         or sb.fixture
         or not sb.networks

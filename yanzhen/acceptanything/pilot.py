@@ -1199,6 +1199,11 @@ class Explorer:
                     prompt["evidence"]["scoped"]=j.get("scoped",[])
                     prompt["evidence"]["record_history"]=records(j["steps"])
                     channels = {fact.get("channel") for fact in j.get("handoff", [])}
+                    if "role_collection" in channels:
+                        prompt["instruction"] += (
+                            "prior_business 中 role_collection 为独立角色与同一列表的抽样，consistent 表示已保存并复查记录、读取组可见、对照组收到拒绝。"
+                            "不要重复创建，优先探索其他目标和剩余缺口，不能据此宣告其他权限或全部业务通过。"
+                        )
                     if "collection_detail" in channels:
                         prompt["instruction"] += (
                             "prior_business 中 collection_detail 是集合和两条详情的往返抽样，"
