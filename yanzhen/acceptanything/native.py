@@ -427,6 +427,10 @@ def execute(project, runner, external=(), assets=None):
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 catalogs.append(dict(stack="gettext", status="blocked"))
         static = []
+        embedded = None
+        if runner == "go-test" and assets:
+            from .assets import restore_embed
+            embedded = restore_embed(*assets, source)
         if django and assets:
             from .native_services import copy_assets
             static=copy_assets(*assets,source)
@@ -469,6 +473,7 @@ def execute(project, runner, external=(), assets=None):
         bind_db = django and not (direct and project.get("django_test_profile"))
         php_profile = project.get("php_profile") if php else None
         laravel = php_profile and php_profile.get("kind")=="artisan_test"
+        pest_events = bool(laravel and php_profile.get("pest"))
         if laravel:
             from . import laravel_tests, environments
             suites=environments.php_suites(source)
@@ -484,6 +489,7 @@ def execute(project, runner, external=(), assets=None):
             private_network=db["network"] if db else None,
             **({"loopback":trial["container"], "shared":trial["shared"]} if trial else {}),
             go_compile=runner == "go-test",
+            **({"php_events": True} if pest_events else {}),
             long_tests=django or bool(php_profile) or runner=="go-test"
             or isinstance(node_suite, dict)
             or bool(nested and nested.get("workspace"))
@@ -589,7 +595,10 @@ def execute(project, runner, external=(), assets=None):
                 common = ("exec", "-e", "GOMEMLIMIT=1400MiB", *common[1:])
                 command = ["go", "test", "-p=1", "-json", "-mod=readonly", "./..."]
                 from .native_progress import go_execute
-                return go_execute(container, common, command, image)
+                result = go_execute(container, common, command, image)
+                if embedded:
+                    result["embedded"] = embedded
+                return result
             builds = {
                 "wheel": (
                     "python",
@@ -782,7 +791,7 @@ def execute(project, runner, external=(), assets=None):
                 if laravel:
                     common, receipt=laravel_tests.prepare(common,php_profile,db,docker)
                     preparation.append(receipt)
-                    binary="vendor/bin/phpunit"
+                    binary = "vendor/bin/pest" if php_profile.get("pest") else "vendor/bin/phpunit"
                 elif php_profile:
                     import secrets
                     values = symfony_runtime.environment(
@@ -807,6 +816,7 @@ def execute(project, runner, external=(), assets=None):
                     project["php_suites"][runner],
                     "--log-junit",
                     "/tmp/result.xml",
+                    *(("--log-events-text", "/tmp/yz-php-events") if pest_events else ()),
                 )
             elif runner in {"jest", "vitest"}:
                 binary = "node_modules/.bin/" + runner
@@ -1014,7 +1024,7 @@ def execute(project, runner, external=(), assets=None):
                         *(node_suite or []),
                     )
             run_suite = docker
-            if django:
+            if django or pest_events:
                 from functools import partial
                 from .native_progress import execute as supervised
                 run_suite = partial(supervised, container)

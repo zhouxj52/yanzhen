@@ -82,10 +82,12 @@ def choices(sb):
     origin = go_container_root(sb.root, module, entries)
     ports = port_hints(origin)
     details = declarations(module, origin, ports)
+    from .go_origin import discovery
+    address = discovery(sb, module)
     if (
         not ports
         or not entries
-        or not (len(entries) * len(ports) > 1 or details["tools"])
+        or not (len(entries) * len(ports) > 1 or details["tools"] or address)
     ):
         return []
     # Keep a stable parent across retries, including a failed launch after compilation.
@@ -106,6 +108,7 @@ def choices(sb):
             port=port,
             base=base,
             declarations=details,
+            **({"gateway_origin": address} if address else {}),
             manifest=digest([read(module / name) for name in ("go.mod", "go.sum")]),
         )
         for port in sorted(ports, key=lambda x: x not in details["http_examples"])

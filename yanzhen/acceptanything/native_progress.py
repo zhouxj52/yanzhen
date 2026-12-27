@@ -1,4 +1,4 @@
-"""Renew isolated Django suite execution on progress. Counts are not verdicts."""
+"""Renew isolated suites on progress. Counts are not verdicts."""
 
 from __future__ import annotations
 
@@ -25,9 +25,10 @@ def completed(container):
         )
     except ValueError:
         return None
-    if raw.returncode or len(raw.stdout) > 20 or not raw.stdout.isdigit():
+    count = raw.stdout.removesuffix(b"\n")
+    if raw.returncode or len(count) > 20 or not count.isdigit():
         return None
-    return int(raw.stdout)
+    return int(count)
 
 
 def milestone(container):

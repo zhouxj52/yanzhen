@@ -47,10 +47,20 @@ def obtain(tag, aliases=()):
     for t in (tag, *aliases):
         if t.startswith("yz-"):
             continue
-        call("pull", t, timeout=120, check=False)
+        try:
+            call("pull", t, timeout=120, check=False)
+        except ValueError:
+            # A pull may finish in the daemon after the client timed out.
+            # Always inspect the selected reference before trying another source.
+            pass
         v = local(t)
         if v:
             return v, t
+    from .registry import bridge
+
+    result = bridge(tag, aliases, local, call)
+    if result:
+        return result
     raise ValueError("未取得受支持镜像 " + tag)
 
 
@@ -129,6 +139,9 @@ def dependency_files(root, kind):
                 and (
                     re.fullmatch(r"[\w.^~<>=*| +_-]+", value)
                     or (
+                        workspace_lock and value == "catalog:"
+                    )
+                    or (
                         workspace_lock
                         and re.fullmatch(r"link:[\w-]+(?:/[\w-]+)*", value)
                     )
@@ -190,7 +203,7 @@ def dependency_files(root, kind):
             from .assets import workspace_settings
 
             files["pnpm-workspace.yaml"] = yaml.safe_dump(
-                workspace_settings(workspace, table)
+                workspace_settings(workspace, table, data)
             ).encode()
             return b"pnpm-single-v1" + package + b"\0" + lock + b"\0" + files[
                 "pnpm-workspace.yaml"
@@ -202,14 +215,17 @@ def dependency_files(root, kind):
 def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenance=None):
     key, files = dependency_files(root, kind)
     runtime = None
+    modules = materials = None
     if kind == "go":
+        from . import go_material
         from .runtime import go_tag
 
         requested = go_tag(files["go.mod"])
         image, runtime = obtain(requested, ["mirror.gcr.io/library/" + requested])
         key += b"\0" + image.encode()
         if public and files["go.sum"]:
-            key += b"checksum-proxies-v1"
+            modules = go_material.locked(files)
+            key += b"go-checked-offline-v1" if modules else b"checksum-proxies-v1"
         record.append(
             dict(
                 stack=kind,
@@ -334,6 +350,11 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
             key += b"offline-node-gyp-v1" + files["package.json"]
     tag = "yz-deps:" + kind + "-" + hashlib.sha256(key).hexdigest()[:12]
     image = local(tag)
+    if modules and image:
+        try:
+            go_material.recheck(image, files, modules, record)
+        except ValueError:
+            image = None
     recovery = None
     if not image and kind=="js" and provenance:
         from . import npm_time
@@ -354,7 +375,11 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
             require(recipe, "缺少受控构建定义")
             if runtime:
                 recipe = re.sub(r"^FROM [^\n]+", "FROM " + runtime, recipe, count=1)
-            if kind == "go" and public and files["go.sum"]:
+            if modules:
+                materials = go_material.prepare(Path(tmp), files, modules, record)
+                recipe = go_material.recipe(recipe)
+                materials["recipe"] = hashlib.sha256(recipe.encode()).hexdigest()
+            elif kind == "go" and public and files["go.sum"]:
                 recipe = recipe.replace(
                     "RUN go mod download && go mod verify",
                     "RUN cp go.sum /tmp/original.sum && cp go.mod /tmp/original.mod && GOPROXY='https://proxy.golang.org|https://goproxy.cn|https://goproxy.io' go mod download && go mod verify && cmp go.mod /tmp/original.mod && cmp go.sum /tmp/original.sum",
@@ -443,12 +468,16 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
                     )
                 require(arch in {"arm64", "amd64"}, "基础镜像架构未知")
                 platform = ["--platform=linux/" + arch]
-            build = subprocess.run(
-                ["docker", "build", *platform, "--pull=false", "-t", tag, tmp],
-                timeout=1500 if kind=="js" and any(x.endswith(".lock") or x.endswith("-lock.json") or x.endswith("-lock.yaml") for x in files) else 400,
-                capture_output=True,
-                check=False,
-            )
+            command = ["docker", "build", *platform, "--pull=false", "-t", tag, tmp]
+            if materials:
+                build = go_material.install(command, materials)
+            else:
+                build = subprocess.run(
+                    command,
+                    timeout=1500 if kind=="js" and any(x.endswith(".lock") or x.endswith("-lock.json") or x.endswith("-lock.yaml") for x in files) else 400,
+                    capture_output=True,
+                    check=False,
+                )
             if build.returncode:
                 from ..verifyagent.security import Redactor
 
@@ -483,6 +512,9 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
                 record.append(dict(stack="js",source="offline-native",packages=addons))
             image = local(tag)
             require(image, "依赖准备失败")
+            if materials:
+                go_material.recheck(image, files, modules, record)
+                materials.update(state="verified", image=image, verified=True)
         origin = "built"
     else:
         origin = "cached"
@@ -503,7 +535,8 @@ def terminal_deps(image, record, stack="py"):
     manifest = next(
         r["manifest"]
         for r in record
-        if r["stack"] == stack and r.get("manifest") and r.get("image") == image
+        if r.get("stack") == stack and r.get("manifest") and r.get("image") == image
+        and r.get("source") != "go-material"
     )
     base = "yz-deps:" + stack + "-" + manifest[:12]
     file = "Dockerfile.go-tools" if stack == "go" else "Dockerfile.terminal"
@@ -1546,6 +1579,7 @@ class Sandbox:
         embedded = embedded_assets(self, path)
         if embedded:
             self.info["embedded"] = embedded
+            self.info["embed_protocol"] = 1
         metadata = link_flags(path, self.project["provenance"])
         flags = "-s -w" + "".join(" -X " + k + "=" + v for k, v in metadata.items())
         from .configuration import declaration as ini_overlay
@@ -1553,6 +1587,10 @@ class Sandbox:
         overlay = ini_overlay(path)
         mounts = []
         setup = ""
+        if trial and trial.get("gateway_origin"):
+            from .go_origin import bind
+            require(not overlay and not self.recovery_profile, "配置需求冲突")
+            setup = bind(self, trial, path, env, mounts)
         if overlay and self.pending_overlay is None:
             dest = self.root.parent / "profiles"
             dest.mkdir(mode=0o755)
@@ -1590,7 +1628,7 @@ class Sandbox:
                 "-c",
                 setup
                 + "echo compile > /tmp/.yz-stage; go build -v "
-                + ("-tags " + embedded["tag"] + " " if embedded else "")
+                + ("-tags " + embedded["tag"] + " " if embedded and embedded["tag"] else "")
                 + '-ldflags="$2" -p=2 -mod=readonly -o /tmp/app "$1" 2>/tmp/.yz-compile && shift 2 && cd /tmp && echo serve > /tmp/.yz-stage && exec /tmp/app "$@" || { tail -n 20 /tmp/.yz-compile >&2; exit 1; }',
                 "launch",
                 target,
@@ -1684,6 +1722,9 @@ class Sandbox:
             )
             scratch.chmod(0o444)
             scratch.rename(dest / "settings")
+            if self.info.get("gateway_origin"):
+                self.info["gateway_origin"].update(state="issued", listener=internal,
+                                                   lease_sha256=hashlib.sha256((dest / "settings").read_bytes()).hexdigest())
         with httpx.Client(
             base_url=self.origin, trust_env=False, timeout=2, follow_redirects=False
         ) as client:
@@ -1970,12 +2011,22 @@ class Sandbox:
                 continue
             if result.returncode:
                 continue
+            from .go_origin import MISSING
+
             counts = {}
             for line in (
                 (result.stdout + b"\n" + result.stderr)
                 .decode(errors="replace")
                 .splitlines()
             ):
+                missing = MISSING.search(line)
+                if missing and service["name"] == "application":
+                    key = missing[1].lower()
+                    hints = self.info.setdefault("missing_origins", [])
+                    if key not in hints:
+                        hints.append(key)
+                    msg = "missing public origin: " + key
+                    counts[msg] = counts.get(msg, 0) + 1
                 for token in (
                     "signal: killed",
                     "no space left on device",

@@ -45,17 +45,24 @@ RESTRICTED = re.compile(
     re.I,
 )
 ENCODING = "application/x-www-form-urlencoded"
-SHAPE = r"""f => ({
+_FORM_SHAPE = r"""(f, allowDetachedSubmit) => ({
  action:f.action, method:f.method, enc:f.enctype,
  plain:(!f.target || f.target==='_self') && !f.noValidate &&
    !f.querySelector('[formaction],[formmethod],[formtarget],[formenctype],[formnovalidate]') &&
-   [...f.elements].every(e=>f.contains(e) && e.form===f),
+   [...f.elements].every(e=>e.form===f &&
+     (f.contains(e) || (allowDetachedSubmit && e.type==='submit' &&
+       !e.matches('[formaction],[formmethod],[formtarget],[formenctype],[formnovalidate],[onclick]')))),
  controls:[...f.elements].map(e=>({
    name:e.name, type:e.type, value:e.value, checked:e.checked===true, disabled:e.disabled,
    shown:e.checkVisibility(), label:e.type==='checkbox'&&e.labels?.length===1?
      e.labels[0].innerText.trim().replace(/\s+/g,' '):''
  }))
 })"""
+
+# The default is containment. A setup wizard may place its single unnamed
+# submitter outside the form, still bound to that exact HTML form owner.
+SHAPE = "f => (" + _FORM_SHAPE + ")(f, false)"
+SETUP_SHAPE = "f => (" + _FORM_SHAPE + ")(f, true)"
 
 
 def authorizes(permit, req):

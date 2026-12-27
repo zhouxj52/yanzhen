@@ -7,15 +7,32 @@ from urllib.parse import urlsplit
 import httpx
 
 
+BROWSER_TOKEN = r"(?i)(?:access[_-]?|auth[_-]?)?token"
+
+
 @dataclass(frozen=True, repr=False)
 class BrowserSession:
     """A temporary, origin-restricted cookie jar. Never serialize into job receipts."""
 
     records: tuple[dict, ...]
     bearer: str | None = None
+    storage_binding: tuple[str, str] | None = None
+
+    def browser_state(self, origin):
+        if not self.storage_binding:
+            return None
+        if self.storage_binding[0] != origin or not self.bearer:
+            raise ValueError("临时浏览器身份不属于本次部署")
+        return {
+            "cookies": [],
+            "origins": [{
+                "origin": origin,
+                "localStorage": [{"name": self.storage_binding[1], "value": self.bearer[7:]}],
+            }],
+        }
 
     @classmethod
-    def capture(cls, jar, bearer=None):
+    def capture(cls, jar, bearer=None, *, storage_binding=None):
         items = []
         for cookie in jar:
             if (
@@ -48,7 +65,13 @@ class BrowserSession:
             )
         if bearer is not None and not re.fullmatch(r"Bearer [a-zA-Z0-9_.~-]+", bearer):
             raise ValueError("未认可的临时会话格式")
-        return cls(tuple(items), bearer)
+        if storage_binding is not None and (
+            not bearer or not isinstance(storage_binding, tuple) or len(storage_binding) != 2
+            or not re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}", storage_binding[0])
+            or not re.fullmatch(BROWSER_TOKEN, storage_binding[1])
+        ):
+            raise ValueError("本机浏览器会话来源或用途不明确")
+        return cls(tuple(items), bearer, storage_binding)
 
 
 _live = {}
@@ -69,6 +92,9 @@ def bind(target, sessions, headers=None):
         or urlsplit(target.base_url).hostname != "127.0.0.1"
     ):
         raise ValueError("身份必须属于本次临时实例")
+    for session in sessions.values():
+        if isinstance(session, BrowserSession):
+            session.browser_state(target.base_url.rstrip("/"))
     if headers:
         _headers[target.id] = {
             actor: {
@@ -121,6 +147,12 @@ def cookies(target, actor):
     for item in row.records:
         jar.set(item["name"], item["value"], domain=item["domain"], path=item["path"])
     return jar
+
+
+def browser_state(target, actor):
+    session = _session(target, actor)
+    if isinstance(session, BrowserSession):
+        return session.browser_state(target.base_url.rstrip("/"))
 
 
 def browser_cookies(target, actor):

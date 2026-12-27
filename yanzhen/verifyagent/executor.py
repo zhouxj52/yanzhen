@@ -15,7 +15,7 @@ from .security import PolicyError, Redactor, TargetPolicy, secret_headers
 from .repository import path
 from .pointers import json_pointer, count_rows
 from .bindings import materialize
-from .sessions import cookies, api_headers, browser_cookies, scoped_api_auth
+from .sessions import cookies, api_headers, browser_cookies, browser_state, scoped_api_auth
 
 
 def locate(page, locator: Locator):
@@ -138,7 +138,7 @@ class ToolExecutor:
                 from urllib.parse import urlsplit
                 args.append(f'--host-resolver-rules=MAP {urlsplit(self.policy.base_origin).hostname} {self.policy.pinned_ip}')
             self.browser = await self.driver.chromium.launch(headless=True, args=args)
-        context = await self.browser.new_context(java_script_enabled=not getattr(self,"server_forms",False), extra_http_headers=self.headers(actor), service_workers="block", accept_downloads=False, viewport={"width":1200,"height":800})
+        context = await self.browser.new_context(storage_state=browser_state(self.target, actor), java_script_enabled=not getattr(self,"server_forms",False), extra_http_headers=self.headers(actor), service_workers="block", accept_downloads=False, viewport={"width":1200,"height":800})
 
         records = browser_cookies(self.target,actor)
         if records:

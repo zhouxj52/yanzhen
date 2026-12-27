@@ -204,13 +204,17 @@ def identify(root, suites):
     ):
         return
     spec = json.loads((root / "composer.json").read_bytes())
-    if "phpunit/phpunit" not in spec.get("require-dev", {}):
-        return
     xml = ElementTree.fromstring((root / path).read_bytes())
-    if xml.tag != "phpunit" or xml.get("bootstrap") not in (
-        "vendor/autoload.php",
-        "./vendor/autoload.php",
-    ):
+    if xml.tag != "phpunit":
+        return
+    pest_info = {}
+    if "pestphp/pest" in spec.get("require-dev", {}):
+        from .pest import candidate
+        pest_info = candidate(root, xml.get("bootstrap"), libs, spec, files)
+        if not pest_info:
+            return
+    elif ("phpunit/phpunit" not in spec.get("require-dev", {})
+          or xml.get("bootstrap") not in ("vendor/autoload.php", "./vendor/autoload.php")):
         return
     variables = {}
     for row in xml.findall("./php/env") + xml.findall("./php/server"):
@@ -221,6 +225,10 @@ def identify(root, suites):
     if variables.get("APP_ENV") not in ("test", "testing"):
         return
     name = variables.get("DB_CONNECTION")
+    if pest_info:
+        if name and name != pest_info["ci"]["driver"]:
+            return
+        name = pest_info["ci"]["driver"]
     if not name or any(
         k.startswith(
             (
@@ -253,6 +261,7 @@ def identify(root, suites):
                 ).hexdigest()
                 for p in files
             },
+            **({"pest": pest_info} if pest_info else {}),
             **result,
         )
 
@@ -332,6 +341,8 @@ def prepare(common, profile, db, runner):
         db and db["network"] and db["evidence"]["scope"] == "native-only",
         "缺少隔离网络",
     )
+    from . import pest
+
     values = environment(profile, db["secret"])
     common = (
         "exec",
@@ -341,8 +352,14 @@ def prepare(common, profile, db, runner):
     setup = (
         "mkdir -p /tmp/yz-php bootstrap/cache storage/framework/cache/data storage/framework/sessions "
         "storage/framework/views storage/logs; echo memory_limit=768M > /tmp/yz-php/runner.ini; "
+        + ("test ! -e .env.testing; test ! -L .env.testing; "
+           "(umask 077; set -C; printenv | grep -E "
+           "'^(APP_ENV|APP_KEY|DB_CONNECTION|DB_DATABASE|DB_HOST|DB_PORT|DB_USERNAME|DB_PASSWORD|MAIL_MAILER|MAIL_DRIVER|QUEUE_CONNECTION|CACHE_DRIVER|CACHE_STORE|SESSION_DRIVER)=' "
+           "> .env.testing); grep -q '^APP_ENV=test' .env.testing; "
+           if profile.get("pest") else "")
         + composer.MOUNT.replace(" --no-dev", "")
         + "test -x vendor/bin/phpunit; "
+        + pest.setup(profile)
     )
     name = profile["connection"]
     require(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name), "测试连接名异常")
@@ -364,6 +381,8 @@ def prepare(common, profile, db, runner):
     require(process.returncode == 0, "独立测试数据库迁移或自动加载器未就绪")
     fixture = profile.get("fixture")
     proof = {}
+    if profile.get("pest"):
+        proof["pest"] = pest.initialize(profile, common, runner)
     if fixture:
         require(
             re.fullmatch(r"[A-Z][A-Za-z0-9]*Seeder", fixture["name"]),

@@ -107,6 +107,34 @@ def _cooldown(policy):
     )
 
 
+def passive_plugin(pkg, framework, development, declared):
+    """Fetch an immutable distribution without activating its installer.
+
+    Optional plugins can be skipped by Composer. Development plugins requiring
+    hooks never stand in for a successful application test or autoload check.
+    """
+    name = pkg.get("name","")
+    src = pkg.get("source") or {}
+    extra = pkg.get("extra") or {}
+    if (not all(isinstance(v,dict) for v in (src,extra,declared,pkg.get("dist")))
+            or not isinstance(name, str) or not isinstance(src.get("url"), str)):
+        return False
+    if src.get("type")!="git" or not isinstance(src.get("reference"),str):
+        return False
+    url = re.fullmatch(r"https://github\.com/([A-Za-z0-9][\w.-]*/[A-Za-z0-9_][\w.-]*)\.git",src.get("url",""))
+    if not url or pkg.get("dist",{}).get("url")!="https://api.github.com/repos/"+url[1]+"/zipball/"+src["reference"]:
+        return False
+    if framework and name in ("symfony/runtime","symfony/flex") and name==url[1]:
+        return True
+    return bool(
+        declared.get(name) is True
+        and (extra.get("plugin-optional") is True or development)
+        and not any(extra.get(key) for key in ("plugin-modifies-downloads","plugin-modifies-install-path"))
+        and isinstance(extra.get("class"),str) and extra["class"].strip()
+        and isinstance(pkg.get("require"),dict) and "composer-plugin-api" in pkg["require"]
+    )
+
+
 def inspect(root, *, framework=False, development=False):
     spec = json.loads((root / "composer.json").read_bytes(), object_pairs_hook=unique)
     lock = json.loads((root / "composer.lock").read_bytes(), object_pairs_hook=unique)
@@ -122,13 +150,13 @@ def inspect(root, *, framework=False, development=False):
     changed = lock.get("packages-dev", []) if development else []
     require(isinstance(changed, list), "无效的开发依赖")
     distributions = lock["packages"] + changed
-    for pkg in distributions:
-        if isinstance(pkg, dict) and pkg.get("type") == "composer-plugin":
-            name = pkg.get("name", "")
-            require(framework and name in ("symfony/runtime", "symfony/flex")
-                    and pkg.get("source", {}).get("url") == "https://github.com/" + name + ".git"
-                    and str(pkg.get("dist", {}).get("url","")).startswith("https://api.github.com/repos/" + name + "/zipball/"),
-                    "Composer 运行时包含安装插件，隔离还原不执行项目插件")
+    for index, pkg in enumerate(distributions):
+        require(isinstance(pkg, dict) and isinstance(pkg.get("name"), str)
+                and isinstance(pkg.get("type", "library"), str), "发行包声明无效")
+        if pkg.get("type") == "composer-plugin":
+            require(passive_plugin(pkg, framework, index >= len(lock["packages"]),
+                                  cfg.get("allow-plugins", {})),
+                    "Composer 声明的安装插件缺少可离线还原的依据")
     if "policy" in cfg:
         _cooldown(cfg["policy"])
     if "platform" in cfg or "platform-overrides" in lock:
@@ -204,13 +232,13 @@ def inspect(root, *, framework=False, development=False):
         "不支持的 Composer 仓库类型",
     )
     packages = {}
-    kinds = {"library","metapackage"}
+    kinds = {"library","metapackage","composer-plugin","symfony-bridge"}
     if framework:
-        kinds.update({"symfony-bundle","symfony-bridge","package","composer-plugin"})
-        if development:
-            kinds.update({"application","phpstan-extension"})
-    for p in distributions:
-        name = p.get("name", "")
+        kinds.update({"symfony-bundle", "package"})
+    for index, p in enumerate(distributions):
+        if framework and index == len(lock["packages"]):
+            kinds.update({"application","phpstan-extension","project","phpcodesniffer-standard"})
+        name = p["name"]
         require(
             re.fullmatch(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*", name)
             and name not in packages
@@ -424,9 +452,12 @@ def replay(root, record, *, runtime=None, framework=False, development=False):
     }
     event.update(vendor=vendor, series=series, inputs=inputs, count=len(packages))
     event["runtime_check"]="check-platform-reqs --no-dev"
-    profile = json.loads((root / "composer.lock").read_bytes()).get(
-        "platform-overrides"
-    )
+    lock = json.loads((root / "composer.lock").read_bytes())
+    profile = lock.get("platform-overrides")
+    inactive=sorted(item["name"] for item in lock["packages"]+(lock.get("packages-dev",[]) if development else [])
+                    if item.get("type")=="composer-plugin")
+    if inactive:
+        event.update(inactive_plugins=inactive, plugin_behavior="unverified")
     if profile:
         # Resolution metadata is not evidence of actual platform compatibility.
         # The offline image still has to pass check-platform-reqs --no-dev.

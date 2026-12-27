@@ -118,7 +118,9 @@ class Profile:
         """No project values, endpoints or credentials are copied from the template."""
         require(type(external) is int and 0 < external < 65536, "缺少临时服务端口")
         values = dict(
-            APP_ENV="local",
+            # A no-dev deployment cannot load development-only providers.
+            # Use an isolated staging environment, never a production identity.
+            APP_ENV="staging",
             APP_DEBUG="false",
             APP_KEY="base64:" + base64.b64encode(secrets.token_bytes(32)).decode(),
             APP_URL=f"http://127.0.0.1:{external}",
@@ -164,7 +166,7 @@ def prepare(sb, profile, extras):
     )
     sb.pending_overlay = (Profile(driver), dest, 8080)
     sb.info["php_initialization"] = dict(
-        profile=profile, state="pending", entry="artisan migrate --no-interaction"
+        profile=profile, state="pending", entry="artisan migrate --no-interaction", app_env="staging"
     )
 
 
@@ -175,7 +177,8 @@ SETUP = (
     "test ! -e .env; cp /run/yz-config/settings .env; "
     "mkdir -p bootstrap/cache storage/framework/cache/data storage/framework/sessions storage/framework/views storage/logs; "
     "if grep -qx DB_CONNECTION=sqlite .env; then touch /tmp/yz-db.sqlite; fi; "
-    "echo migrate > /tmp/.yz-stage; php artisan migrate --no-interaction > /tmp/.yz-migrations; "
+    "echo migrate > /tmp/.yz-stage; "
+    "php artisan migrate --no-interaction > /tmp/.yz-migrations 2>&1; "
     "echo serve > /tmp/.yz-stage; "
 )
 

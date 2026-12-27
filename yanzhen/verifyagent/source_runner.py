@@ -112,7 +112,7 @@ def removable_container():
 
 
 @contextmanager
-def workspace(source, image, *, compile_tools=False, pytest_events=None, go_compile=False, node_compile=False, long_tests=False, large_build=False, private_network=None, build_cache=None, watch_build=False, loopback=None, shared=()):
+def workspace(source, image, *, compile_tools=False, pytest_events=None, go_compile=False, node_compile=False, long_tests=False, large_build=False, private_network=None, build_cache=None, watch_build=False, php_events=False, loopback=None, shared=()):
     with removable_container() as name:
         limits = LIMITS
         if compile_tools:
@@ -181,9 +181,17 @@ def workspace(source, image, *, compile_tools=False, pytest_events=None, go_comp
                 raise ValueError("自测仅允许内部专用网络")
             network = "--network=" + private_network
         # An idle runner expires on its own, including after an abrupt host exit.
-        if long_tests and (pytest_events or go_compile or (watch_build and node_compile)):
+        if long_tests and (php_events or pytest_events or go_compile or (watch_build and node_compile)):
+            # The runner can disappear with the host. Count only terminal PHPUnit
+            # events inside the isolated guest. No event contents are exported.
+            poll_php = (
+                'events=/tmp/yz-php-events; '
+                'if test -f "$events" && test ! -L "$events" && test ! -L /tmp/yz-progress; then '
+                'LC_ALL=C grep -ac "^Test Finished (" "$events" > /tmp/yz-progress; fi; '
+            ) if php_events else ""
             lifetime = ["/bin/sh", image, "-c",
                 'last=0; migrated=0; idle=0; while test "$idle" -lt 900; do sleep 15; '
+                + poll_php +
                 'n=$(test -f /tmp/yz-progress && test ! -L /tmp/yz-progress && head -c 20 /tmp/yz-progress); '
                  'if test "$n" -gt "$last" 2>/dev/null; then idle=0; last=$n; else idle=$((idle+15)); fi; '
                 'm=$(test -f /tmp/yz-migrations && test ! -L /tmp/yz-migrations && head -c 20 /tmp/yz-migrations); '

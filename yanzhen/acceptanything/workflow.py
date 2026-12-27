@@ -1048,8 +1048,12 @@ class Job:
                 if self.auto and self.host_slot is None:
                     await self.acquire_host()
                 inputs=[self.project,runner,self.req.external_keys]
-                if runner=="django-test" and getattr(self,"sandbox",None) and self.sandbox.info.get("static_builds"):
-                    inputs.append((self.sandbox.root,self.sandbox.info["static_builds"]))
+                sandbox = getattr(self,"sandbox",None)
+                if runner == "django-test" and sandbox and sandbox.info.get("static_builds"):
+                    inputs.append((sandbox.root, sandbox.info["static_builds"]))
+                if (runner == "go-test" and sandbox and sandbox.info.get("static_builds")
+                        and sandbox.info.get("embedded", {}).get("directory")):
+                    inputs.append((sandbox.root, sandbox.info))
                 report=await self.thread(native.execute,*inputs)
                 item.update(report=report, state="completed", report_ref="native.json")
                 if not report["complete"]:

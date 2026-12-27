@@ -53,7 +53,7 @@ class Overlay:
 
 def django_variables(app, module):
     """Names are discovered in the settings module. Values come exclusively from this job."""
-    from .django_recovery import _read, wrapped_keys
+    from .django_recovery import _read, wrapped_keys, cache_variables
 
     path = app.joinpath(*module.split("."))
     sources = [path.with_suffix(".py"), *path.glob("*.py")]
@@ -69,6 +69,7 @@ def django_variables(app, module):
             )
         )
         names.update(wrapped_keys(app, module, data))
+        names.update(cache_variables(app, module, data))
     variables = {}
     for name in sorted(names):
         if re.fullmatch(

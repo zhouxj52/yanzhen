@@ -158,7 +158,7 @@ def _owned(sb, *, framework="artisan", verified_seed=False, verified_member=Fals
             verified_seed and framework == "artisan" and set(sb.sessions) == {"seed_admin"}
             and sb.info.get("identity_artisan", {}).get("state") == "created"
             and sb.info.get("onboarding", {}).get("actor") == "seed_admin"
-            and sb.info["onboarding"].get("method") == "declared_artisan"
+            and sb.info["onboarding"].get("method") in ("declared_artisan", "first_run")
             and sb.info["onboarding"].get("state") == "verified"
         ))
         or sb.library

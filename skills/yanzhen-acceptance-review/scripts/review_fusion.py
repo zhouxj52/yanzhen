@@ -2469,6 +2469,81 @@ def verify_wheels(row,action,prior,installed,app):
     check(finished,"未能复核最终服务镜像")
 
 
+def verify_initial_wizard(env, row, action):
+    init = env["php_initialization"]
+    snapshot = env["snapshot"]
+    observed = row["observed"]
+    view = observed["view_sha256"]
+    check(env["environment"] == "isolated"
+          and init["profile"]["kind"] == "artisan_migrate"
+          and init["profile"]["mode"] == "isolated_new_database"
+          and init["state"] == "service_responded"
+          and re.fullmatch("[0-9a-f]{64}", snapshot)
+          and re.fullmatch("[0-9a-f]{64}", view)
+          and observed == dict(snapshot=snapshot, path=action["path"], view_sha256=view,
+                               form="create_database_tables", has_identity=False,
+                               mail="local_log", status=200)
+          and observed["has_identity"] is False and action["mail"] is False,
+          "首次安装必须绑定本轮空数据库和页面")
+    path = action["path"]
+    dest = action["destination"]
+    check(re.fullmatch(r"/(?:[a-z]{2}(?:-[A-Z]{2})?/)?(?:setup|install|installation|wizard)/?", path)
+          and re.fullmatch(re.escape(path.rstrip("/")) + r"/(?:migrate|database|schema|tables)/?", dest)
+          and action == dict(kind="first_run", protocol=1, path=path, destination=dest,
+                             method="POST", database="isolated_new_database", actor="seed_admin",
+                             mail=False, strategy="schema_then_account"),
+          "首次安装包含未核实的动作")
+    receipt = row["wizard"]
+    check(receipt["path"] == path and receipt["view_sha256"] == view, "首次安装现场不一致")
+    if row["state"] == "blocked":
+        check(row.get("error") and env["onboarding"].get("method") != "first_run",
+              "不完整的向导不得创建身份")
+        return
+    setup = env["onboarding"]
+    steps = setup["steps"]
+    account = receipt["account"]
+    check(row["state"] == "opened" and setup["method"] == "first_run"
+          and receipt["link"] == "create_administrator"
+          and re.fullmatch(re.escape(path.rstrip("/")) + r"/(?:admin|user|account|administrator|superuser)/?", account)
+          and re.fullmatch("[0-9a-f]{64}", receipt["before"])
+          and steps[:2] == [
+              dict(operation="database", path=path, definition=dest, before=view, completed=True),
+              dict(operation="continue", path=dest, definition=account, before=receipt["before"], completed=True)
+          ] and setup["requests"].get("GET " + path + " 200") == 1
+          and setup["requests"].get("GET " + account + " 200") == 1,
+          "首次安装的表单、跳转或创建页面不一致")
+
+    def once(endpoint, submission):
+        status = submission["status"]
+        check(type(status) is int and 200 <= status < 400
+              and submission == dict(method="POST", path=endpoint, count=1, status=status)
+              and type(submission["count"]) is int
+              and {k: v for k,v in setup["requests"].items() if k.startswith("POST " + endpoint + " ")}
+              == {"POST " + endpoint + " " + str(status): 1}, "首次安装提交缺失或重复")
+
+    once(dest, receipt["submission"])
+    if setup["state"] != "verified":
+        check("actor" not in setup, "未验证的首次身份不得进入业务执行")
+        return
+    check(len(steps) >= 3 and steps[2]["operation"] == "account" and steps[2]["completed"] is True
+          and steps[2]["path"] == steps[2]["definition"] == account
+          and steps[2]["fields"].count("password") in (1,2)
+          and steps[2]["fields"].count("email") == steps[2]["fields"].count("account") == 1
+          and set(steps[2]["fields"]) <= {"password","account","email","name","site"}
+          and "identity_artisan" not in env and setup["actor"] == "seed_admin",
+          "没有首个管理员的独立提交证据")
+    once(account, steps[2]["submission"])
+
+
+def initial_actor(env):
+    entries = [(r, numbered(r["options"], r["selection"]["choice"]))
+               for r in env.get("recovery", []) if r.get("selection", {}).get("choice")
+               and numbered(r["options"], r["selection"]["choice"])["kind"] == "first_run"]
+    check(len(entries) == 1, "首次安装缺少唯一决策记录")
+    verify_initial_wizard(env, *entries[0])
+    return "seed_admin"
+
+
 def verify_onboarding(p):
     environment = p.get("automation", {}).get("environment") or {}
     setup = environment.get("onboarding", {})
@@ -2476,8 +2551,10 @@ def verify_onboarding(p):
         return
     method = setup.get("method", "form")
     actor = "seed_admin" if method == "declared_seed" else "member"
-    check(method in ("declared_seed", "declared_cli", "declared_artisan", "declared_console", "form"), "未识别的身份准备方式")
-    if method == "declared_artisan":
+    check(method in ("declared_seed", "declared_cli", "declared_artisan", "declared_console", "first_run", "form"), "未识别的身份准备方式")
+    if method == "first_run":
+        actor = initial_actor(environment)
+    elif method == "declared_artisan":
         actor = artisan_role(environment)
     elif method == "declared_console":
         actor = console_member(environment)
@@ -2508,13 +2585,18 @@ def verify_onboarding(p):
             x["completed"] and re.fullmatch("[a-f0-9]{64}", x["before"]) for x in steps
         )
         and sum(
-            x["operation"] == ("account" if method == "form" else "login")
+            x["operation"] == ("account" if method in {"form","first_run"} else "login")
             for x in steps
         )
         == 1,
         "缺少账户创建或登录记录",
     )
     member, anonymous = setup["comparison"]
+    if "browser_binding" in setup:
+        check(setup["browser_binding"]=="same_origin_replayed"
+              and setup["api_session"]=="temporary" and member["signals"]
+              and "comparison_path" in setup,
+              "浏览器身份复用缺少独立成员信号")
     if "comparison_path" in setup:
         path = setup["comparison_path"]
         check(re.fullmatch(r"/[\w./-]*", path) and "//" not in path
@@ -4037,10 +4119,182 @@ def preference_receipt(env,row,action):
           "默认偏好单次提交、应用重入或独立身份对照不完整")
 
 
+def verify_materials(env, project, root=None):
+    records=env.get("dependencies",[])
+    def good(value):
+        return isinstance(value,str) and re.fullmatch("[0-9a-f]{64}",value)
+    def image(value):
+        return isinstance(value,str) and re.fullmatch("sha256:[0-9a-f]{64}",value)
+    def integer(value):
+        return type(value) is int and value>=0
+
+    for index,row in enumerate(records):
+        kind=row.get("source")
+        if kind=="composer-lock" and "inactive_plugins" in row:
+            check(row["plugins"] is row["scripts"] is False and row["plugin_behavior"]=="unverified"
+                  and row["inactive_plugins"] and sorted(set(row["inactive_plugins"]))==row["inactive_plugins"],
+                  "安装钩子未隔离或插件等价性标注错误")
+        if kind=="oci-bridge":
+            check(row["protocol"]==1 and row["state"] in ("confirmed","blocked")
+                  and row["registry"]=="mirror.gcr.io/library" and row["network"]=="public"
+                  and re.fullmatch(r"(?:python|golang|node|composer|redis|postgres|mariadb|mysql|nginx):[0-9A-Za-z][0-9A-Za-z_.-]{0,126}",row["requested"])
+                  and integer(row["duration_ms"]), "基础镜像来源无效")
+            if row["state"]=="blocked":
+                check(row.get("error") and not row.get("image"),"基础镜像失败记录不完整")
+            else:
+                check(row["platform"] in ("linux/arm64","linux/amd64")
+                      and row["steps"] in (["resolved","pinned","reused","inspected"],
+                                           ["resolved","pinned","validated","loaded","inspected"])
+                      and row["layer_digests"] and all(image(x) for x in [row["manifest"],row["config"],row["image"],*row["layer_digests"]])
+                      and row["tag"]=="yz-runtime:"+row["config"][7:],"基础镜像缺少清单、内容指纹或回读")
+        if kind not in ("go-material","go-integrity"):
+            continue
+        check(positive_id(row["modules"]) and row["stack"]=="go" and row["protocol"]==1
+              and integer(row["duration_ms"]) and row["state"] in ("blocked","verified")
+              and good(row["lock"]), "Go 依赖准备范围无效")
+        if kind=="go-material":
+            check(good(row["manifest"]) and row["network"]=="none during install"
+                  and all(integer(row[k]) for k in ("artifacts","cached","graph","graph_cached","graph_unavailable"))
+                  and row["cached"]<=row["artifacts"]<=3*row["modules"] and row["graph_cached"]<=row["graph"]
+                  and row["verified"] is (row["state"]=="verified"),"依赖包数量或网络范围无效")
+            if row["verified"]:
+                check(row["exit_code"]==0 and not row["errors"] and integer(row["install_ms"])
+                      and good(row["log_sha256"]) and good(row["recipe"])
+                      and row["artifacts"]==3*row["modules"] and image(row["image"])
+                      and any(x.get("source")=="go-integrity" and x.get("state")=="verified"
+                              and x["mod_sha256"]==row["manifest"] and x["lock"]==row["lock"]
+                              and x["modules"]==row["modules"] and x["image"]==row["image"] for x in records[index+1:]),
+                      "Go 离线安装计数或二次回读缺失")
+            continue
+        check(good(row["mod_sha256"]) and row["network"]=="none" and image(row["image"]),
+              "Go 缓存来源无效")
+        if row["state"]=="blocked":
+            check(row.get("error"), "缺少 Go 复核失败原因")
+            continue
+        check(row["exit_code"]==0 and good(row["log_sha256"]) and good(row["listing"])
+              and any(x.get("source") in ("built","cached") and x.get("image")==row["image"]
+                      and x.get("stack")=="go" and set(x["files"])=={"go.mod","go.sum"}
+                      for x in records[index+1:]),"没有对应的依赖镜像")
+        if root is not None:
+            folder=Path(root).resolve(strict=True)
+            located=False
+            for path in folder.rglob("go.mod"):
+                if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(folder):
+                    continue
+                mod=path.read_bytes()
+                lock=path.with_name("go.sum")
+                if (sha(mod)!=row["mod_sha256"] or not lock.is_file() or lock.is_symlink()
+                    or sha(lock.read_bytes())!=row["lock"]):
+                    continue
+                pairs={(n,v):s for n,v,s in (line.split() for line in lock.read_text().splitlines() if line.strip())}
+                listed={}
+                current=""
+                for text in mod.decode().splitlines():
+                    parts=text.split("//",1)[0].split()
+                    if not parts:continue
+                    if parts==[")"]:
+                        current=""
+                    elif parts[-1]=="(":
+                        current=parts[0]
+                    elif current=="require" or parts[0]=="require":
+                        name,version=parts if current else parts[1:]
+                        listed[name]=[version,pairs[name,version],pairs[name,version+"/go.mod"]]
+                check(len(listed)==row["modules"] and digest(listed)==row["listing"],
+                      "Go 镜像逐模块复核与快照不一致")
+                located=True
+                break
+            check(located, "找不到复核所对应的 Go 声明与锁")
+
+
+def verify_embedded(env,report,source):
+    data=env.get("embedded",{})
+    if not data.get("directory") or not report:
+        check(not report.get("embedded"), "原生测试引用不存在的嵌入资源")
+        return
+    # Archives predating this protocol did not copy assets into native tasks.
+    if not env.get("embed_protocol") and not report.get("embedded"):
+        return
+    row=report["embedded"]
+    found=[b for b in env["static_builds"] if b.get("output")==data["directory"]
+           and b["workdir"]==data["workdir"] and b["state"]=="ready"]
+    check(len(found)==1 and found[0]["files"] and found[0]["exit_code"]==0
+          and row["protocol"]==1 and row["count"]==len(found[0]["files"])
+          and row["manifest"]==digest(found[0]["files"]) and row["build"]==found[0]["output_sha256"]
+          and row["directory"]==data["directory"] and row["tag"]==data["tag"] and row["tag"] in ("","prod","production")
+          and row["source"]==data["source"] and Path(row["source"]).parent==Path(row["directory"]).parent
+          and re.fullmatch(r"(?:[\w-]+/)*(?:dist|build)",row["directory"])
+          and all(not Path(f["path"]).is_absolute() and ".." not in Path(f["path"]).parts
+                  and re.fullmatch("[a-f0-9]{64}",f["sha256"]) for f in found[0]["files"]),
+          "原生测试未使用本次前端产物")
+    verify_attested_paths({row["source"]:row["source_sha256"]}, source)
+    if source is not None:
+        check(re.search(r"(?m)^//go:embed\s+(?:all:)?"+Path(row["directory"]).name+r"(?:/\*)?\s*$",
+                        (Path(source)/row["source"]).read_text()),"缺少嵌入资源声明")
+
+
+def verify_gateway_origin(p, root=None):
+    env = (p.get("automation") or {}).get("environment") or {}
+    chosen = []
+    for r in env.get("recovery", []):
+        n = (r.get("selection") or {}).get("choice")
+        if not n:
+            continue
+        item = numbered(r["options"], n)
+        if item.get("gateway_origin") is None:
+            continue
+        spec = item["gateway_origin"]
+        key = spec["key"]
+        variable = spec["variable"]
+        module = item["module"]
+        expected = key.replace(".", "_").upper()
+        check(item["kind"] == "declared_listener" and r["state"] in ("ready","blocked")
+              and re.fullmatch(r"(?:(?:service|server|app|http|web)\.)?(?:public_?url|site_?url|app_?url|base_?url)", key)
+              and spec["parity"]=="unverified" and spec["destination"]=="loopback_gateway"
+              and key in env["missing_origins"]
+              and (spec["provider"]=="getenv" and variable==expected
+                   or spec["provider"]=="viper" and re.fullmatch(r"[A-Z][A-Z0-9_]*_"+expected, variable))
+              and module == p["project"]["workdirs"].get("go-test", ".")
+              and spec["source"].endswith(".go")
+              and any(d.get("service")=="application"
+                      and positive_id(d["exceptions"].get("missing public origin: "+key))
+                      for previous in env["recovery"][:env["recovery"].index(r)+1]
+                      for d in previous.get("observed",{}).get("diagnostics",[])),
+              "恢复动作缺少网关声明、模型选择或同源失败诊断")
+        rel = (Path(module)/spec["source"]).as_posix()
+        verify_attested_paths({rel: spec["sha256"]},root)
+        if root is not None:
+            body = (Path(root)/rel).read_text(errors="replace")
+            check(re.search(re.escape(key)+r"\s+(?:is required|(?:must|needs to) be (?:configured|set)|cannot be empty)\b",body,re.I),
+                  "未在配置来源中找到相应的缺失条件")
+            if spec["provider"]=="getenv":
+                check(re.search(r'\bos\.(?:Getenv|LookupEnv)\("'+variable+r'"\)',body),"环境变量与声明不同")
+            else:
+                prefix = variable[:-(len(expected)+1)]
+                check(re.search(r'(?mi)^\s*viper\.SetEnvPrefix\("'+prefix+r'"\)\s*$',body)
+                      and re.search(r'(?m)^\s*viper\.AutomaticEnv\(\)\s*$',body)
+                      and re.search(r'(?m)^\s*viper\.SetEnvKeyReplacer\(strings\.NewReplacer\("\.",\s*"_"\)\)\s*$',body)
+                      and re.search(r'["\x60]'+re.escape(key)+r'["\x60]',body),
+                      "网关来源没有相应的配置映射")
+        if r["state"]=="ready":
+            chosen.append(item)
+    if chosen:
+        lease = env["gateway_origin"]
+        url = p["target"]["base_url"]
+        check(len(chosen)==1 and re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}/",url)
+              and int(url.rsplit(":",1)[1][:-1])<65536
+              and lease==dict(chosen[0]["gateway_origin"], state="issued",listener=chosen[0]["port"],
+                              lease_sha256=sha((url+"\n").encode())),
+              "临时网关与已验收隔离实例不一致")
+    elif env.get("ready"):
+        check("gateway_origin" not in env,"没有对应恢复动作的临时网关")
+
+
 def verify_time_install(p,root=None):
     from datetime import datetime,timezone
     environment=p.get("automation",{}).get("environment") or {}
     project=p.get("project") or {}
+    verify_materials(environment,project,root)
+    verify_gateway_origin(p,root)
     for dep in environment.get("dependencies",[]):
         if dep.get("source")!="npm-at-commit":
             continue
@@ -4087,8 +4341,10 @@ def verify_new_members(p, history):
         return
     setup = env["onboarding"]
     check(len(receipts) <= 1 and audit.get("version") == 1
-          and env["environment"] == "isolated" and setup["method"] == "declared_artisan"
-          and setup["state"] == "verified" and setup["actor"] == artisan_role(env) == "seed_admin"
+          and env["environment"] == "isolated" and setup["method"] in {"declared_artisan","first_run"}
+          and setup["state"] == "verified" and setup["actor"] == (
+              initial_actor(env) if setup["method"] == "first_run" else artisan_role(env)
+          ) == "seed_admin"
           and env["php_initialization"]["profile"]["mode"] == "isolated_new_database",
           "多身份准备没有隔离数据库或初始会话")
     if audit.get("state") != "provisioned":
@@ -4328,6 +4584,8 @@ def verify_recovery_trial(env, row, action):
     if kind=="local_member":
         check(row["state"] in ("provisioned", "unconfirmed", "blocked"), "身份准备没有明确状态")
         return
+    if kind=="first_run":
+        return verify_initial_wizard(env,row,action)
     if kind=="initial_preferences":
         return preference_receipt(env,row,action)
     if kind=="declared_seed":
@@ -4436,6 +4694,35 @@ def verify_attested_paths(files, source):
                   and sha(target.read_bytes())==expected,"原生执行输入与源码不一致")
 
 
+def pest_receipt(profile, source):
+    info = profile["pest"]
+    ci = info["ci"]
+    classes = info["plugins"]
+    check(info["strategy"] == "pest3-lock" and info["install_hooks"] is False
+          and info["binary"] == "vendor/bin/pest" and ci["mode"] == "serial"
+          and ci["driver"] == profile["connection"] == profile["database"]
+          and ci["parity"] == "unverified" and ci["passport"] in (None, "keys", "install")
+          and re.fullmatch(r"\.(?:github|forgejo|gitea)/workflows/[\w.-]+\.ya?ml", ci["source"])
+          and re.fullmatch(r"[\w.-]+", ci["job"])
+          and re.fullmatch(r"(?:php artisan test|(?:php )?(?:\./)?vendor/bin/pest)(?: --parallel)?", ci["trigger"])
+          and classes and len(classes)==len(set(classes))
+          and any(x.startswith("Pest\\Plugins\\") for x in classes)
+          and all(re.fullmatch(r"[A-Za-z_]\w*(?:\\[A-Za-z_]\w*)+", k) for k in classes)
+          and info["bootstrap"] in ("tests/bootstrap.php","./tests/bootstrap.php","vendor/autoload.php","./vendor/autoload.php"),
+          "Pest 环境必须来自本轮锁定套件和同一数据库的 CI 声明")
+    verify_attested_paths({ci["source"]:ci["sha256"]}, source)
+    if source is not None:
+        orig=Path(source)
+        lock=json.loads((orig/"composer.lock").read_bytes())
+        packages=sorted(lock["packages"]+lock.get("packages-dev",[]), key=lambda x:x["name"])
+        spec=json.loads((orig/"composer.json").read_bytes())
+        expected=[x for p in [*packages,spec] for x in
+                  (p.get("extra") or {}).get("pest",{}).get("plugins",[])]
+        check(classes==expected and "pestphp/pest" in spec["require-dev"]
+              and ci["trigger"] in (orig/ci["source"]).read_text(), "Pest 类清单或测试入口与源码不同")
+    return {"tests/Pest.php"} | ({"tests/bootstrap.php"} if info["bootstrap"].endswith("tests/bootstrap.php") else set())
+
+
 def verify_php_receipt(project,key,report,source):
     profile=project.get("php_profile") or {}
     laravel=profile.get("kind")=="artisan_test"
@@ -4448,6 +4735,8 @@ def verify_php_receipt(project,key,report,source):
     suite=profile["suite"]
     name=profile["connection"]
     driver=profile["database"]
+    extra=pest_receipt(profile,source) if "pest" in profile else set()
+    binary="vendor/bin/pest" if extra else "vendor/bin/phpunit"
     check(profile["framework"]=="laravel" and profile["app_env"] in ("test","testing")
           and type(profile["server_key"]) is bool
           and suite in ("phpunit.xml","phpunit.xml.dist","phpunit.dist.xml")
@@ -4455,7 +4744,8 @@ def verify_php_receipt(project,key,report,source):
           and profile["key"] in ("DB_HOST","DATABASE_URL","DB_URL","TEST_DATABASE_URL","TEST_DB_URL","DB_TEST_URL")
           and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]*",name)
           and driver in ("mysql","pgsql") and set(profile["inputs"]) - {suite,"composer.json","composer.lock"}
-            in ({"config/database.php"},{"app/Config/database.php"}) and len(profile["inputs"])==4,
+            in ({"config/database.php"}|extra,{"app/Config/database.php"}|extra)
+          and len(profile["inputs"])==4+len(extra),
           "原生测试数据库配置无法匹配")
     verify_attested_paths(profile["inputs"],source)
     fixture=profile.get("fixture")
@@ -4472,13 +4762,29 @@ def verify_php_receipt(project,key,report,source):
     if not report:
         return
     check(report["format"]=="junit" and report["workdir"]=="." and report["image"]==project["runners"][key]
-          and report["command"]==["vendor/bin/phpunit","--do-not-cache-result","--configuration",suite,
-                                 "--log-junit","/tmp/result.xml"]
+          and report["command"]==[binary,"--do-not-cache-result","--configuration",suite,
+                                 "--log-junit","/tmp/result.xml",
+                                 *(["--log-events-text","/tmp/yz-php-events"] if extra else [])]
           and len(prep)==2 and all(type(r["exit_code"]) is int and r["exit_code"]==0 for r in prep)
           and prep[0]["command"]==["database","temporary"]
           and prep[1]["command"]==["php","artisan","migrate","--no-interaction","--database="+name],
           "测试库、迁移或套件命令与计划不一致")
     db,migration=[r["record"] for r in prep]
+    check(("pest" in migration)==bool(extra),"Pest 准备证据与套件不一致")
+    if extra:
+        info=profile["pest"]
+        proof=migration["pest"]
+        task=info["ci"]["passport"]
+        check(proof["strategy"]==info["strategy"] and proof["binary"]==binary and proof["mode"]=="serial"
+              and proof["settings"]=="temporary .env.testing"
+              and proof["install_hooks"] is False and proof["ci_sha256"]==info["ci"]["sha256"]
+              and proof["plugins_sha256"]==digest(info["plugins"]) and ("passport" in proof)==bool(task),
+              "Pest 准备证据与锁定声明不一致")
+        if task:
+            check(proof["passport"]["command"]==["php","artisan","passport:"+task,"--no-interaction"]
+                  and proof["passport"]["exit_code"]==0
+                  and re.fullmatch("[a-f0-9]{64}",proof["passport"]["output_sha256"]),
+                  "缺少独立认证服务的准备回执")
     check(db["network"]=="internal" and db["scope"]==migration["scope"]=="native-only"
           and db["provider"]=={"mysql":"mysql:8.0","pgsql":"postgres:16-alpine"}[driver]
           and re.fullmatch("sha256:[0-9a-f]{64}",db["image"])
@@ -4642,6 +4948,8 @@ def verify_native_context(tasks,p,source):
         report=task.get("report") or {}
         if "tool_diagnostic" in task:
             verify_supplemental(task,project,key,source)
+        if key=="go-test":
+            verify_embedded((p.get("automation") or {}).get("environment",{}),report,source)
         if key.startswith("phpunit-"):
             verify_php_receipt(project,key,report,source)
         contract=report.get("delivery")

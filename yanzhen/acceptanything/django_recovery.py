@@ -76,6 +76,75 @@ def _assigned(body):
     }
 
 
+def cache_variables(app, module, data):
+    """Trace RedisCache.LOCATION through a local layered configuration factory.
+
+    Only accept a literal mapping slot which is actually used by the settings.
+    Neither default values nor configuration files are copied into the job.
+    """
+    body = _tree(data)
+    assigned = _assigned(body)
+    cache = _mapping(_mapping(assigned.get("CACHES")).get("default"))
+    if _literal(cache.get("BACKEND")) not in {
+        "django.core.cache.backends.redis.RedisCache", "django_redis.cache.RedisCache"
+    }:
+        return set()
+    getter = cache.get("LOCATION")
+    if isinstance(getter, ast.Name):
+        getter = assigned.get(getter.id)
+    if not (isinstance(getter, ast.Call) and len(getter.args) == 2
+            and isinstance(getter.func, ast.Attribute) and getter.func.attr == "get"
+            and isinstance(getter.func.value, ast.Name)):
+        return set()
+    section, key = map(_literal, getter.args)
+    if not (section and key):
+        return set()
+    factories = set()
+    for stmt in body:
+        if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                and isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Name)):
+            continue
+        target = stmt.targets[0]
+        if isinstance(target, ast.Tuple) and target.elts:
+            target = target.elts[0]
+        if isinstance(target, ast.Name) and target.id == getter.func.value.id:
+            factories.add(stmt.value.func.id)
+    if len(factories) != 1:
+        return set()
+    names = set()
+    for stmt in body:
+        if not (isinstance(stmt, ast.ImportFrom) and stmt.module and stmt.level <= 1):
+            continue
+        root = _settings(app, module).parent if stmt.level else app
+        file = root.joinpath(*stmt.module.split(".")).with_suffix(".py")
+        for alias in stmt.names:
+            if (alias.asname or alias.name) not in factories:
+                continue
+            definitions = _tree(_read(app, file))
+            functions = {f.name: f for f in definitions if isinstance(f, ast.FunctionDef)}
+            factory = functions.get(alias.name)
+            if not factory:
+                continue
+            loaders = {c.func.id for c in ast.walk(factory) if isinstance(c, ast.Call)
+                       and isinstance(c.func, ast.Name) and c.func.id in functions
+                       and any(_literal(a) == "env" for a in c.args)}
+            referenced = {n.id for name in loaders for n in ast.walk(functions[name])
+                          if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+            for name, table in _assigned(definitions).items():
+                if name not in referenced:
+                    continue
+                option = _mapping(_mapping(_mapping(table).get(section)).get(key))
+                env = option.get("env")
+                if not (isinstance(env, ast.Call) and env.args
+                        and isinstance(env.func, ast.Attribute)
+                        and ast.unparse(env.func) in ("os.getenv", "os.environ.get")):
+                    continue
+                variable = _literal(env.args[0])
+                if re.fullmatch(r"(?:[A-Z][A-Z0-9_]*_)?REDIS(?:_URL)?", variable):
+                    names.add(variable)
+    return names if len(names) == 1 else set()
+
+
 def wrapped_keys(app, module, data, *, names=("ALLOWED_HOSTS", "SECRET_KEY")):
     """Read only the value assigned to a recognized Django setting and its direct helper."""
     body = _tree(data)

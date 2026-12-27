@@ -11,7 +11,41 @@ from ..verifyagent.source_runner import docker, workspace
 from .formats import require
 
 
-def workspace_settings(ws, table):
+def _catalog(ws, table, manifest):
+    """Validate default catalog pins against the lock. Keep actual selectors for pnpm."""
+    from .pnpm import GROUPS, NAME
+
+    catalog = ws.get("catalog", {})
+    pins = ws.get("overrides", {})
+    require(isinstance(catalog, dict) and isinstance(pins, dict)
+            and all(isinstance(k, str) and re.fullmatch(NAME, k)
+                    and isinstance(v, str)
+                    and re.fullmatch(r"\d+\.\d+\.\d+(?:-[\w.-]+)?", v)
+                    for k, v in catalog.items()), "工作区版本目录需要固定公开版本")
+    referenced = set()
+    for group in GROUPS:
+        for key, value in (manifest or {}).get(group, {}).items():
+            if value != "catalog:":
+                continue
+            locked = table.get("importers", {}).get(".", {}).get(group, {}).get(key)
+            require(key in catalog and isinstance(locked, dict)
+                    and locked.get("specifier") in (catalog[key], "catalog:")
+                    and isinstance(locked.get("version"), str)
+                    and locked["version"].split("(", 1)[0] == catalog[key],
+                    "引用的工作区版本目录和锁不一致")
+            referenced.add(key)
+    resolved = {}
+    for key, value in pins.items():
+        if value == "catalog:":
+            require(key in catalog, "覆盖规则缺少版本目录项")
+            value = catalog[key]
+            referenced.add(key)
+        resolved[key] = value
+    require(set(catalog) == referenced, "版本目录有未核实的项")
+    return resolved
+
+
+def workspace_settings(ws, table, manifest=None):
     """Restore lock resolution policy. Never take lifecycle scripts or registry settings."""
     # These values concern writing manifests, notifications or lifecycle commands.
     # The installer is frozen and always disables lifecycle scripts.
@@ -26,6 +60,8 @@ def workspace_settings(ws, table):
             if key in ws and type(ws[key]) is type(expected) and ws[key] == expected:
                 del ws[key]
     supported = {
+        "publicHoistPattern",
+        "catalog",
         "autoInstallPeers",
         "allowBuilds",
         "onlyBuiltDependencies",
@@ -55,6 +91,12 @@ def workspace_settings(ws, table):
         ),
         "工作区构建策略无效",
     )
+    resolved = _catalog(ws, table, manifest)
+    patterns = ws.get("publicHoistPattern", [])
+    require(isinstance(patterns, list)
+            and all(isinstance(p, str) and re.fullmatch(r"!?@?[\w*.-]+(?:/[\w*.-]+)?", p)
+                    and ".." not in p for p in patterns),
+            "无效的依赖提升规则")
     safe = {
         k: v
         for k, v in ws.items()
@@ -82,14 +124,14 @@ def workspace_settings(ws, table):
             isinstance(x, str) and re.fullmatch(r"[\w./@~^><= *+|-]+", x)
             for x in [
                 *ws.get("overrides", {}),
-                *ws.get("overrides", {}).values(),
+                *resolved.values(),
                 *ws.get("trustPolicyExclude", []),
             ]
         ),
         "pnpm 覆盖规则需要额外来源",
     )
     require(
-        ws.get("overrides", {}) == table.get("overrides", {}),
+        resolved == table.get("overrides", {}),
         "pnpm 覆盖规则和锁文件不一致",
     )
     return safe
@@ -329,29 +371,7 @@ def vite_index(files):
     require(entrypoints,"构建索引缺少入口")
 
 
-def unpack(raw, directory, *, require_index=True, vite=False, template=False):
-    """No extractall, symlinks, writes into the checkout or executable server source."""
-    files = {}
-    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as data:
-        for entry in data:
-            if entry.isdir():
-                continue
-            path = PurePosixPath(entry.name)
-            if template and path == PurePosixPath(".nojekyll") and entry.isfile():
-                continue
-            require(
-                not path.is_absolute()
-                and entry.isfile()
-                and not entry.issparse()
-                and path.parts
-                and ((vite and path.as_posix() in (".vite/manifest.json",".vite/dependencies.json"))
-                     or all(not p.startswith(".") and "\\" not in p for p in path.parts))
-                and path not in files,
-                "资源包包含非普通文件或不安全路径",
-            )
-            if vite and path.suffix.lower() in {".map", ".xml", ".txt", ".gz", ".br"}:
-                continue
-            if path.suffix.lower() not in {
+WEB_EXTENSIONS = {
                 ".html",
                 ".css",
                 ".js",
@@ -383,7 +403,32 @@ def unpack(raw, directory, *, require_index=True, vite=False, template=False):
                 ".mp4",
                 ".eot",
                 ".dat",
-            }:
+            }
+
+
+def unpack(raw, directory, *, require_index=True, vite=False, template=False):
+    """No extractall, symlinks, writes into the checkout or executable server source."""
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as data:
+        for entry in data:
+            if entry.isdir():
+                continue
+            path = PurePosixPath(entry.name)
+            if template and path == PurePosixPath(".nojekyll") and entry.isfile():
+                continue
+            require(
+                not path.is_absolute()
+                and entry.isfile()
+                and not entry.issparse()
+                and path.parts
+                and ((vite and path.as_posix() in (".vite/manifest.json",".vite/dependencies.json"))
+                     or all(not p.startswith(".") and "\\" not in p for p in path.parts))
+                and path not in files,
+                "资源包包含非普通文件或不安全路径",
+            )
+            if vite and path.suffix.lower() in {".map", ".xml", ".txt", ".gz", ".br"}:
+                continue
+            if path.suffix.lower() not in WEB_EXTENSIONS:
                 continue
             if template and path.as_posix() != "index.html" and (
                     path.parts[0]!="static" or path.suffix.lower() not in {
@@ -572,7 +617,7 @@ def frontend_assets(sb, rel, image, angular=None, *, vite=None, delivery=None):
 
 
 def embedded_assets(sb, backend):
-    """Use Go production embed only when the target directory and build tag are both explicit."""
+    """Supply actual built files for an unconditional embed or a declared production tag."""
     from .sandbox import read
 
     dockerfile = read(backend / "Dockerfile")
@@ -581,9 +626,7 @@ def embedded_assets(sb, backend):
             r"\bgo\s+build\b[^\n]*\s-tags(?:\s+|=)['\"]?(prod|production)\b", dockerfile
         )
     )
-    if len(tags) != 1:
-        return
-    tag = tags.pop()
+    production = tags.pop() if len(tags) == 1 else None
     for runner, rel in sb.project.get("workdirs", {}).items():
         if not runner.startswith("npm-build"):
             continue
@@ -594,9 +637,16 @@ def embedded_assets(sb, backend):
         assets = sb.root / output
         if not assets.is_relative_to(backend):
             continue
-        for go in assets.parent.glob("*.go"):
+        for go in sorted(assets.parent.glob("*.go")):
+            if go.name.startswith((".", "_")) or go.name.endswith("_test.go") or go.is_symlink():
+                continue
             body = read(go)
-            if re.search(r"(?m)^//go:build\s+" + tag + r"\s*$", body) and re.search(
+            tag = ""
+            if re.search(r"(?m)^\s*//(?:go:build|\s*\+build)\s", body):
+                if not production or not re.search(r"(?m)^//go:build\s+" + production + r"\s*$", body):
+                    continue
+                tag = production
+            if re.search(
                 r"(?m)^//go:embed\s+(?:all:)?" + assets.name + r"(?:/\*)?\s*$", body
             ):
                 if frontend_assets(sb, rel, image):
@@ -607,3 +657,61 @@ def embedded_assets(sb, backend):
                         source=go.relative_to(sb.root).as_posix(),
                     )
                 return
+
+
+def restore_embed(origin, info, dest):
+    """Use the same previously measured bytes for go:embed in native tests.
+
+    Inputs are the sandbox's newly built static bundle and a clean disposable
+    snapshot, never the checkout. Test runs never create empty placeholders.
+    """
+    from ..verifyagent.schema import digest
+
+    artifact = info["embedded"]
+    folder = artifact["directory"]
+    require(bool(re.fullmatch(r"(?:[\w-]+/)*(?:dist|build)", folder)), "嵌入目录不合法")
+    work = artifact["workdir"]
+    target = dest / folder
+    rel = Path(artifact["source"])
+    require(
+        rel.parent == Path(folder).parent
+        and not rel.is_absolute()
+        and re.fullmatch(r"[\w.-]+\.go", rel.name)
+        and not rel.name.endswith("_test.go")
+        and not (dest / rel).is_symlink()
+        and (dest / rel).resolve(strict=True).is_relative_to(dest.resolve())
+        and target.resolve().is_relative_to(dest.resolve())
+        and not target.exists() and not target.is_symlink()
+        and output_path(dest, work) == folder,
+        "未核实嵌入源码和目标目录",
+    )
+    src = (dest / rel).read_bytes()
+    require(re.search(rb"(?m)^//go:embed\s+(?:all:)?" + target.name.encode() + rb"(?:/\*)?\s*$", src),
+            "嵌入声明已变化")
+    rows = [row for row in info["static_builds"] if row.get("state") == "ready"
+            and row.get("output") == folder and row.get("workdir") == work
+            and not row.get("vite") and not row.get("delivery")]
+    require(len(rows) == 1 and rows[0]["files"] and rows[0].get("exit_code") == 0,
+            "前端构建证据不完整")
+    build = rows[0]
+    source = origin / folder
+    require(not source.is_symlink() and source.resolve(strict=True).is_relative_to(origin.resolve()),
+            "构建目录越界")
+    for record in build["files"]:
+        path = Path(record["path"])
+        item = source / path
+        require(path.parts and not path.is_absolute() and path.as_posix() == record["path"]
+                and all(not s.startswith(".") and "\\" not in s for s in path.parts)
+                and path.suffix.lower() in WEB_EXTENSIONS and item.is_file() and not item.is_symlink()
+                and item.resolve().is_relative_to(source.resolve()),
+                "构建交付文件非法")
+        content = item.read_bytes()
+        require(len(content) == record["size"] and hashlib.sha256(content).hexdigest() == record["sha256"],
+                "嵌入资源与构建回执不一致")
+        output = target / path
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with output.open("xb") as stream:
+            stream.write(content)
+    return dict(protocol=1, source=artifact["source"], source_sha256=hashlib.sha256(src).hexdigest(),
+                directory=folder, build=build["output_sha256"], count=len(build["files"]),
+                manifest=digest(build["files"]), tag=artifact["tag"])

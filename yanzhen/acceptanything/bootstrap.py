@@ -232,6 +232,11 @@ def strategy(path, text, fields, *, started, created, join, root_login=False):
             path + " " + text,
         )
     )
+    # Many sign-in forms contain a link offering registration. A password
+    # field on a sign-in URL plus link text is not itself an account form.
+    if (not created and not join and len(passwords) == 1
+            and re.search(r"(?i)/(?:log[-_]?in|sign[-_]?in)(?:\.php)?/?$", path)):
+        return
     if not signup and not created:
         return
     if created and len(passwords) > 1:
@@ -242,12 +247,16 @@ def strategy(path, text, fields, *, started, created, join, root_login=False):
         kind = field["type"]
         if kind == "password":
             values.append((field, "password"))
+        elif (kind == "text" and started and not created
+              and re.search(r"(?i)(?:^|[^a-z])(?:site[ _-]?(?:name|title)|title)(?:$|[^a-z])", field["name"])):
+            # Never reuse the actor marker in public site metadata.
+            values.append((field, "site"))
         elif (
             kind == "text"
             and started
             and not created
             and re.search(
-                r"(?i)(?:^|[^a-z])(?:full[_-]?name|display[_-]?name|site[_-]?title|title)(?:$|[^a-z])",
+                r"(?i)(?:^|[^a-z])(?:full[_-]?name|display[_-]?name|(?:first|last)[ _-]?name)(?:$|[^a-z])",
                 field["name"],
             )
         ):
@@ -334,7 +343,12 @@ async def connect(ctx, origin, evidence, network):
         try:
             policy.validate(req.url)
             require(local(origin, req.url), "非当前实例")
-            if network.get("phase") == "fixture" and req.method not in {"GET","OPTIONS","HEAD"}:
+            if network.get("phase") == "first_run" and req.method not in {"GET", "OPTIONS", "HEAD"}:
+                from .preferences import authorizes
+                permit = network.get("setup_form")
+                require(permit and req.redirected_from is None and authorizes(permit, req),
+                        "安装表单与批准操作不一致或重复提交")
+            elif network.get("phase") == "fixture" and req.method not in {"GET","OPTIONS","HEAD"}:
                 from .role_fixture import authorizes
                 require(authorizes(network.get("permit"), req), "新建表单与批准的操作不一致或已提交")
             elif network.get("phase")=="preferences" and req.method not in {"GET","OPTIONS","HEAD"}:
@@ -367,12 +381,6 @@ async def connect(ctx, origin, evidence, network):
                     and ((setup and (same_form or rpc)) or read_only_rpc),
                     "未批准的准备动作",
                 )
-            # Only a newly created account, in a fresh cookie-only context, on
-            # the owned test application. Never read the operator's browser.
-            if network.get("member") and req.resource_type in {"xhr", "fetch"}:
-                bearer = req.headers.get("authorization", "")
-                if re.fullmatch(r"Bearer [a-zA-Z0-9_.~-]+", bearer):
-                    network.setdefault("bearers", set()).add(bearer)
             await route.continue_()
         except Exception:
             evidence["denied"] += 1
@@ -410,6 +418,15 @@ async def connect(ctx, origin, evidence, network):
             "fetch",
         ) or not local(origin, response.url):
             return
+        # Only successful, same-origin reads by the synthetic identity can
+        # witness session material. Never copy unrelated browser state.
+        request = response.request
+        if (network.get("member") and request.method == "GET"
+                and request.resource_type in {"xhr", "fetch"} and response.status == 200
+                and not request.redirected_from):
+            bearer = request.headers.get("authorization", "")
+            if re.fullmatch(r"Bearer [a-zA-Z0-9_.~-]+", bearer):
+                network.setdefault("bearers", set()).add(bearer)
         path = control_path(response.url)
         key = response.request.method + " " + path + " " + str(response.status)
         index = evidence["requests"]
@@ -525,6 +542,9 @@ async def _artisan_login(page, origin):
 
 async def drive(page, origin, values, evidence, network):
     join = False
+    # Public installation titles are visible even when logged out.
+    if values.get("account"):
+        values = dict(values, site="Validation " + digest(values["account"])[:12])
     started = False
     created = bool(network.get("provisioned"))
     visited = set()
@@ -559,9 +579,12 @@ async def drive(page, origin, values, evidence, network):
             ).count()
         ):
             return "external_confirmation"
+        # A login view often mentions the current installation in its footer.
+        # Give the explicit identity endpoint priority over page-wide text.
+        login_route = re.search(r"(?i)/(?:log[-_]?in|sign[-_]?in)(?:\.php)?/?$", path)
         started = (
             started
-            or bool(START.search(text))
+            or (not login_route and bool(START.search(text)))
             or bool(re.search(r"(?i)/(setup|install)", path))
         )
         if (
@@ -597,7 +620,19 @@ async def drive(page, origin, values, evidence, network):
         )
         if artisan_form and await _artisan_login(page, origin) != artisan_form:
             return "unverified_destination"
+        if started and not created and not join and not evidence["steps"] and "plan_setup" in network:
+            begin = time.monotonic()
+            result = await network["plan_setup"](page, text)
+            if result == "opened":
+                deadline += time.monotonic() - begin
+                continue
+            if result:
+                return result
+        # Floated children can leave a visible form with a zero-height box.
+        # Only consider the actual owner of the interactive password inputs.
         forms = page.locator("form:visible")
+        if network.get("first_run") == path and not created:
+            forms = page.locator("form:has(input[type=password]:visible)")
         eligible = []
         for n in range(await forms.count()):
             form = forms.nth(n)
@@ -706,6 +741,33 @@ async def drive(page, origin, values, evidence, network):
             buttons = form.locator(
                 "button[type=submit]:visible,button:not([type]):visible,input[type=submit]:visible"
             )
+            if (kind in ("account", "login") and not await buttons.count()
+                    and not artisan_form and not network.get("first_run")
+                    and action == page.url and AUTH_PATH.search(path)
+                    and (kind == "login" and created or kind == "account"
+                         and (join or re.search(r"(?i)register|sign[-_]?up", path)))):
+                # JS forms may have no submitter. The only eligible alternative is
+                # an unambiguous non-submitting button matching the current action.
+                visible = form.locator("button[type=button]:visible").filter(
+                    has_text=JOIN if kind == "account" else SIGN_IN
+                )
+                if await visible.count() == 1 and await visible.first.evaluate(
+                    """(b,f)=>b.form===f && !b.matches('[formaction],[formtarget],[formmethod],[formnovalidate],[popovertarget]')""",
+                    await form.element_handle(),
+                ):
+                    buttons = visible
+            if kind == "account" and network.get("first_run"):
+                # HTML form owners are authoritative even for a submitter
+                # outside a form's box. Do not accept any destination override.
+                buttons = page.locator(
+                    "button[type=submit]:visible,button:not([type]):visible,input[type=submit]:visible"
+                )
+                if await buttons.count() != 1 or not await buttons.first.evaluate(
+                    """(b,f)=>b.form===f && !b.name && !b.disabled &&
+                       !b.matches('[formaction],[formmethod],[formtarget],[formenctype],[formnovalidate],[onclick]')""",
+                    await form.element_handle(),
+                ):
+                    return "ambiguous_submit"
             if await buttons.count() != 1 or DANGEROUS.search(
                 await buttons.first.inner_text()
             ):
@@ -805,8 +867,32 @@ async def drive(page, origin, values, evidence, network):
                 else:
                     await c.fill(values[binding])
             network.update(phase=kind, form=control_path(submit_to))
+            if kind in {"account", "login"}:
+                network.update(member=True, bearers=set())
             before = page.url
-            await buttons.first.click()
+            if kind == "account" and network.get("first_run"):
+                from .first_run import account
+                permit = await account(page, form, origin, network, values, fields)
+                if not permit:
+                    return "setup_unverified_form"
+                network.update(phase="first_run", setup_form=permit)
+                try:
+                    await buttons.first.click(timeout=12000)
+                    sent = permit.get("sent")
+                    if not sent:
+                        return "setup_unconfirmed"
+                    response = await asyncio.wait_for(sent.response(), 10)
+                    if not response:
+                        return "setup_unknown"
+                    stage["submission"] = dict(method="POST", path=network["first_run"],
+                                                count=1, status=response.status)
+                    if not 200 <= response.status < 400:
+                        return "setup_rejected"
+                finally:
+                    network.pop("setup_form", None)
+                    network.update(phase="inspect")
+            else:
+                await buttons.first.click()
             if kind == "account":
                 created = True
                 network["provisioned"] = True
@@ -920,18 +1006,38 @@ def landing_path(origin, url):
     return literal(path, "admin") or "/"
 
 
-async def verify(browser, source, origin, values, evidence, *, landing="/", check_avatar=False):
+async def browser_binding(source, origin, bearers):
+    """Bind only a single observed, job-local access token, never a refresh token."""
+    if len(bearers) != 1 or origin not in MANAGED_ORIGINS:
+        return None
+    from ..verifyagent.sessions import BROWSER_TOKEN
+
+    bearer = next(iter(bearers))
+    items = [
+        item["name"]
+        for entry in (await source.storage_state()).get("origins", [])
+        if entry["origin"] == origin
+        for item in entry["localStorage"]
+        if re.fullmatch(BROWSER_TOKEN, item["name"]) and "Bearer " + item["value"] == bearer
+    ]
+    if len(items) == 1:
+        return BrowserSession.capture([], bearer, storage_binding=(origin, items[0]))
+
+
+async def verify(browser, source, origin, values, evidence, *, landing="/", check_avatar=False, observed=()):
     landing = landing_path(origin, origin + landing)
     evidence["comparison_path"] = landing
     jar = BrowserSession.capture(await source.cookies()).records
-    if not jar:
+    binding = await browser_binding(source, origin, observed)
+    if not jar and not binding:
         return
     evidence["comparison"] = []
     signs = []
     bearer = None
     for actor in ["member", "anonymous"]:
         context = await browser.new_context(
-            service_workers="block", accept_downloads=False
+            service_workers="block", accept_downloads=False,
+            storage_state=binding.browser_state(origin) if binding and actor == "member" else None,
         )
         try:
             if actor == "member":
@@ -998,7 +1104,8 @@ async def verify(browser, source, origin, values, evidence, *, landing="/", chec
     member, anon = signs
     separate_public_account(member, anon)
     if (
-        jar
+        (jar or binding)
+        and (not binding or (binding.bearer == bearer and member["signals"]))
         and anon["status"] in (200, 401, 403)
         and member["status"] == 200
         and member["view_sha256"] != anon["view_sha256"]
@@ -1014,6 +1121,9 @@ async def verify(browser, source, origin, values, evidence, *, landing="/", chec
         )
     ):
         evidence["api_session"] = "temporary" if bearer else "cookies"
+        if binding:
+            evidence["browser_binding"] = "same_origin_replayed"
+            return BrowserSession.capture(jar, bearer, storage_binding=binding.storage_binding)
         return BrowserSession.capture(jar, bearer)
 
 
@@ -1027,7 +1137,7 @@ async def advance_verified(sb, callback, browser, jar, values, *, limit=390):
         sb.issues.append("首次登录后续准备未完成，已保留独立身份验证记录")
 
 
-async def prepare(sb, *, entry="/", on_verified=None):
+async def prepare(sb, *, entry="/", on_verified=None, setup_planner=None):
     if (
         sb.sessions
         or sb.library
@@ -1068,8 +1178,15 @@ async def prepare(sb, *, entry="/", on_verified=None):
                     service_workers="block", accept_downloads=False
                 )
                 page = await connect(context, sb.origin, evidence, network)
+                if setup_planner and not seeded:
+                    from .first_run import select
+
+                    async def plan_setup(current, text):
+                        return await select(sb, current, text, *setup_planner, evidence, network, login_timer)
+
+                    network["plan_setup"] = plan_setup
                 status = await drive(page, sb.origin, values, evidence, network)
-                role = "seed_admin" if seeded else "member"
+                role = "seed_admin" if seeded or network.get("first_run") else "member"
                 if (
                     status in {"unavailable", "unbound_step"}
                     and not seeded
@@ -1133,7 +1250,8 @@ async def prepare(sb, *, entry="/", on_verified=None):
                 evidence["state"] = status
                 if status == "candidate":
                     landing = landing_path(sb.origin, page.url)
-                    jar = await verify(browser, context, sb.origin, values, evidence, landing=landing)
+                    jar = await verify(browser, context, sb.origin, values, evidence,
+                                       landing=landing, observed=network.get("bearers", ()))
                     if jar:
                         sb.sessions[role] = jar
                         state = sb.info.setdefault(
