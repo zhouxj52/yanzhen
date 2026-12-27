@@ -14,6 +14,7 @@ from ..verifyagent.projects import MANAGED_ORIGINS
 from ..verifyagent.schema import digest
 from . import blank_forms as forms
 from .formats import require
+from . import record_fields as projection
 
 FIELD = re.compile(
     "(?i)description|note|title|summary|name|label|subject|caption|comment"
@@ -39,6 +40,8 @@ SAMPLE = r"""f=>{
     valid:!!e.validity?.valid,defaulted:value===e.defaultValue,
     label:type==='submit'?(e.innerText||value||'').trim():'',
     options:e.options?[...e.options].filter(o=>o.value&&!o.matches(':disabled')).map(o=>o.value):[],
+    labels:e.options?[...e.options].filter(o=>o.value&&!o.matches(':disabled')).map(o=>o.label):[],
+    duration_hint:type==='text'&&/^(?:0|00|hh?):mm$|^(?:0|00):00$/i.test(e.placeholder||''),
     multiple:type==='select-multiple'&&e.selectedOptions.length>0,
     min:e.minLength??-1,max:e.maxLength??-1});
  }
@@ -179,12 +182,13 @@ def leased(url, reference, actor):
     )
 
 
-async def discover(page, reference, actor):
+async def discover(page, reference, actor, *, fields=False):
     if not leased(page.url, reference, actor):
         return []
     offers = []
     for idx, f in enumerate(await page.locator("form").all()):
-        pair = inspect(await f.evaluate(SAMPLE), reference)
+        raw = await f.evaluate(SAMPLE)
+        pair = inspect(raw, reference)
         if not pair:
             continue
         action = pair[0]
@@ -195,8 +199,13 @@ async def discover(page, reference, actor):
             + ":is(button:not([type]),button[type=submit i],input[type=submit i]):visible",
             extra=[],
         )
-        offers.append(action)
-    return offers if len(offers) == 1 else []
+        variants = []
+        if fields and (observed := projection.label_hashes(raw, pair[2])):
+            action["selection"] = digest(observed)
+            if span := projection.interval(raw):
+                variants.append(dict(action, interval=span))
+        offers.append([*variants, action])
+    return offers[0] if len(offers) == 1 else []
 
 
 def reconcile(initial, final, choices):
@@ -228,10 +237,13 @@ def reconcile(initial, final, choices):
     return {**final, "inputs": fields}
 
 
-async def fill(page, act, reference, actor, marker):
+async def fill(page, act, reference, actor, marker, *, receipt=None):
     """Authorize only the observed ID set. Reject client substitutions and changes."""
     expected = {k: v for k, v in act.items() if k != "slot"}
-    require(await discover(page, reference, actor) == [expected], "准备后的表单已变化")
+    require(
+        expected in await discover(page, reference, actor, fields=receipt is not None),
+        "准备后的表单已变化",
+    )
     editor = page.locator(act["edit"])
     form = editor.locator("xpath=ancestor::form[1]")
     initial = await form.evaluate(SAMPLE)
@@ -239,7 +251,11 @@ async def fill(page, act, reference, actor, marker):
     require(
         before
         and before[0]
-        == {k: v for k, v in expected.items() if k not in {"submit", "edit", "extra"}},
+        == {
+            k: v
+            for k, v in expected.items()
+            if k not in {"submit", "edit", "extra", "interval", "selection"}
+        },
         "必选记录清单有变化",
     )
     _, pairs, choices = before
@@ -250,10 +266,25 @@ async def fill(page, act, reference, actor, marker):
             value=value, timeout=4000
         )
         values[name] = value
+    span = act.get("interval")
+    if span:
+        require(
+            receipt is not None and span == projection.interval(initial),
+            "时长控件授权变化",
+        )
+        control = form.locator(f'input[name="{span["field"]}"]')
+        await control.fill("0:" + str(span["minutes"]), timeout=3000)
+        await control.blur(timeout=3000)
     await editor.fill(marker)
     require(leased(page.url, reference, actor), "提交入口改变")
     final = await form.evaluate(SAMPLE)
-    after = inspect(reconcile(initial, final, choices), reference, marker)
+    clock = None
+    adjusted = final
+    if span:
+        normalized = projection.normalize(initial, final, span)
+        require(normalized is not None, "无法核对时长和联动的结束时间")
+        adjusted, changes, clock = normalized
+    after = inspect(reconcile(initial, adjusted, choices), reference, marker)
     require(
         after
         and after[0] == before[0]
@@ -261,29 +292,47 @@ async def fill(page, act, reference, actor, marker):
         and dict(after[1]) == values,
         "表单字段或默认值变化",
     )
-    return lambda req: forms.matches(req, ENC, after[1])
+    if span:
+        values.update(changes)
+    if act.get("selection"):
+        witness = projection.attest(initial, final, choices, clock)
+        require(
+            receipt is not None
+            and witness
+            and digest(witness["fields"]) == act["selection"],
+            "选择项未绑定至本次提交",
+        )
+        receipt.update(witness)
+    # Match the actual linked duration and end time, never the normalized
+    # structural snapshot used for the unchanged-control check.
+    return lambda req: forms.matches(req, ENC, list(values.items()))
 
 
-def cell_counts(body, marker, control):
+def cell_counts(body, marker, control, submitted=None, observation=None):
     """A server-rendered row proves a response occurrence, not browser visibility."""
     from bs4 import BeautifulSoup
 
     soup = BeautifulSoup(body, "html.parser")
     rows = []
+    concrete = []
     for tr in soup.select("table > tbody > tr"):
         if tr.find_parent(
             ["template", "form", "aside", "nav", "script", "noscript", "tr", "dialog"]
         ):
             continue
-        cells = [
-            td.get_text(strip=True)
+        safe_cells = [
+            td
             for td in tr.find_all("td", recursive=False)
             if not td.select_one(
                 "form, input, textarea, script, style, template, noscript, table, select, button"
             )
         ]
+        cells = [td.get_text(strip=True) for td in safe_cells]
         if cells:
+            concrete.append(safe_cells)
             rows.append((cells.count(marker), cells.count(control)))
+    if submitted and observation is not None and sum(v[0] for v in rows) == 1:
+        observation["projection"] = projection.extract(concrete, marker, submitted)
     return dict(
         rows=len(rows),
         matches=sum(v[0] for v in rows),
@@ -369,12 +418,20 @@ async def table_probe(explorer, step):
                 == "text/html"
             ):
                 item["cells"] = await asyncio.to_thread(
-                    cell_counts, response.content, step["marker"], record["control"]
+                    cell_counts,
+                    response.content,
+                    step["marker"],
+                    record["control"],
+                    step.get("submitted_fields"),
+                    item,
                 )
         record["state"] = table_state(record["observations"])
     except Exception as exc:
         record["error"] = type(exc).__name__
     finally:
+        if witness := step.get("submitted_fields"):
+            record["submitted"] = digest(witness)
+            record["fields"] = projection.classify(record, witness)
         record["chain"] = digest(
             [
                 action,
@@ -383,3 +440,5 @@ async def table_probe(explorer, step):
             ]
         )
         step["after"]["server_table"] = dict(slot=record["slot"], state=record["state"])
+        if "fields" in record:
+            step["after"]["server_table"]["fields"] = record["fields"]

@@ -118,6 +118,7 @@ def mandate(discovery, target, *, detailed=False):
         **({"session_entry": discovery["session_entry"]} if discovery.get("session_entry") else {}),
         **({"test_identities": discovery["test_identities"]} if detailed and discovery.get("test_identities") else {}),
         **({"reference_data": discovery["reference_data"]} if detailed and discovery.get("reference_data") else {}),
+        **({"field_recheck": 1} if detailed and discovery.get("reference_data") else {}),
         **({"role_recheck": 1} if detailed and
            (discovery.get("test_identities") or {}).get("mode") == "paired_read" else {}),
         "readback_version": 1,
@@ -507,7 +508,7 @@ class Explorer:
         # Old sealed policies must never silently acquire new tools.
         self.reader = None
         self.created_records, self.trail = {}, None
-        for version in ("role_recheck", "notice_version"):
+        for version in ("role_recheck", "notice_version", "field_recheck"):
             if version not in policy:
                 current.pop(version, None)
         if "record_version" not in policy:
@@ -735,7 +736,7 @@ class Explorer:
                 forms.extend(await related_records.discover(page, current_url, self.trail, self.tool.redact))
             if self.policy.get("reference_data"):
                 from . import prepared_forms
-                forms.extend(await prepared_forms.discover(page,self.policy["reference_data"],self.actor))
+                forms.extend(await prepared_forms.discover(page,self.policy["reference_data"],self.actor,fields=self.policy.get("field_recheck")==1))
             links=await blank_forms.linked_records(page,{k:v for k,v in self.markers.items() if not counts[k]})
             for key, values in links.items():
                 if values:
@@ -746,7 +747,7 @@ class Explorer:
             for form in forms:
                 if not form["path"].startswith(self.tool.policy.path_prefix):
                     continue
-                if any(all(o.get(k)==form[k] for k in ("kind","path","field")) for o in opts):
+                if any(all(o.get(k)==form[k] for k in ("kind","path","field")) and o.get("interval")==form.get("interval") for o in opts):
                     continue
                 opts.append(form)
             require(page.url==current_url,"页面已变化，重新观察")
@@ -911,7 +912,8 @@ class Explorer:
             if prepared:
                 from . import prepared_forms
                 require(kind == "create" and not act["extra"], "准备操作范围变化")
-                permit = await prepared_forms.fill(page, act, self.policy["reference_data"], self.actor, marker)
+                submitted = {} if self.policy.get("field_recheck")==1 else None
+                permit = await prepared_forms.fill(page, act, self.policy["reference_data"], self.actor, marker, receipt=submitted)
             else:
                 await page.locator(act["edit"]).fill(marker)
             for field in act["extra"]:
@@ -957,6 +959,8 @@ class Explorer:
                     require(200 <= result.status < 400, "表单未受理")
                     if act.get("source") in {"blank_form", "new_draft", "prepared_form"}:
                         r["form_proof"]=blank_forms.proof(act,self.actor,marker,result.status)
+                        if prepared and submitted:
+                            r["submitted_fields"]=submitted
             finally:
                 tool.allow_mutations = False
                 tool.form_guard = None
@@ -1246,6 +1250,13 @@ class Explorer:
                         "server_table.returned 表示服务器在两次独立请求的表格行中都返回了唯一标记且无对照标记。"
                         "这不等于页面显示，需另行检查 counts 和重新加载。不得把创建操作推断为其他操作已验证。"
                     )
+                    if self.policy.get("field_recheck")==1:
+                        prompt["instruction"]+=(
+                            "有 selection 的选项会核对提交时首个样本与另一不同样本，检查返回行是否对应所选字段。"
+                            "有 interval 的选项额外填入给定分钟数，要求界面自动计算的结束时间吻合后才可提交。"
+                            "按目标选择是否需要时长。server_table.fields=matched 仅表示两次返回的同一标记行字段匹配。"
+                            "difference 是字段差异，unstable 是两次读回不一致，unverified 为证据不足。"
+                        )
                 j.setdefault("instructions",prompt["instruction"])
             row = {
                 "actor": self.actor,

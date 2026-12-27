@@ -3000,6 +3000,77 @@ def review_related_records(policy, step, prior):
         check("record_read" not in step and "record_read" not in view, "未执行的步骤出现读回结果")
 
 
+def review_submitted_fields(policy, step, trace):
+    act = step["action"]
+    rows = trace["observations"]
+    if "selection" not in act:
+        check("interval" not in act and "submitted_fields" not in step
+              and "submitted" not in trace and "fields" not in trace and
+              all("projection" not in row for row in rows), "未授权的字段读回")
+        return {}
+    submitted = step["submitted_fields"]
+    refs = [v["field"] for v in act["required"]]
+    data = submitted["fields"]
+    def hashed(v):
+        return type(v) is str and re.fullmatch(r"[0-9a-f]{64}", v)
+    check(type(policy.get("field_recheck")) is int and policy["field_recheck"] == 1
+          and type(data) is list and trace["submitted"] == digest(submitted) and refs
+          and [r["field"] for r in data] == refs and act["selection"] == digest(data)
+          and len(set(refs)) == len(refs) and all(v["available"] >= 2 for v in act["required"])
+          and all(set(r) == {"field","value","other"} and hashed(r["value"])
+                  and hashed(r["other"]) and r["value"] != r["other"] for r in data),
+          "缺少所选样本与独立对照")
+    expected = {"fields":[{"field":r["field"],"value":r["value"]} for r in data]}
+    if "interval" in act:
+        stamp = submitted["clock"]
+        check(set(submitted) == {"fields","clock"} and set(stamp) == {"start","minutes","end"}
+              and all(type(v) is int for v in stamp.values())
+              and 0 <= stamp["start"] < stamp["end"] < 1440
+              and stamp["end"] - stamp["start"] == stamp["minutes"] == act["interval"]["minutes"] == 17,
+              "时长、起始时间与结束时间不一致")
+        expected["minutes"] = stamp["minutes"]
+    else:
+        check(set(submitted) == {"fields"}, "未授权的时长")
+    responses=[]
+    for event in rows:
+        fields = event.get("projection")
+        if fields is None:
+            continue
+        check("cells" in event and event["cells"]["matches"] == 1 and set(fields) == set(expected)
+              and [r["field"] for r in fields["fields"]] == refs
+              and all(set(r)=={"field","value"} and hashed(r["value"]) for r in fields["fields"])
+              and ("minutes" not in fields or (type(fields["minutes"]) is int and 0<=fields["minutes"]<6000)),
+              "字段缺少唯一对应行或格式无效")
+        responses.append(fields)
+    result = "unverified"
+    if trace["state"] == "returned" and len(responses)==2:
+        result = ("unstable" if responses[0]!=responses[1] else
+                  "matched" if responses[0]==expected else "difference")
+    check(trace["fields"] == result, "字段复读结论不一致")
+    return {"fields":result}
+
+
+def review_field_option(policy, choice):
+    if "selection" not in choice:
+        check("interval" not in choice, "仅有时长，无对照记录")
+        return set()
+    check(type(policy.get("field_recheck")) is int and policy["field_recheck"]==1
+          and re.fullmatch("[a-f0-9]{64}",choice["selection"])
+          and all(v["available"]>=2 for v in choice["required"]), "缺少对照样本")
+    if "interval" not in choice:
+        return {"selection"}
+    span=choice["interval"]
+    check(set(span)=={"start","field","end","minutes"} and type(span["minutes"]) is int
+          and span["minutes"]==17 and all(re.fullmatch(
+              r"(?i)(?:[a-z_][a-z_0-9-]*\[)?(?:"+pattern+r")\]?",span[k])
+              and ("[" in span[k]) == span[k].endswith("]") for k,pattern in (
+              ("field",r"elapsed|duration|time_spent"),
+              ("start",r"(?:begin|start|from)[_-]?time|time[_-]?(?:begin|start|from)"),
+              ("end",r"(?:stop|end|finish|to)[_-]?time|time[_-]?(?:stop|end|finish|to)"))),
+          "时长预设或联动控件未授权")
+    return {"selection","interval"}
+
+
 def review_server_table(policy,step,known):
     trace=step["table_probe"]
     action=step["action"]
@@ -3012,7 +3083,8 @@ def review_server_table(policy,step,known):
           and trace["marker_sha256"]==digest(step["marker"])
           and re.fullmatch("qa-[a-f0-9]{16}",control)
           and control!=step["marker"] and control not in known.values()
-          and view["server_table"]==dict(slot=trace["slot"],state=trace["state"])
+          and view["server_table"]==dict(slot=trace["slot"],state=trace["state"],
+                  **review_submitted_fields(policy,step,trace))
           and trace["chain"]==digest([action,step["form_proof"],{k:v for k,v in trace.items() if k!="chain"}]),
           "表格取证的请求入口、身份或标记不符")
     check(type(records) is list and len(records)<=2,"服务器取证请求次数不符")
@@ -3066,7 +3138,7 @@ def review_form_options(policy, step, known):
             ref=policy["reference_data"]
             form=ref["form"]
             check(enabled and set(choice)=={"kind","method","encoding","source","shape","label","path","required",
-                   "slot","field","preparation"} and choice["preparation"]==ref["evidence"]
+                   "slot","field","preparation"} | review_field_option(policy,choice) and choice["preparation"]==ref["evidence"]
                    and not before.get("identity_prompt") and form["actor"]==step["actor"]==before["actor"]=="member"
                    and choice["path"]==form["path"]==before["path"] and choice["kind"]=="create"
                    and choice["method"]=="post" and choice["encoding"]=="application/x-www-form-urlencoded"
@@ -3103,6 +3175,9 @@ def review_form_options(policy, step, known):
                   "检索入口或对象无效")
     act=step.get("action") or {}
     typ=act.get("source")
+    if "submitted_fields" in step:
+        check(typ=="prepared_form" and "selection" in act and "form_proof" in step,
+              "未提交的表单出现字段证明")
     if "form_proof" in step or (typ in ("blank_form","new_draft","prepared_form") and step["status"]=="executed"):
         check(enabled and typ in ("blank_form","new_draft","prepared_form") and act in step["choices"]
               and type(step["http"]) is int and 200<=step["http"]<400
@@ -7431,6 +7506,17 @@ def review(path, source=None):
         references.extend({"basis":item["refs"]} for item in row["options"])
     for index,item in enumerate(s.get("transfer_results",[]),1):
         scoped_observations["transfer_"+str(index)]=item["state"]
+        if item.get("read_claim"):
+            scoped_observations["member_read_"+str(index)]=item["read_claim"]["status"]
+    for ix,row in enumerate((s.get("pilot") or {}).get("role_contrasts",[]),1):
+        scoped_observations[f"role_recheck_{ix}"]=row["state"]
+    for ix,row in enumerate((s.get("pilot") or {}).get("steps",[]),1):
+        if row.get("table_probe"):
+            scoped_observations[f"server_table_{ix}"]=row["table_probe"]["state"]
+            if row["table_probe"].get("fields"):
+                scoped_observations[f"record_fields_{ix}"]=row["table_probe"]["fields"]
+    for ix,row in enumerate((s.get("pairs_result") or {}).get("trials",[]),1):
+        scoped_observations[f"detail_pair_{ix}"]=row["state"]
     for ix,flow in enumerate((s.get("scenario_execution") or {}).get("flows",[]),1):
         for n,step in enumerate(flow["rounds"],1):
             if "operation" in step:
