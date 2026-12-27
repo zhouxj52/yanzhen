@@ -4356,6 +4356,63 @@ def preference_receipt(env,row,action):
           "默认偏好单次提交、应用重入或独立身份对照不完整")
 
 
+
+def verify_php_platform(row,root):
+    t=row["platform_trial"]
+    series=row["series"]
+    packages=t["packages"]
+    optional=t["optional"]
+    check(series in ("83","84","85") and t["series"]==series and t["protocol"]==1
+          and t["libc"]=="glibc" and t["distribution"]=="debian"
+          and t["provider"]=="php:8."+series[1]+"-cli-bookworm"
+          and row["plugins"] is row["scripts"] is False and row["stack"]=="php"
+          and t["inputs"].keys()=={"Dockerfile"} and row["inputs"].keys()=={"composer.json","composer.lock"}
+          and packages==sorted(set(packages)) and all(re.fullmatch("[a-z0-9_]+",x) for x in packages)
+          and optional==sorted(set(optional)) and set(optional)<=set(packages)
+          and set(optional)<=set("ldap soap sockets calendar ftp gettext gmp imap pcntl shmop sysvmsg sysvsem sysvshm tidy xsl".split()),
+          "PHP 工具链声明不一致")
+    verify_attested_paths(t["inputs"],root)
+    verify_attested_paths(row["inputs"],root)
+    stage=t["stage"]
+    version="8."+series[1]
+    check((re.fullmatch(r"(?:debian|ubuntu):[a-z0-9._-]+",stage) and packages) or
+          re.fullmatch("php:"+re.escape(version)+r"(?:\.\d+)?(?:-(?:cli|fpm|apache))?-(?:bookworm|trixie|bullseye)",stage),
+          "未证明部署镜像使用兼容的 PHP 系列")
+    if root is not None:
+        src=(Path(root)/"Dockerfile").read_text(errors="replace")
+        manifest=json.loads((Path(root)/"composer.json").read_bytes())
+        lines=[x.strip() for x in src.splitlines() if x.strip() and not x.strip().startswith("#")]
+        stages=[x for x in lines if re.match(r"(?i)^FROM\s+",x)]
+        check(len(stages)==1 and stages[0].split()[1].split("@")[0]==stage,"部署阶段不唯一或基础镜像不符")
+        if "ARG PHP_VERSION="+version in lines:
+            lines=[x.replace('${PHP_VERSION}',version) for x in lines]
+        rows=re.sub(r"\\[ \t]*\n"," ","\n".join(lines)).splitlines()
+        seen=set()
+        for line in rows:
+            if not re.match(r"(?i)^RUN\s",line):continue
+            for part in re.split(r"(?:&&|;|\|\|)",re.sub(r"(?i)^RUN\s+","",line)):
+                step=part.partition("#")[0].strip()
+                if not re.fullmatch(r"apt(?:-get)?(?:\s+-[A-Za-z-]+)*\s+install\s+[^|<>\x60]+",step):continue
+                for item in step.split():
+                    m=re.fullmatch(r"php(8\.\d+)-([a-z0-9_]+)",item.strip('"'))
+                    if m:
+                        check(m[1]==version,"PHP 版本冲突")
+                        seen.add(m[2])
+        suggest=manifest.get("suggest")
+        enabled=set("ldap soap sockets calendar ftp gettext gmp imap pcntl shmop sysvmsg sysvsem sysvshm tidy xsl".split())
+        check(sorted(seen)==packages and optional==sorted(x for x in seen & enabled
+              if isinstance(suggest,dict) and "ext-"+x in suggest),"运行时可选扩展与部署文件不符")
+    if t["state"]=="ready":
+        check(all(re.fullmatch("sha256:[a-f0-9]{64}",x) for x in (row["base"],t["php"],t["image"]))
+              and row["interpreter"]==t["image"] and re.fullmatch("[a-f0-9]{64}",t["recipe"])
+              and t["manifest"]==digest([row["base"],t["php"],t["recipe"]])
+              and not row.get("native_packages") and set(optional)<=set("ldap soap sockets gmp pcntl xsl".split()),
+              "PHP 工具链输入或产物不一致")
+    else:
+        check(t["state"]=="unavailable" and t["reason"] and "interpreter" not in row and "image" not in t,
+              "工具链回退状态不实")
+
+
 def verify_materials(env, project, root=None):
     records=env.get("dependencies",[])
     def good(value):
@@ -4391,6 +4448,8 @@ def verify_materials(env, project, root=None):
                       "原生数据库工具版本与镜像不符")
             else:
                 check(row.get("reason") and not row.get("image"),"未就绪工具不能绑定执行镜像")
+        if kind=="composer-lock" and ("platform_trial" in row or "interpreter" in row):
+            verify_php_platform(row,root)
         if kind=="composer-lock" and "inactive_plugins" in row:
             check(row["plugins"] is row["scripts"] is False and row["plugin_behavior"]=="unverified"
                   and row["inactive_plugins"] and sorted(set(row["inactive_plugins"]))==row["inactive_plugins"],
@@ -4398,7 +4457,7 @@ def verify_materials(env, project, root=None):
         if kind=="oci-bridge":
             check(row["protocol"]==1 and row["state"] in ("confirmed","blocked")
                   and row["registry"]=="mirror.gcr.io/library" and row["network"]=="public"
-                  and re.fullmatch(r"(?:python|golang|node|composer|redis|postgres|mariadb|mysql|nginx):[0-9A-Za-z][0-9A-Za-z_.-]{0,126}",row["requested"])
+                  and re.fullmatch(r"(?:python|golang|node|composer|php|redis|postgres|mariadb|mysql|nginx):[0-9A-Za-z][0-9A-Za-z_.-]{0,126}",row["requested"])
                   and integer(row["duration_ms"]), "基础镜像来源无效")
             if row["state"]=="blocked":
                 check(row.get("error") and not row.get("image"),"基础镜像失败记录不完整")

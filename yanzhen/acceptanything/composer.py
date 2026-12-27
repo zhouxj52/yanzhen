@@ -465,7 +465,16 @@ def replay(root, record, *, runtime=None, framework=False, development=False):
             locked_php=profile["php"], runtime_check="check-platform-reqs --no-dev"
         )
     base, tag = obtain("composer:2", ["mirror.gcr.io/library/composer:2"])
+    from . import php_platform
+
+    event["base"] = base
+    platform = php_platform.contract(root, series)
+    required = development_extensions(root) if development else {}
+    toolchain = php_platform.glibc(root, platform, event, required, tag)
     spec = (ROOT / "scripts" / "fusion-runner" / "Dockerfile.composer").read_text()
+    if toolchain:
+        base, tag = toolchain
+        spec = 'ARG BASE=composer:2\nFROM $BASE\n'
     recipe = (
         spec
         + "\nCOPY --chown=65534:65534 composer.json composer.lock /deps/\nWORKDIR /deps\nENV COMPOSER_CACHE_DIR=/opt/replay\n"
@@ -478,11 +487,12 @@ RUN --network=none php /usr/bin/composer --no-plugins --no-scripts install --no-
         require(runtime is None and vendor == "vendor", "依赖安装方式不匹配")
         recipe = recipe.replace('"php$SERIES-exif"', '"php$SERIES-exif" "php$SERIES-xsl"')
         if development:
-            # The base interpreter contains ICU data for English only. Resolve
-            # extensions from locked requirements and CI, not suggestions.
+            # Reconstruct the supported package set from locked requirements,
+            # CI and optional dependencies corroborated by the deployment.
             recipe = recipe.replace(" --no-dev", "")
             extra=["icu-data-full"]
-            required=development_extensions(root)
+            corroborated = php_platform.supplement(root, platform, NATIVE_EXTENSIONS)
+            extra.extend("php$SERIES-" + name for name in corroborated if name != "xsl")
             if required:
                 extra.extend("php$SERIES-"+name[4:] for name in required if name!="ext-xsl")
                 event["declared_extensions"]=required
@@ -498,11 +508,15 @@ RUN --network=none php /usr/bin/composer --no-plugins --no-scripts install --no-
                                                 sha256=hashlib.sha256(yml.read_bytes()).hexdigest()))
             extra=sorted(set(extra))
             recipe=recipe.replace('"php$SERIES-exif"', '"php$SERIES-exif" '+" ".join('"'+v+'"' for v in extra))
-            event.update(native_packages=extra,ci_extensions=sources)
+            event.update(ci_extensions=sources)
+            if not toolchain:
+                event["native_packages"] = extra
             event["runtime_check"] = "check-platform-reqs"
         event["framework"] = ("laravel" if "laravel/framework" in packages
                               else "symfony" if "symfony/runtime" in packages else "composer")
-    event.update(base=base, recipe=hashlib.sha256(recipe.encode()).hexdigest())
+    event["recipe"] = hashlib.sha256(recipe.encode()).hexdigest()
+    if toolchain:
+        event["interpreter"] = base
     with tempfile.TemporaryDirectory() as directory:
         dst = Path(directory)
         (dst / "cache").mkdir()
@@ -545,6 +559,7 @@ RUN --network=none php /usr/bin/composer --no-plugins --no-scripts install --no-
                     reason = diagnostic(raw)
                 event["reason"] = reason
                 raise ValueError("Composer 隔离安装失败 " + reason)
+            require(local(tag) == base, "构建过程中 PHP 工具链镜像已变化")
             ident = local(image_tag)
         require(ident, "Composer 依赖镜像不可用")
         event.update(image=ident, state="installed", image_tag=image_tag)

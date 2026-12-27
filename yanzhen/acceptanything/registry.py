@@ -24,7 +24,7 @@ from .formats import require
 
 LOG = ContextVar("registry_log", default=None)
 LIBRARY = re.compile(
-    r"(?:python|golang|node|composer|redis|postgres|mariadb|mysql|nginx):[0-9A-Za-z][0-9A-Za-z_.-]{0,126}"
+    r"(?:python|golang|node|composer|php|redis|postgres|mariadb|mysql|nginx):[0-9A-Za-z][0-9A-Za-z_.-]{0,126}"
 )
 DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
 PREFIX = "mirror.gcr.io/library/"

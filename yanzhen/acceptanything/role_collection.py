@@ -54,7 +54,7 @@ INSTRUCTION = (
 )
 
 
-class Scenario(Strict):
+class MemberScenario(Strict):
     choice: int = Field(strict=True, ge=0)
     domain: int = Field(strict=True, ge=0)
     roles: int = Field(strict=True, ge=0)
@@ -382,7 +382,7 @@ async def plan(job, save):
         )
         model.max_calls += 1
         save()
-        design = await model.complete("role_collection_plan", msg, Scenario)
+        design = await model.complete("role_collection_plan", msg, MemberScenario)
         reply = design.model_dump()
         require(
             design.choice <= len(options)
