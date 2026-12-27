@@ -586,6 +586,30 @@ def verify_drafts(s, d):
                 and not any(items[k].get("conflict") for k in b["sources"]),
                 "草案输入材料有变化",
             )
+            call_row=calls[call-1]
+            proof=call_row.get("underlying_call") or {}
+            if "outline_prompt" in d or "input_digest" in b or "input_digest" in call_row or "input_digest" in proof:
+                recipe=d["outline_prompt"]
+                check(type(recipe["version"]) is int and recipe["version"]==1 and recipe["instruction"]
+                      and type(b["correction"]) is list and not (b["attempt"]==1 and b["correction"]),
+                      "草案设计提示版本或重试提示无效")
+                texts={i:dict(id=k,version=items[k]["version"],path=items[k].get("path","@requirements"),
+                              line=items[k]["line"],text=items[k]["text"]) for i,k in enumerate(b["sources"],1)}
+                positions={row["id"]:i for i,row in texts.items()}
+                notes=[]
+                for claim in d.get("semantics",[]):
+                    number=positions.get(claim.get("item"))
+                    if (number and claim.get("quote") and claim["quote"] in texts[number]["text"]
+                       and claim.get("action") and claim.get("effect")):
+                        notes.append(dict(source=number,**{k:claim[k] for k in
+                            ("role","entity","condition","action","effect","polarity","counterexample") if k in claim}))
+                payload=dict(instruction=recipe["instruction"],passages=texts,correction=b["correction"],hypotheses=notes)
+                check(digest(payload)==b["input_digest"] and
+                      ("input_digest" not in call_row or call_row["input_digest"]==b["input_digest"])
+                      and ("input_digest" not in proof or proof["input_digest"]==b["input_digest"])
+                      and (proof.get("profile")!="codex-stdio-text/1" or
+                           call_row["input_digest"]==proof["input_digest"]==b["input_digest"]),
+                      "草案语义假设、引用材料与设计请求不一致")
             if b["attempt"] == 1:
                 check(not seen.intersection(b["sources"]), "草案重复提交")
                 seen.update(b["sources"])
