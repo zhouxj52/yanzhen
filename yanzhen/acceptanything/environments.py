@@ -433,7 +433,7 @@ def declared_asset_build(root):
     return "build"
 
 
-def stage_static(sb):
+def stage_static(sb, *, app=None, settings=None):
     """Transfer only new browser assets from an offline build to the ephemeral service.
     No checkout, manifest, application source or original static file is overwritten.
     """
@@ -448,6 +448,11 @@ def stage_static(sb):
         if image and (root/"package.json").is_file():
             from .assets import vite_destination, frontend_assets
             try:
+                if app and settings:
+                    from .web_delivery import declared
+                    if delivery := declared(sb.root, rel, app, settings):
+                        frontend_assets(sb,rel,image,delivery=delivery)
+                        continue
                 if endpoint := vite_destination(sb.root,rel):
                     frontend_assets(sb,rel,image,vite=endpoint)
                     continue
@@ -573,8 +578,9 @@ def serve_django(sb, app):
         and runners["pytest"] == local("yanzhen-python-runner:1")
     ):
         runners["pytest"] = None
-    stage_static(sb)
     module = (None, settings_module(app))
+    settings = app.joinpath(*module[1].split(".")).with_suffix(".py") if module[1] else None
+    stage_static(sb, app=app, settings=settings)
     require(module[1], "无法绑定静态 Django 设置模块")
     rel = app.relative_to(sb.root).as_posix()
     require(re.fullmatch(r"[\w./-]+", rel), "管理命令路径不合法")

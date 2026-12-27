@@ -199,7 +199,7 @@ def dependency_files(root, kind):
     return package, files
 
 
-def deps(root, kind, record, *, public=False, npm=None, snapshot=None):
+def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenance=None):
     key, files = dependency_files(root, kind)
     runtime = None
     if kind == "go":
@@ -334,6 +334,16 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None):
             key += b"offline-node-gyp-v1" + files["package.json"]
     tag = "yz-deps:" + kind + "-" + hashlib.sha256(key).hexdigest()[:12]
     image = local(tag)
+    recovery = None
+    if not image and kind=="js" and provenance:
+        from . import npm_time
+        when=npm_time.window(files,provenance,flags)
+        if when:
+            recovery=dict(record=record,when=when,files=files,key=key,provenance=provenance,run=call,lookup=local,
+                          directory_hint=root.relative_to(snapshot).as_posix() if snapshot else None)
+            cached=npm_time.restore(**recovery)
+            if cached:
+                return cached
     if not image:
         with tempfile.TemporaryDirectory() as tmp:
             for name, data in files.items():
@@ -405,14 +415,12 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None):
                 )
             if flags:
                 recipe = recipe.replace("npm ci ", "npm ci " + " ".join(flags) + " ")
+            ci_recipe=recipe
             if addons:
                 recipe = recipe.replace(
                     "USER 65534:65534",
                     "RUN apk add --no-cache python3 make g++ && chown -R 65534:65534 /deps\nUSER 65534:65534\nENV HOME=/tmp npm_config_nodedir=/usr/local\nRUN --network=none npm rebuild --offline --build-from-source "
                     + " ".join(addons),
-                )
-                record.append(
-                    dict(stack="js", source="offline-native", packages=addons)
                 )
             if "yarn.lock" in files:
                 classic_yarn.mirror(Path(tmp), files["yarn.lock"])
@@ -437,7 +445,7 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None):
                 platform = ["--platform=linux/" + arch]
             build = subprocess.run(
                 ["docker", "build", *platform, "--pull=false", "-t", tag, tmp],
-                timeout=900 if "pnpm-workspace.yaml" in files else 400,
+                timeout=1500 if kind=="js" and any(x.endswith(".lock") or x.endswith("-lock.json") or x.endswith("-lock.yaml") for x in files) else 400,
                 capture_output=True,
                 check=False,
             )
@@ -461,6 +469,8 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None):
                         diagnostic_sha256=hashlib.sha256(build.stderr).hexdigest(),
                     )
                 )
+                if recovery and npm_time.drift(logs):
+                    return npm_time.restore(**recovery,build=(tmp,ci_recipe,platform))
                 from .restoration import locked_source, offline_build
 
                 archive = locked_source(root, reason) if kind == "py" else None
@@ -469,6 +479,8 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None):
                 (Path(tmp) / "Dockerfile").write_text(offline_build(recipe, archive))
                 record.append(dict(stack=kind, source="offline-wheel", archive=archive))
                 call("build", *platform, "--pull=false", "-t", tag, tmp, timeout=400)
+            if addons:
+                record.append(dict(stack="js",source="offline-native",packages=addons))
             image = local(tag)
             require(image, "依赖准备失败")
         origin = "built"
@@ -952,6 +964,7 @@ class Sandbox:
         from . import bun
 
         workspace_cache = {}
+        node_images = self.node_images = {}
         for runner, rel in self.project.get("workdirs", {}).items():
             if runner.startswith("npm-build") and bun.is_bun(self.root / rel):
                 bun.prepare(self, runner, rel)
@@ -1014,14 +1027,8 @@ class Sandbox:
                 )
                 or runner in {"mocha", "jest", "vitest", "tap"}
             ):
-                if (
-                    (suite or runner in {"mocha", "jest", "vitest", "tap"})
-                    and "npm-build" in self.project["runners"]
-                    and (self.root / "package-lock.json").is_file()
-                ):
-                    self.project["runners"][runner] = self.project["runners"][
-                        "npm-build"
-                    ]
+                if rel in node_images:
+                    self.project["runners"][runner] = node_images[rel]
                     continue
                 try:
                     self.project["runners"][runner] = deps(
@@ -1029,7 +1036,8 @@ class Sandbox:
                         "js",
                         self.info["dependencies"],
                         npm=inputs.get("npm", {}).get(rel),
-                        **({"snapshot": self.root} if (self.root / rel / "yarn.lock").is_file() else {}),
+                        provenance=self.project.get("provenance"),
+                        snapshot=self.root,
                     )
                 except (
                     ValueError,
@@ -1038,11 +1046,13 @@ class Sandbox:
                     TypeError,
                     KeyError,
                     OSError,
+                    subprocess.TimeoutExpired,
                 ) as exc:
                     self.issues.append(
                         rel + " 前端构建依赖未就绪 " + type(exc).__name__
                     )
                     self.project["runners"][runner] = None
+                node_images[rel]=self.project["runners"][runner]
         from .environments import django_root, serve_django, php_entry
 
         django = django_root(self.root)
@@ -1103,14 +1113,21 @@ class Sandbox:
         from .assets import member
         inputs = self.project["provenance"].get("inputs", {})
         images = {}
+        node_images = getattr(self, "node_images", {})
 
         def image(path, kind):
+            location=path.relative_to(self.root).as_posix()
+            if kind=="js" and location in node_images:
+                require(node_images[location],"前端依赖未就绪")
+                return node_images[location]
             if (path, kind) not in images:
                 images[path, kind] = deps(
                     path,
                     kind,
                     self.info["dependencies"],
                     public=self.project.get("provenance", {}).get("anonymous") is True,
+                    provenance=self.project.get("provenance"),
+                    snapshot=self.root,
                     npm=inputs.get("npm", {}).get(
                         path.relative_to(self.root).as_posix()
                     ),

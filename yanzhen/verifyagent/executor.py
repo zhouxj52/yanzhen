@@ -168,6 +168,9 @@ class ToolExecutor:
                             )
                     ):
                         raise PolicyError("表单写入偏离已冻结目标或重复提交")
+                    validator = getattr(self, "form_payload_guard", None)
+                    if validator is not None and not validator(request):
+                        raise PolicyError("实际提交字段与授权不一致")
                     self.form_sent=True
                     self.submission=request
                 await route.continue_()

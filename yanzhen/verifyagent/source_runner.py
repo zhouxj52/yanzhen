@@ -13,9 +13,36 @@ import uuid
 IMAGE = "yanzhen-python-runner:1"
 
 
-def docker(*args, timeout=25, capture=False, check=True):
+def _watch(args, progress, idle, capture):
+    """Measure idle time instead of the total size or duration of the build."""
+    import tempfile
+    import time
+    with tempfile.TemporaryFile() as stream, subprocess.Popen(
+            ["docker", *args], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdout=stream) as proc:
+        try:
+            last = time.monotonic()
+            while True:
+                try:
+                    proc.wait(timeout=min(idle, 20))
+                    break
+                except subprocess.TimeoutExpired:
+                    if progress(stream):
+                        last = time.monotonic()
+                    elif getattr(progress,"idle_seconds",lambda elapsed:elapsed)(time.monotonic()-last)>=idle:
+                        raise
+            stream.seek(0)
+            data = getattr(progress,"read_output",lambda f:f.read())(stream) if capture else None
+            return subprocess.CompletedProcess(["docker", args[0]], proc.returncode, stdout=data)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+def docker(*args, timeout=25, capture=False, check=True, progress=None):
     try:
-        result = subprocess.run(
+        result = _watch(args, progress, timeout, capture) if progress else subprocess.run(
             ["docker", *args], timeout=timeout, check=False, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE if capture else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
@@ -85,7 +112,7 @@ def removable_container():
 
 
 @contextmanager
-def workspace(source, image, *, compile_tools=False, pytest_events=None, go_compile=False, node_compile=False, long_tests=False, large_build=False, private_network=None):
+def workspace(source, image, *, compile_tools=False, pytest_events=None, go_compile=False, node_compile=False, long_tests=False, large_build=False, private_network=None, build_cache=None, watch_build=False):
     with removable_container() as name:
         limits = LIMITS
         if compile_tools:
@@ -114,6 +141,16 @@ def workspace(source, image, *, compile_tools=False, pytest_events=None, go_comp
             limits = ["--pids-limit=256" if arg.startswith("--pids-limit=") else
                       arg.replace("/tmp:rw,nosuid", "/tmp:rw,exec,nosuid") for arg in limits]
             extras = ["--mount", f"type=bind,source={pytest_events.resolve()},target=/runner/yz_subtests.py,readonly"]
+        if build_cache is not None:
+            import tempfile
+            from pathlib import Path
+            if (not node_compile or private_network is not None or not compile_tools or pytest_events
+                    or not re.fullmatch(r"yz-build-[a-zA-Z0-9_-]+", build_cache.name)
+                    or build_cache.is_symlink() or not build_cache.is_dir()
+                    or build_cache.resolve().parent != Path(tempfile.gettempdir()).resolve()
+                    or "," in str(build_cache.resolve()) or any(p.is_symlink() for p in build_cache.rglob("*"))):
+                raise ValueError("离线构建资源仅可在单独的构建容器内挂载")
+            extras.extend(["--mount", f"type=bind,source={build_cache.resolve()},target=/yz-build-cache,readonly"])
         network = "--network=none"
         if private_network is not None:
             if not re.fullmatch("[a-f0-9]{64}", private_network) or docker(
@@ -122,7 +159,7 @@ def workspace(source, image, *, compile_tools=False, pytest_events=None, go_comp
                 raise ValueError("自测仅允许内部专用网络")
             network = "--network=" + private_network
         # An idle runner expires on its own, including after an abrupt host exit.
-        if long_tests and (pytest_events or go_compile):
+        if long_tests and (pytest_events or go_compile or (watch_build and node_compile)):
             lifetime = ["/bin/sh", image, "-c",
                 'last=0; migrated=0; idle=0; while test "$idle" -lt 900; do sleep 15; '
                 'n=$(test -f /tmp/yz-progress && test ! -L /tmp/yz-progress && head -c 20 /tmp/yz-progress); '

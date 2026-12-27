@@ -390,6 +390,11 @@ def seal(directory, state):
             files=files,
         )
         z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-    final.with_suffix(".tmp").replace(final)
-    read_archive(final)
-    return sha(final.read_bytes())
+    temporary = final.with_suffix(".tmp")
+    read_archive(temporary)
+    checksum = sha(temporary.read_bytes())
+    if state.get("workflow_id"):
+        store.write_json(directory / "seal-intent.json",
+                         dict(id=state["id"], sha256=checksum, workflow=state["workflow_id"]))
+    temporary.replace(final)
+    return checksum

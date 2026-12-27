@@ -196,3 +196,47 @@ def test_contradictory_or_ambiguous_evidence_cannot_support_a_contrast():
         copy = deepcopy(row)
         copy["events"][1].update(delta)
         assert follow.comparison_state(copy) == expected
+
+
+def test_real_hash_change_is_a_local_observation_never_a_new_request(monkeypatch):
+    from test_pilot import Decisions, site
+    orig = pilot.mandate
+    context = {}
+    def revised(discovery, target, **kw):
+        policy=orig(discovery, target, detailed=True)
+        context.update(policy=policy, discovery=discovery)
+        return policy
+    monkeypatch.setattr(pilot,"mandate",revised)
+    class Trace(Decisions):
+        async def complete(self,task,data,schema):
+            ans=await super().complete(task,data,pilot.PilotMove)
+            return schema(**ans.model_dump(),state="continue" if ans.choice else "no_progress",
+                alternatives=[],evidence="已观察到界面",next_requirement="需要新的独立依据")
+    model=Trace([("reveal","")])
+    j,_=asyncio.run(site(model,tabs=True))
+    r=j["steps"][0]
+    assert r["status"]=="executed" and r["after"]["view_id"]==1
+    assert j["steps"][1]["before"]["view_id"]==1
+    assert 'private_cookie' not in str(j)
+    check=runpy.run_path("skills/yanzhen-acceptance-review/scripts/review_fusion.py")["verify_pilot_inputs"]
+    check(j=j,**context)
+    r["after"]["view_id"]=0
+    with pytest.raises(ValueError):check(j=j,**context)
+
+
+def test_observer_does_not_expand_target_permission(monkeypatch):
+    from yanzhen.verifyagent.security import TargetPolicy,PolicyError
+    from yanzhen.verifyagent.projects import MANAGED_ORIGINS
+    from yanzhen.verifyagent.schema import Target
+    origin="http://127.0.0.1:23099"
+    MANAGED_ORIGINS.add(origin)
+    try:
+        policy=TargetPolicy(Target(name="临时测试",base_url=origin+"/app/",authorized=True,environment="test"))
+        assert pilot.in_scope_page(policy,origin+"/app/view#route")==origin+"/app/view"
+        with pytest.raises(PolicyError):
+            policy.validate(origin+"/app/view#secret")
+        for bad in (origin+"/other#tab","https://example.net/app/#tab",origin+"/app/%2e%2e/q#x"):
+            with pytest.raises(PolicyError):
+                pilot.in_scope_page(policy,bad)
+    finally:
+        MANAGED_ORIGINS.discard(origin)

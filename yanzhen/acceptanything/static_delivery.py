@@ -48,6 +48,25 @@ def collect(root, build, prefix, dest):
         and re.fullmatch(r"/(?:[a-zA-Z0-9_-]+/)*(?:static|assets)/", prefix),
         "未找到唯一的静态 URL 前缀",
     )
+    if item := build.get("delivery"):
+        require(item["prefix"]==prefix and item["destination"]==build["output"] and
+                re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*",build["output"]) and
+                "static" not in build["output"].split("/"),"交付目录未绑定")
+        nested = Path(build["output"])/"static"
+        index = Path(build["output"])/"index.html"
+        (entry,)=[r for r in build["files"] if r["path"]==index.as_posix()]
+        body=(root/index).read_bytes()
+        require(not (root/index).is_symlink() and entry["sha256"]==sha256(body).hexdigest()
+                and len(body)==entry["size"],"交付模板不匹配")
+        static=[v for v in build["files"] if v["path"].startswith(nested.as_posix()+"/")]
+        require(len(static)+1==len(build["files"]),"交付范围异常")
+        links=collect_assets(root,static,nested,(),prefix,dest)
+        scripts={s["src"] for s in BeautifulSoup(body,"html.parser").select("script[src]")
+                 if s["src"].startswith(prefix)}
+        require(scripts and scripts<={x["url"] for x in links},"入口页引用的资源未交付")
+        for row in links:
+            row["entry"]=row["url"] in scripts
+        return links
     relative = Path(build["output"])
     require(
         relative.as_posix() == build["vite"]["destination"]
@@ -57,9 +76,13 @@ def collect(root, build, prefix, dest):
         "构建产物目录无效",
     )
     inside = relative.parts[relative.parts.index("static") + 1 :]
+    return collect_assets(root,build["files"],relative,inside,prefix,dest,vite=True)
+
+
+def collect_assets(root, files, relative, inside, prefix, dest, *, vite=False):
     mappings = []
     entrypoints = set()
-    for f in build["files"]:
+    for f in files:
         name = f["path"]
         key = Path(name).relative_to(relative)
         require(
@@ -78,7 +101,7 @@ def collect(root, build, prefix, dest):
             sha256(content).hexdigest() == f["sha256"] and len(content) == f["size"],
             "静态文件与构建记录不一致",
         )
-        if key.as_posix() == ".vite/manifest.json":
+        if vite and key.as_posix() == ".vite/manifest.json":
             index = json.loads(content)
             entrypoints.update(
                 i["file"] for i in index.values() if i.get("isEntry") is True
@@ -230,13 +253,23 @@ def stage(sb, settings, project=None):
     builds = [
         b
         for b in sb.info.get("static_builds", [])
-        if b.get("state") == "ready" and b.get("vite")
+        if b.get("state") == "ready" and (b.get("vite") or b.get("delivery"))
     ]
     if not builds:
         return
     sb.delivery_root = None
     dest = Path(tempfile.mkdtemp(dir=sb.root.parent, prefix="web-"))
     try:
+        templates=[b for b in builds if b.get("delivery")]
+        if templates:
+            from .web_delivery import declared
+            require(len(templates)==1, "模板交付路径不唯一")
+            build=templates[0]
+            delivery=build["delivery"]
+            require(project and declared(sb.root,build["workdir"],project,settings)==delivery,
+                    "无法复核前后端交付路径")
+            settings=sb.root/delivery["settings"]
+            prefix=static_prefix(settings)
         files = [item for b in builds for item in collect(sb.root, b, prefix, dest)]
         files.extend(
             app_assets(
@@ -311,6 +344,10 @@ def verify(sb):
             receipt.update(
                 page=landing, document_sha256=sha256(result.content).hexdigest()
             )
+            for build in sb.info.get("static_builds",[]):
+                if build.get("delivery") and build.get("state")=="ready":
+                    (index,)=[x for x in build["files"] if x["path"]==build["output"]+"/index.html"]
+                    require(receipt["document_sha256"]==index["sha256"],"入口与声明模板不一致")
             links = set()
             for node in BeautifulSoup(result.content, "html.parser").select(
                 "script[src],link[rel=modulepreload][href],link[rel=stylesheet][href]"
@@ -334,6 +371,8 @@ def verify(sb):
             rows = receipt["observations"]
             require(
                 rows
+                and (not any(b.get("delivery") for b in sb.info.get("static_builds", [])) or
+                     {k for k,v in files.items() if v.get("entry")} <= {r["url"] for r in rows})
                 and all(
                     x["status"] == 200
                     and x["sha256"] == files[x["url"]]["sha256"]

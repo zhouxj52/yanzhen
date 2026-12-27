@@ -409,6 +409,47 @@ def validate(resource, actors, c):
     return dict(mode=mode, form=form, role=role)
 
 
+def member_read_basis(option, choice):
+    """Only a positive read. Silence about other users is not a denial rule."""
+    if not choice.role_number:
+        return
+    read = choose(option["refs"], choice.read_ref)
+    add = choose(option["refs"], choice.boundary_ref)
+    noun = term(option["path"])
+    if not noun or not (
+        read["path"] == add["path"]
+        and read["sha256"] == add["sha256"]
+        and 0 < read["line"] - add["end"] <= 8
+    ):
+        return
+    action = " ".join(add["quote"].replace("*", "").split())
+    expected = " ".join(read["quote"].replace("*", "").strip().split())
+    if not (
+        noun.search(action)
+        and MEMBERS.search(action)
+        and re.search(r"(?i)\badd(?:ed|ing)?\b|添加|加入", action)
+        and not NO.search(action)
+    ):
+        return
+    # Bind the direct object of the access verb. A guide about editing a
+    # different resource in the same project must not qualify.
+    match = re.fullmatch(
+        r"(?i)(?:now |then )?(?:the |a )?(?:new(?:ly added)? |added )"
+        r"(?:members?|users?|participants?|collaborators?) (?:can|may) "
+        r"(?:now )?(?:access|read|view|see|open) (?:the |this |that )?([a-z0-9 _-]+)[.!]?",
+        expected,
+    )
+    if not match or not noun.fullmatch(match.group(1)):
+        return
+    return dict(
+        kind="member_read",
+        read_ref=choice.read_ref,
+        add_ref=choice.boundary_ref,
+        basis=digest([add, read]),
+        control="observed_only",
+    )
+
+
 def scenarios(data, version, actors, selection):
     r = choose(data, selection.resource)
     chosen = validate(r, actors, selection)
@@ -461,6 +502,7 @@ def prompt(group, actors):
             "create_ref 选 links.create 的编号，writer_ref 同理。"
             "shared 表示文档明确任何登录用户可读，read_ref 选 shared，boundary_ref 选 login，control 填 anonymous，role_number 填 0。"
             "membership 表示创建后为他人增加成员资格，read_ref 选 participate，boundary_ref 选 members，"
+            "若存在明确描述新成员可读同一对象的原文，优先引用它和同一文档中添加成员的步骤。"
             "从 business_roles 选与文档相符的普通业务角色编号，control 选另一位非 staff 普通用户。仅观测非成员能否访问，不推定未写明的权限规则。"
             "variant 选择与文档操作对应的具体子类型在 variants 中的编号，enum_values 按 choices 顺序填每个枚举值的编号，无枚举时填空数组。"
             "marker_field 在 markers 中选对象的业务名称或唯一编码。使用中文说明所需数据、创建、授权、读回、反例及复读。"

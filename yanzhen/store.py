@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import re
 import threading
@@ -19,19 +20,27 @@ def safe_id(value: str) -> str:
 
 
 def write_json(path: Path, data: dict) -> None:
+    # An idempotent checkpoint can be retried. Model dispatches and business
+    # writes cannot. Always commit the very same serialized value.
     with LOCK:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        encoded = json.dumps(data, ensure_ascii=False, indent=2)
         temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        # Windows readers and antivirus scanners may briefly deny replacement.
         for attempt in range(8):
             try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temporary.write_text(encoded, encoding="utf-8")
                 temporary.replace(path)
-                break
-            except PermissionError:
+                return
+            except OSError as exc:
                 if attempt == 7:
                     raise
-                time.sleep(.01 * (attempt + 1))
+                if isinstance(exc, PermissionError):
+                    # Some Windows readers briefly deny replacement.
+                    time.sleep(.01 * (attempt + 1))
+                elif exc.errno in {errno.ENFILE, errno.EMFILE}:
+                    time.sleep(min(0.02 * (2**attempt), 0.4))
+                else:
+                    raise
 
 
 def bundle_path(identifier: str) -> Path:

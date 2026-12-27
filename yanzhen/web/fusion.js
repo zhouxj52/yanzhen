@@ -649,6 +649,7 @@ function recoveryPanel(s) {
       const refs=new Set([decision.create_ref,decision.writer_ref,decision.read_ref,decision.boundary_ref]);
       return '<div class="basis"><b>'+esc(decision.title)+'</b><p>'+esc(decision.expectation)+
         '</p><p>'+esc([states[result?.state]||"等待执行",result?.object_id&&"对象 #"+result.object_id,resource.path].filter(Boolean).join(" · "))+'</p>'+
+        (result?.read_claim?.status==="verified"?'<p>'+esc("已核实新成员可以读取同一对象。非成员的访问结果仅作对照，未推定权限规则。")+'</p>':"")+
         (result?.events||[]).map(r=>'<p>'+esc([names[r.phase],r.actor,r.status?"HTTP "+r.status:r.error||"执行中",r.object_id&&"对象 #"+r.object_id,typeof r.hits==="number"?"匹配 "+r.hits:null,r.duration_ms!=null?r.duration_ms+" ms":null].filter(Boolean).join(" · "))+'</p>').join("")+
         '<details><summary>依据与反例</summary><p>'+esc(decision.counterexample)+'</p>'+
         [...refs].map(n=>resource.refs[n-1]).map(r=>'<p>'+esc(r.path+" · "+r.line+"　"+(r.quote??r.text))+'</p>').join("")+
@@ -732,9 +733,17 @@ function explorationPanel(s) {
   const j=s.pilot;
   if (!j) return "";
   const steps=j.steps || [], reads=j.readbacks || [];
-  const labels={catalog:"入口目录",fill:"填写",enter:"确认输入",open:"打开",reload:"刷新",home:"回到首页",reveal:"展开",switch:"切换身份",create:"创建",create_api:"接口创建",read_api:"接口读取",search:"检索"};
+  const labels={revisit:"复查已创建对象",catalog:"入口目录",fill:"填写",enter:"确认输入",open:"打开",reload:"刷新",home:"回到首页",reveal:"展开",switch:"切换身份",create:"创建",create_api:"接口创建",read_api:"接口读取",search:"检索"};
   const status={thinking:"规划中",dispatched:"执行中",executed:"已操作",stop:"已停止",blocked:"受阻"};
   const counts=steps.filter(r=>r.status==="executed").length;
+  const rechecks=steps.filter(r=>r.status==="executed" && r.action?.kind==="revisit" && r.object_receipt);
+  const prerequisites = new Map();
+  for (const r of steps) for (const v of [r.before, r.after]) {
+    for (const item of v?.prerequisites || []) {
+      const row={身份:v.actor,页面:v.path,必选字段:item.field,当时可选项:item.available};
+      prerequisites.set(JSON.stringify(row),row);
+    }
+  }
   const groups=j.batches || [];
   const touched=new Set(steps.filter(r=>r.status==="executed" && !["switch","catalog"].includes(r.action?.kind)).map(r=>r.goal));
   const planned=new Set(groups.flatMap(b=>b.goals||[]));
@@ -762,10 +771,13 @@ function explorationPanel(s) {
     '<p class="muted">探索结果仅供复核，不计入验收通过。</p>'+
     stops.map(({stop_detail:d})=>'<p><b>'+esc(reasonLabel[d.category]||d.category)+'</b>　'+esc(d.observation)+'</p>'+
       (d.required?'<p>'+esc(d.required)+'</p>':"")+(d.alternatives?.length?details("考虑过的其他操作",d.alternatives):"")).join("")+
+    (prerequisites.size?details("待填写的必选项 · "+prerequisites.size,Array.from(prerequisites.values())):"")+
+    (rechecks.length?details("同轮对象复查 · "+rechecks.length+" 次",rechecks.map(r=>({身份:r.actor,对象:r.action.collection,编号:r.action.root+" / "+r.action.step,响应:r.http,同一对象:r.object_receipt.same?"相符":"未核实"}))):"")+
     (missed.length?details("尚无业务尝试 · "+missed.length+" 个目标",missed):"")+
     (pending.length?'<p>'+esc(pending.length+" 个探索目标尚无页面或接口操作")+'</p>':"")+
-    steps.map((r,i)=>'<details><summary>'+esc([i+1,r.actor,labels[r.action?.kind],r.action?.label || r.action?.field || r.action?.actor,status[r.status]].filter(Boolean).join(" · "))+
-    '</summary><p>'+esc([r.move?.purpose,r.reason,r.http && "HTTP "+r.http,r.action?.source==="inventory" && "路由清单",r.after?.path].filter(Boolean).join(" · "))+'</p>'+
+    steps.map((r,i)=>'<details><summary>'+esc([i+1,r.actor,labels[r.action?.kind],r.action?.label || r.action?.field || r.action?.actor || r.action?.collection,status[r.status]].filter(Boolean).join(" · "))+
+    '</summary><p>'+esc([r.move?.purpose,r.reason,r.http && "HTTP "+r.http,r.action?.source==="inventory" && "路由清单",r.object_receipt?(r.object_receipt.same?"对象与预期字段相符":"未确认同一对象"):r.after?.path].filter(Boolean).join(" · "))+'</p>'+
+    (r.form_proof?.payload_checked?'<p>'+esc("表单字段已核对 · "+r.form_proof.field+" · HTTP "+r.form_proof.status)+'</p>':"")+
     (r.countercheck?'<p>'+esc("检索对照 · "+r.countercheck.object+" · "+r.countercheck.actor+" · 上次命中 "+(r.countercheck.observed??"—")+" · 待核对"+(r.countercheck.next_query==="absent"?"无匹配条件":"清空后的结果"))+'</p>':"")+
     details("依据、候选操作与前后状态",r)+'</details>').join("")+
     (j.client_resets?.length?details("会话重建记录",j.client_resets):"")+details("分组与停止原因",j.batches)+details("同一对象读回",reads)+details("检索对照",j.contrasts || [])+(j.replays?.length?details("独立会话复读 · "+j.replays.filter(r=>r.state==="reobserved").length+" / "+j.replays.length+" 一致",j.replays):"")+'</div>');
@@ -1050,7 +1062,7 @@ function evidence(s, checks) {
             esc(s.sha256) +
             '</code><a class="btn" href="/api/fusion/jobs/' +
             s.id +
-            '/archive">下载完整证据包 ↓</a></div>',
+            '/archive">' + (s.interruption || s.status==="interrupted" ? "下载中断记录" : "下载证据包") + ' ↓</a></div>',
         )
       : "")
   );
@@ -1068,7 +1080,9 @@ function aside(s, checks) {
       ? (s.project_decision ? "交付 · "+gateNames[s.project_decision]+" / 已执行范围 · " : "") + gateNames[s.decision]
       : statusNames[s.status];
   const gated = s.status === "completed" || s.status === "blocked";
-  const description = !gated
+  const description = s.interruption || s.status === "interrupted"
+    ? "执行中断，交付结论待定。" + ((s.interruption?.pending || s.pending_at_interruption || []).length ? "有操作或请求未确认，未自动重放。" : "已保留可用记录。")
+    : !gated
     ? "待执行并核对全部检查。"
     : s.decision === "allow"
       ? s.automation
@@ -1078,7 +1092,7 @@ function aside(s, checks) {
         ? "冻结规则要求全部检查通过。"
         : "当前证据不足，验收范围尚未全部核实。";
   const buttons =
-    (s.automation && gated
+    (s.automation && (gated || s.status === "interrupted")
       ? '<button class="btn" id="retry">重新自动验收 →</button>'
       : s.status === "completed" && s.run_id
         ? '<button class="btn" id="retry">按原标准复验 →</button>'
@@ -1583,6 +1597,9 @@ function openForm(old = null) {
     $("url").value = r.url;
   }
   if (old?.automation) {
+    $("variant").value = "auto";
+    $("brief").value = old.request?.brief || old.input.brief || "";
+    $("confirmed").checked = false;
     $("repo").value = old.input.repository;
     $("kind").value = old.automation.provenance?.commit
       ? "commit"

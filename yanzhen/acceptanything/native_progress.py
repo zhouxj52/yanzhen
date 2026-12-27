@@ -155,8 +155,30 @@ def go_milestones(stream, seen):
             advanced = True
 
 
+def go_compile_units(container):
+    """Read a high-water mark from Go's temporary object directories, not project files."""
+    try:
+        result = docker(
+            "exec",
+            container,
+            "sh",
+            "-c",
+            'for d in /tmp/go-build*; do test -d "$d" && test ! -L "$d" || continue; '
+            'find "$d" -type f -name "*.a" -print 2>/dev/null; done | wc -l',
+            capture=True,
+            check=False,
+            timeout=8,
+        )
+        raw = result.stdout.strip()
+        if result.returncode == 0 and re.fullmatch(rb"[0-9]{1,18}", raw):
+            return int(raw)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
 def go_execute(container, common, command, image, *, idle=600, interval=15):
-    """Renew on new terminal records only. Preserve stdout, exit status and all skipped cases."""
+    """Renew on a new compilation high-water mark or terminal records only. Preserve stdout, exit status and all skipped cases."""
     import tempfile
     from .native import go_report
 
@@ -170,29 +192,46 @@ def go_execute(container, common, command, image, *, idle=600, interval=15):
             stderr=subprocess.DEVNULL,
         ) as proc,
     ):
-        previous = time.monotonic()
+        previous = started = time.monotonic()
         seen = set()
+        compiled = 0
         try:
             while True:
                 try:
                     proc.wait(timeout=interval)
-                except subprocess.TimeoutExpired as exc:
-                    if go_milestones(stream, seen):
+                except subprocess.TimeoutExpired:
+                    units = go_compile_units(container)
+                    if go_milestones(stream, seen) or units > compiled:
+                        compiled = max(compiled, units)
                         previous = time.monotonic()
                         # This is only a liveness counter, never part of the verdict.
-                        docker(
-                            "exec",
-                            container,
-                            "sh",
-                            "-ec",
-                            'test ! -L /tmp/yz-progress && printf %s "$1" > /tmp/yz-progress',
-                            "progress",
-                            str(len(seen)),
-                            timeout=6,
-                            check=False,
-                        )
+                        try:
+                            docker(
+                                "exec",
+                                container,
+                                "sh",
+                                "-ec",
+                                'test ! -L /tmp/yz-progress && printf %s "$1" > /tmp/yz-progress',
+                                "progress",
+                                str(compiled + len(seen)),
+                                timeout=6,
+                                check=False,
+                            )
+                        except (ValueError, OSError):
+                            pass
                     elif time.monotonic() - previous >= idle:
-                        raise ValueError("Go 自测长时间没有新增完成记录") from exc
+                        error = subprocess.TimeoutExpired("isolated go test", idle)
+                        error.completed_tests = sum(
+                            name is not None for _, name in seen
+                        )
+                        error.elapsed = round(time.monotonic() - started)
+                        error.partial = {
+                            "terminal_events": len(seen),
+                            "compile_units": compiled,
+                        }
+                        raise ValueError(
+                            "Go 自测长时间没有新增编译产物或完成记录"
+                        ) from error
                     continue
                 stream.seek(0)
                 return go_report(stream, proc.returncode, command, image)

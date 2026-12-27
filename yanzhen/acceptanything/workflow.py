@@ -111,7 +111,8 @@ def save(state):
 def load(identifier, verify=False):
     directory = root(identifier)
     state = json.loads((directory / "state.json").read_text(encoding="utf8"))
-    if verify and (state.get("sha256") or state.get("status") in ("completed", "blocked")):
+    if verify and (state.get("sha256") or state.get("status") in ("completed", "blocked")
+                   or state.get("interruption") and (directory / "evidence.zip").is_file()):
         archive = directory / "evidence.zip"
         require(
             archive.is_file()
@@ -132,6 +133,10 @@ def interrupted_intake(state):
     if "automation" not in state or "plan" in state or state.get("sha256"):
         return False
     state.update(project_decision="inconclusive", integrity=False)
+    from .interruption import unresolved
+    state["pending_at_interruption"] = unresolved(state)
+    if state.get("host_slot") and state["host_slot"].get("state") not in {"finished", "released"}:
+        state["host_slot"].update(state="interrupted", finished=state.get("finished") or now())
     stamp = state.get("finished") or now()
     for stage in state.get("stages", []):
         if stage.get("status") == "running":
@@ -206,6 +211,43 @@ def reason(exc):
     if isinstance(exc, (ValueError, ModelUnavailable)):
         return str(exc)[:300]
     return "执行未完成 " + type(exc).__name__
+
+
+def independent_checks(automation, *, include_command=True):
+    """Count only bound cases and contracts, never a proposal or a draft."""
+    return any((automation.get(key) or {}).get("cases") for key in ("visibility", "transfers")) or any(
+        (automation.get(key) or {}).get("contract")
+        for key in ("publication", "lookup", "command")
+        if include_command or key != "command"
+    )
+
+
+def missing_catalog(automation):
+    discovery = automation.get("discovery") or {}
+    if independent_checks(automation):
+        return "coverage", "已安排独立分项用例，其他业务流程尚未绑定可执行的验收标准"
+    if drafts := discovery.get("blueprints"):
+        return "coverage", f"已设计 {len(drafts)} 条业务草案，暂未绑定可执行的业务操作和独立预期"
+    return "basis", "未找到能和运行服务对应的独立验收标准，保留原生检查"
+
+
+def environment_issue(info, issue):
+    # An alternative service is usable, but cannot establish deployment parity.
+    if (info.get("ready") and (info.get("recovered") or {}).get("kind")
+            and issue.startswith(("服务编排未解析 ", "application Go 服务需要唯一 main 入口", "Go 服务需要唯一 main 入口"))):
+        return issue + "。已用备选启动方式验证服务可用，仍需核对与原编排的一致性"
+    return issue
+
+
+def no_bound_case(name, state, *, has_contracts):
+    # Do not duplicate inventory gaps across phases, but never display green
+    # for a skipped design or execution just because the gap was logged earlier.
+    if has_contracts or name not in {"design","business"}:
+        return False
+    spec=state.get("plan",{}).get("automation") or state.get("automation") or {}
+    if independent_checks(spec):
+        return False
+    return any(gap.get("source") in {"basis","design","business"} for gap in state["gaps"])
 
 
 def join_deployment_calls(model, environment, info):
@@ -462,7 +504,7 @@ class Job:
                     self.gap("environment", reason(exc), kind="environment")
                 finally:
                     for issue in self.sandbox.issues:
-                        self.gap("environment", issue, kind="environment")
+                        self.gap("environment", environment_issue(self.sandbox.info, issue), kind="environment")
                     if lane["state"] != "interrupted":
                         lane["state"] = "ready" if restored and serving() else "blocked"
                     if lane["state"] != "ready":
@@ -545,6 +587,8 @@ class Job:
                 self.scope.report["session_entry"] = {
                     "actor": setup["actor"], "path": setup["comparison_path"]
                 }
+            if self.sandbox.info.get("prepared_entry"):
+                self.scope.report["session_entry"]=dict(self.sandbox.info["prepared_entry"])
             try:
                 await discover(
                     self.scope,
@@ -660,11 +704,8 @@ class Job:
             for issue in self.scope.report["limits"]:
                 self.gap("discovery", issue, kind="coverage")
             if not catalog:
-                self.gap(
-                    "basis",
-                    "未找到可独立核验且与服务匹配的文档要求，保留项目自测",
-                    kind="basis",
-                )
+                kind, message = missing_catalog(a)
+                self.gap("basis", message, kind=kind)
                 return
             self.req = self.req.model_copy(
                 update=dict(catalog=catalog, requirements=text)
@@ -783,7 +824,9 @@ class Job:
                         kind="environment",
                     )
                     return
-                if any(self.state["automation"].get(k,{}).get("cases") for k in ("visibility","transfers")) or any(self.state["automation"].get(k, {}).get("contract") for k in ("command","publication","lookup")):
+                if independent_checks(self.state["automation"]) or any(
+                    row.get("source") == "basis" for row in self.state.get("gaps", [])
+                ):
                     return
                 self.gap(
                     "design",
@@ -1196,7 +1239,10 @@ class Job:
             except Exception as exc:
                 self.gap("adaptive", type(exc).__name__, kind="planning")
         if not self.bundle or not self.bundle.frozen:
-            if not self.state.get("command_result") and not any(self.state.get("plan",{}).get("automation",{}).get(k,{}).get("cases") for k in ("visibility","transfers")) and not any(self.state.get("plan",{}).get("automation",{}).get(key,{}).get("contract") for key in ("publication","lookup")):
+            automation = self.state.get("plan", {}).get("automation", {})
+            if not self.state.get("command_result") and not independent_checks(
+                automation, include_command=False
+            ) and not any(row.get("source") in {"basis", "design"} for row in self.state["gaps"]):
                 self.gap("business", "缺少可执行且已冻结的标准")
             return
         request = RunInput(
@@ -1472,6 +1518,9 @@ class Job:
         if name == "design":
             self.prepare_review()
         item["status"] = "blocked" if len(s["gaps"]) > prior else "completed"
+        if self.auto and no_bound_case(name,s,has_contracts=bool(
+                self.bundle and self.bundle.contracts and (name=="design" or self.bundle.frozen))):
+            item.update(status="blocked",reason="缺少已绑定的独立验收用例")
         if name == "native" and any(
             t.get("report", {}).get("metrics", {}).get("tests.failed", 0)
             for t in s["native"]
@@ -1652,8 +1701,12 @@ class Job:
             elif s.get("host_slot") and s["host_slot"].get("state")!="released":
                 s["host_slot"].update(state="interrupted", finished=now())
             s["finished"] = now()
+            from .interruption import record
+            if s["status"] in ("blocked", "interrupted") and s.get("workflow_state") != "COMPLETED":
+                if not interrupted_intake(s):
+                    record(s)
             if s["status"] in ("completed", "blocked") or (
-                s["status"] == "interrupted" and interrupted_intake(s)
+                s["status"] == "interrupted" and ("interruption" in s or "pending_at_interruption" in s)
             ):
                 try:
                     s["sha256"] = await asyncio.to_thread(

@@ -334,7 +334,11 @@ async def connect(ctx, origin, evidence, network):
         try:
             policy.validate(req.url)
             require(local(origin, req.url), "非当前实例")
-            if req.method not in {"GET", "OPTIONS", "HEAD"}:
+            if network.get("phase")=="preferences" and req.method not in {"GET","OPTIONS","HEAD"}:
+                from .preferences import authorizes
+                permit=network.get("preference_form")
+                require(permit and authorizes(permit,req),"偏好表单未批准或已提交")
+            elif req.method not in {"GET", "OPTIONS", "HEAD"}:
                 path = control_path(req.url)
                 setup = network.get("phase") in {
                     "account",
@@ -376,6 +380,9 @@ async def connect(ctx, origin, evidence, network):
             await route.abort("blockedbyclient")
 
     async def socket(ws):
+        if network.get("phase")=="preferences":
+            await ws.close()
+            return
         addr = urlsplit(ws.url)
         if (
             addr.scheme == "ws"
@@ -997,7 +1004,17 @@ async def verify(browser, source, origin, values, evidence, *, landing="/"):
         return BrowserSession.capture(jar, bearer)
 
 
-async def prepare(sb, *, entry="/"):
+async def advance_verified(sb, callback, browser, jar, values, *, limit=390):
+    """A model turn can outlive login. Its failure must not erase the session proof."""
+    try:
+        async with asyncio.timeout(limit):
+            await callback(browser, jar, values)
+    except Exception as exc:
+        sb.info["preference_observation"] = dict(state="unavailable", error=type(exc).__name__)
+        sb.issues.append("首次登录后续准备未完成，已保留独立身份验证记录")
+
+
+async def prepare(sb, *, entry="/", on_verified=None):
     if (
         sb.sessions
         or sb.library
@@ -1025,7 +1042,7 @@ async def prepare(sb, *, entry="/"):
                 not in sb.info.get("identity_seed", {}).get("bindings", {}).values()
             )
             evidence["method"] = "declared_seed"
-        async with asyncio.timeout(110), async_playwright() as driver:
+        async with asyncio.timeout(110) as login_timer, async_playwright() as driver:
             browser = await driver.chromium.launch(
                 args=[
                     "--no-proxy-server",
@@ -1112,6 +1129,10 @@ async def prepare(sb, *, entry="/"):
                         state["roles"] = list(sb.sessions)
                         evidence["state"] = "verified"
                         evidence["actor"] = role
+                        if on_verified and role == "member":
+                            login_timer.reschedule(None)
+                            await advance_verified(sb, on_verified, browser, jar, values)
+                            login_timer.reschedule(asyncio.get_running_loop().time() + 20)
                     else:
                         evidence["state"] = "unverified"
             finally:
@@ -1127,6 +1148,9 @@ async def prepare(sb, *, entry="/"):
                     "line": tb.tb_lineno,
                 }
             tb = tb.tb_next
-        evidence.update(state="error", error=type(exc).__name__, location=location)
+        if evidence.get("state") == "verified":
+            evidence["cleanup_error"] = type(exc).__name__
+        else:
+            evidence.update(state="error", error=type(exc).__name__, location=location)
     if evidence["state"] not in ("verified", "unavailable"):
         sb.issues.append("首次运行状态未证实 " + evidence["state"])

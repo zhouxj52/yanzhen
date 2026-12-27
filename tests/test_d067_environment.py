@@ -659,3 +659,29 @@ def test_unknown_prerequisite_never_passes(code):
         {"exit_code": 0, "record": {"observed_directory": False}}
     )
     assert preparation_succeeded({"exit_code": 0})
+
+
+def test_go_build_wait_uses_idle_limit_not_poll_interval(monkeypatch):
+    from types import SimpleNamespace
+    class Process:
+        returncode=None
+        def __init__(self,*args,stdout,**kwargs):
+            stdout.write(b'{"Action":"pass","Package":"p","Test":"TestOne"}\n')
+            stdout.flush()
+        def __enter__(self):return self
+        def __exit__(self,*args):pass
+        def poll(self):return self.returncode
+        def wait(self,timeout=None):
+            if self.returncode is None:raise native_progress.subprocess.TimeoutExpired("poll",timeout)
+        def kill(self):self.returncode=-9
+    ticks=iter([0,12,23,34,198,210,211])
+    samples=iter([13,14,11,14])
+    monkeypatch.setattr(native_progress.subprocess,"Popen",Process)
+    monkeypatch.setattr(native_progress,"time",SimpleNamespace(monotonic=lambda:next(ticks)))
+    monkeypatch.setattr(native_progress,"go_compile_units",lambda _:next(samples))
+    monkeypatch.setattr(native_progress,"docker",lambda *a,**kw: None)
+    with pytest.raises(ValueError) as err:
+        native_progress.go_execute("go",[],[],"image",idle=120,interval=5)
+    cause=err.value.__cause__
+    assert cause.timeout==120 and cause.completed_tests==1
+    assert cause.elapsed==210 and cause.partial=={"terminal_events":1,"compile_units":14}

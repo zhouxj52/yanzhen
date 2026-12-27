@@ -439,7 +439,7 @@ def execute(project, runner, external=(), assets=None):
         if runner in {"pytest", "django-test"} and project.get("revision"):
             from .revision import restore
             revision_info = restore(project,source)
-        from .assets import angular_bundle, member_build
+        from .assets import angular_bundle, member_build, needs_build_volume
 
         subdir = project.get("workdirs", {}).get(task, ".")
         yarn = False
@@ -452,6 +452,12 @@ def execute(project, runner, external=(), assets=None):
                     from .classic_yarn import material
                     material(manifest.parent,manifest.read_bytes())
         distributed = runner.startswith("npm-build") and member_build(source, subdir)
+        parallel_bundle=runner.startswith("npm-build") and needs_build_volume(source,subdir)
+        # Jest module and transform resolution uses real paths. Preserve a materialized
+        # tree for standalone locked suites rather than resolving files under /deps.
+        local_modules=runner=="jest" and not (nested and nested.get("workspace")) and any(
+            (source/subdir/name).is_file() for name in ("package-lock.json","yarn.lock","pnpm-lock.yaml"))
+
         angular = runner.startswith("npm-build") and bool(
             angular_bundle(source, subdir)
         )
@@ -463,7 +469,8 @@ def execute(project, runner, external=(), assets=None):
         if php_profile:
             from . import symfony_runtime
             require(php_profile in symfony_runtime.options(source), "PHP 配置与快照不符")
-        with isolated_database(project,source/subdir,bind_db, **({"php_profile":php_profile} if php_profile else {})) as db, workspace(
+        from . import build_cache
+        with build_cache.prepare(source / subdir, enabled=runner.startswith("npm-build")) as (mount, web_assets), isolated_database(project,source/subdir,bind_db, **({"php_profile":php_profile} if php_profile else {})) as db, workspace(
             source,
             image,
             private_network=db["network"] if db else None,
@@ -472,7 +479,9 @@ def execute(project, runner, external=(), assets=None):
             or isinstance(node_suite, dict)
             or bool(nested and nested.get("workspace"))
             or runner.startswith("npm-build"),
-            large_build=angular or distributed,
+            large_build=angular or distributed or bool(mount) or parallel_bundle or local_modules,
+            watch_build=runner.startswith("npm-build"),
+            **({"build_cache": mount} if mount else {}),
             node_compile=runner.startswith("npm-build")
             or nested is not None
             or node_suite is not None,
@@ -598,7 +607,7 @@ def execute(project, runner, external=(), assets=None):
 
                     common = (
                         "exec",
-                        *build_env(workspace_copy=distributed),
+                        *build_env(workspace_copy=(distributed or parallel_bundle) and not mount),
                         *common[1:],
                     )
                     from . import bun
@@ -613,21 +622,26 @@ def execute(project, runner, external=(), assets=None):
                         prerequisites = prepare_members(source, subdir, container)
                         from . import build_steps
                         prerequisites.extend(build_steps.prepare(source,subdir,common))
+                if mount:
+                    common = ("exec", *build_cache.build_env(mount, large=True), "-e", "NUXT_TELEMETRY_DISABLED=1", *common[1:])
                 from .runtime_observation import memory_events, compare
 
+                from .build_progress import Watch
+                watch = Watch(container, base) if name=="npm-build" else None
                 before = memory_events(container)
                 proc = docker(
                     *common,
                     "sh",
                     "-c",
-                    '"$@" >/tmp/build.out 2>&1',
+                    '"$@" 2>&1' if watch else '"$@" >/tmp/build.out 2>&1',
                     "build",
                     *command,
-                    timeout=345 if name == "npm-build" else 90,
+                    timeout=600 if watch else 90,
+                    **({"progress": watch, "capture": True} if watch else {}),
                     check=False,
                 )
                 resources = compare(before, memory_events(container))
-                raw = docker(
+                raw = proc.stdout[:65536] if watch and getattr(proc,"stdout",None) is not None else docker(
                     "exec",
                     container,
                     "head",
@@ -665,7 +679,9 @@ def execute(project, runner, external=(), assets=None):
                     format="build",
                     preparation=prerequisites,
                     shared_dependencies=angular,
-                    scratch="anonymous_volume" if angular else "tmpfs",
+                    scratch="anonymous_volume" if angular or distributed or mount or parallel_bundle else "tmpfs",
+                    **({"build_cache": web_assets} if web_assets else {}),
+                    **({"build_progress": watch.receipt()} if watch else {}),
                     resources=resources,
                     diagnostic=None
                     if ok or mismatch
@@ -799,6 +815,9 @@ def execute(project, runner, external=(), assets=None):
                             == 0,
                             "锁定工作区未安装 " + runner + "，测试未执行",
                         )
+                elif local_modules:
+                    from .assets import mount_modules
+                    mount_modules(source,subdir,common)
                 elif runner == "vitest":
                     docker(*common, "cp", "-R", "/deps/node_modules", ".", timeout=90)
                 else:

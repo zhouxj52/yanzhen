@@ -113,8 +113,11 @@ def membership(fields):
             v.get("kind") == "PrimaryKeyRelatedField"
             and v.get("required") is True
             and set(v) <= {"kind", "required", "relation"}
-            and ("relation" not in v or isinstance(v["relation"], str)
-                 and re.fullmatch(r"[a-zA-Z_]\w*\.[a-zA-Z_]\w*", v["relation"]))
+            and (
+                "relation" not in v
+                or isinstance(v["relation"], str)
+                and re.fullmatch(r"[a-zA-Z_]\w*\.[a-zA-Z_]\w*", v["relation"])
+            )
             for v in fields[0]["fields"].values()
         )
     )
@@ -201,7 +204,7 @@ async def plan(job, save):
     if not candidates:
         return
     journal = job.state["automation"]["transfers"] = dict(
-        version=2, actors=actors, probes=[], rounds=[], cases=[]
+        version=2, member_scope_version=1, actors=actors, probes=[], rounds=[], cases=[]
     )
     resources = []
     for item in candidates:
@@ -542,14 +545,32 @@ async def run(job, save):
             events=[],
         )
         results.append(record)
+        claim = None
         try:
             opt = selected(journal, case, job.project["source_sha256"])
+            if (
+                journal.get("member_scope_version") == 1
+                and contract["mode"] == "membership"
+            ):
+                row = next(x for x in journal["rounds"] if x["call"] == case["call"])
+                choice = rc.Transfer.model_validate(
+                    rc.choose(row["selection"]["cases"], case["number"])
+                )
+                claim = rc.member_read_basis(opt, choice)
             await run_case(job, record, contract, opt, save)
         except Exception as exc:
             record.update(error=type(exc).__name__)
         finally:
             events = record["events"]
             record.update(state=summarize(contract, events), chain=digest(events))
+            if claim and record["state"] == "observed" and not record.get("error"):
+                record["read_claim"] = dict(
+                    **claim,
+                    status="verified",
+                    reader=contract["reader"],
+                    object_id=record["object_id"],
+                    chain=record["chain"],
+                )
             if record["state"] in ("blocked", "review"):
                 job.gap(
                     "transfer",

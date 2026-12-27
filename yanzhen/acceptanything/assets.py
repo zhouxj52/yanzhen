@@ -329,7 +329,7 @@ def vite_index(files):
     require(entrypoints,"构建索引缺少入口")
 
 
-def unpack(raw, directory, *, require_index=True, vite=False):
+def unpack(raw, directory, *, require_index=True, vite=False, template=False):
     """No extractall, symlinks, writes into the checkout or executable server source."""
     files = {}
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as data:
@@ -337,6 +337,8 @@ def unpack(raw, directory, *, require_index=True, vite=False):
             if entry.isdir():
                 continue
             path = PurePosixPath(entry.name)
+            if template and path == PurePosixPath(".nojekyll") and entry.isfile():
+                continue
             require(
                 not path.is_absolute()
                 and entry.isfile()
@@ -383,7 +385,18 @@ def unpack(raw, directory, *, require_index=True, vite=False):
                 ".dat",
             }:
                 continue
+            if template and path.as_posix() != "index.html" and (
+                    path.parts[0]!="static" or path.suffix.lower() not in {
+                        ".js",".mjs",".css",".woff2",".woff",".png",".jpg",".jpeg",".gif",".ico",
+                        ".webp",".ttf",".otf",".avif",".svg",".webmanifest",".wasm"}):
+                continue
             files[path] = data.extractfile(entry).read()
+    if template:
+        index = files.get(PurePosixPath("index.html"),b"")
+        require(index and not any(tag in index for tag in (b"{{",b"{%",b"{#")) and
+                any(path.suffix in {".js",".mjs"} and data for path,data in files.items()),
+                "入口页不是可独立交付的静态页面")
+        require(not any(p.is_symlink() for p in directory.parents), "构建目标包含符号链接")
     if vite:
         vite_index(files)
     if require_index:
@@ -418,6 +431,22 @@ def unpack(raw, directory, *, require_index=True, vite=False):
     ]
 
 
+def needs_build_volume(root,rel):
+    """Build families that materialize dependency copies and parallel client/server bundles."""
+    folder=root/rel
+    manifest=folder/"package.json"
+    if not manifest.is_file():
+        return False
+    try:
+        data=json.loads(manifest.read_bytes())
+        packages={**data.get("dependencies",{}),**data.get("devDependencies",{})}
+        command=data.get("scripts",{}).get("build","")
+        return any(pkg in packages and re.search(r"(?<![\w-])"+pkg+r"\s+(?:build|generate)\b",command) is not None
+                   for pkg in ("next","nuxt","gatsby","astro","remix"))
+    except (ValueError, OSError,TypeError,AttributeError):
+        return False
+
+
 def member_build(root, rel):
     """Use a private volume for workspace builds that must copy the shared dependency tree."""
     from .npm_workspace import declares
@@ -433,8 +462,18 @@ def build_env(*, workspace_copy=False):
     return env
 
 
-def frontend_assets(sb, rel, image, angular=None, *, vite=None):
-    if vite:
+def frontend_assets(sb, rel, image, angular=None, *, vite=None, delivery=None):
+    from . import build_cache
+    if delivery:
+        from . import web_delivery
+        backend = delivery["sources"][0]["path"]
+        folder = sb.root / backend
+        from .environments import django_root
+        require(delivery==web_delivery.declared(sb.root, rel, django_root(sb.root), folder),
+                "构建交付声明已改变")
+        dest,cmd=delivery["destination"],build_command(sb.root,rel)
+        require(not (sb.root/delivery["build_output"]).exists(),"构建目录已有文件，不能作为本次证据")
+    elif vite:
         require(vite==vite_destination(sb.root,rel), "前端输出声明已改变")
         dest,cmd=vite["destination"],build_command(sb.root,rel)
     elif angular:
@@ -447,14 +486,18 @@ def frontend_assets(sb, rel, image, angular=None, *, vite=None):
     row = dict(workdir=rel, output=dest, command=cmd, image=image, state="blocked")
     if vite:
         row.update(vite=vite)
+    if delivery:
+        row.update(delivery=delivery)
     sb.info.setdefault("static_builds", []).append(row)
     try:
-        with workspace(
+        with build_cache.prepare(sb.root/rel) as (mount, cache), workspace(
             sb.root,
             image,
             compile_tools=True,
             node_compile=True,
-            large_build=bool(angular) or member_build(sb.root, rel),
+            large_build=bool(angular or mount or delivery) or member_build(sb.root, rel) or needs_build_volume(sb.root,rel),
+            **({"build_cache": mount} if mount else {}),
+            watch_build=True,
             long_tests=True,
         ) as handle:
             args = (
@@ -464,26 +507,40 @@ def frontend_assets(sb, rel, image, angular=None, *, vite=None):
                 "/tmp/project/" + rel,
                 handle,
             )
+            if cache:
+                row["build_cache"]=cache
             row["phase"]="prepare"
             mount_modules(sb.root, rel, args, shared=bool(angular))
             from . import build_steps
             prep=row["preparation"]=build_steps.prepare(sb.root,rel,args)
             require(all(x["exit_code"]==0 for x in prep),"前端构建前置条件未完成")
+            options = build_cache.build_env(mount, large=bool(mount or delivery or needs_build_volume(sb.root,rel)))
+            if delivery:
+                for key,value in delivery["env"].items():
+                    options+=("-e",key+"="+value)
+            if options:
+                args=("exec", *options, "-e", "NUXT_TELEMETRY_DISABLED=1", *args[1:])
             row["phase"]="build"
-            result = docker(
-                *args,
-                "sh",
-                "-c",
-                '"$@" 2>&1',
-                "builder",
-                *cmd,
-                capture=True,
-                timeout=345,
-                check=False,
-            )
+            from .build_progress import Watch
+            watch = Watch(handle, "/tmp/project" if rel=="." else "/tmp/project/"+rel)
+            try:
+                result = docker(
+                    *args,
+                    "sh",
+                    "-c",
+                    '"$@" 2>&1',
+                    "builder",
+                    *cmd,
+                    capture=True,
+                    timeout=600,
+                    progress=watch,
+                    check=False,
+                )
+            finally:
+                row["build_progress"]=watch.receipt()
             row.update(
                 exit_code=result.returncode,
-                output_sha256=hashlib.sha256(result.stdout).hexdigest(),
+                output_sha256=watch.output_sha256 or hashlib.sha256(result.stdout).hexdigest(),
             )
             require(result.returncode == 0, "前端离线构建退出异常")
             row["phase"]="transfer"
@@ -494,13 +551,13 @@ def frontend_assets(sb, rel, image, angular=None, *, vite=None):
                 "-cf",
                 "-",
                 "-C",
-                "/tmp/project/" + dest,
+                "/tmp/project/" + (delivery["build_output"] if delivery else dest),
                 ".",
                 capture=True,
                 timeout=60,
             ).stdout
-            row["files"] = unpack(raw, sb.root / dest, require_index=not vite, vite=bool(vite))
-            if vite:
+            row["files"] = unpack(raw, sb.root / dest, require_index=not vite, vite=bool(vite),template=bool(delivery))
+            if vite or delivery:
                 for f in row["files"]:
                     f["path"] = dest+"/"+f["path"]
             row.update(state="ready",phase="delivered")

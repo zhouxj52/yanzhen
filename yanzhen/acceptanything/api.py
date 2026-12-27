@@ -51,6 +51,21 @@ class Fusion:
     def recover(self):
         for s in history():
             if s["status"] not in TERMINAL:
+                from . import interruption
+                directory = root(s["id"])
+                if (directory / "evidence.zip").exists():
+                    try:
+                        restored = interruption.committed(directory, s)
+                    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile):
+                        # Preserve an orphaned archive byte for byte for manual inspection.
+                        s.update(status="interrupted", decision="inconclusive", project_decision="inconclusive",
+                                 integrity=False, finished=now())
+                        s.pop("sha256", None)
+                        s["gaps"].append(dict(source="seal", reason="已有归档与提交回执不匹配，已保留原件"))
+                        save(s)
+                    else:
+                        save(restored)
+                    continue
                 s.update(status="interrupted", finished=now(), decision="inconclusive")
                 s["gaps"].append(
                     dict(
@@ -58,7 +73,7 @@ class Fusion:
                         reason="服务重新启动，请重新审阅，未重放写入动作",
                     )
                 )
-                if interrupted_intake(s):
+                if interrupted_intake(s) or interruption.record(s):
                     from .bridge import seal
 
                     try:

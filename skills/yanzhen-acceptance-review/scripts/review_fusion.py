@@ -2266,9 +2266,64 @@ def console_member(env):
     return row["actor"]
 
 
+def verify_build_assets(report):
+    cache = report.get("build_cache")
+    if cache is None:
+        return
+    check(cache["protocol"] == "public-fonts/v1", "未认可的离线依赖协议")
+    if cache.get("state") == "unavailable":
+        check(set(cache)=={"protocol","state","failure"} and re.fullmatch("[a-zA-Z]+",cache["failure"]),
+              "未取得依赖却存在交付回执")
+        return
+    check(cache["scope"] == "build-only" and cache["pinned_by_project"] is False
+          and set(cache["tools"])=={"lock","preload"} and all(re.fullmatch("[0-9a-f]{64}",d)
+              for d in [cache["config_sha256"], cache["catalog"], *cache["tools"].values()]),
+          "公共资源快照范围或工具摘要无效")
+    assets = cache["assets"]
+    check(isinstance(assets,list) and len(assets)>1 and len(set(x["url"] for x in assets))==len(assets),
+          "公共依赖 URL 重复或缺失")
+    for i,x in enumerate(assets):
+        url=x["url"]
+        check(re.fullmatch("[0-9a-f]{64}",x["sha256"]) and type(x["bytes"]) is int and x["bytes"]>0
+            and ((i==0 and re.fullmatch(r"https://fonts\.googleapis\.com/css2\?family=[A-Za-z0-9+;:@=&-]+",url)
+                  and x["media"]=="text/css")
+                or (i>0 and re.fullmatch(r"https://fonts\.gstatic\.com/s/(?:[A-Za-z0-9_-]+/)+[A-Za-z0-9_-]+\.woff2",url)
+                  and x["media"]=="font/woff2")), "离线构建依赖超出公共资源范围")
+
+
+def verify_template_build(build, prefix):
+    data = build["delivery"]
+    work = build["workdir"]
+    dest = build["output"]
+    check(data["protocol"]=="container-static/v1" and re.fullmatch(r"[a-zA-Z0-9_-]+",data["stage"])
+          and re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*",work)
+          and data["build_output"] in {work+"/"+key for key in ("dist","build","out")}
+          and dest==data["destination"] and re.fullmatch(r"(?:[a-zA-Z0-9_-]+/)+(?:dist|build|out)",dest)
+          and "static" not in dest.split("/") and data["prefix"]==prefix
+          and all(k in {"PUBLIC_URL","PUBLIC_PATH","ASSET_PREFIX","BASE_URL"} and
+                  re.fullmatch(re.escape(prefix)+r"(?:[a-zA-Z0-9_-]+/)*",v) for k,v in data["env"].items())
+          and type(build["exit_code"]) is int and build["exit_code"]==0 and build["phase"]=="delivered"
+          and all(type(r["exit_code"]) is int and r["exit_code"]==0 for r in build.get("preparation",[])),
+          "模板交付目录与构建声明不符")
+    check(len(data["sources"]) >= 3 and all(re.fullmatch("[0-9a-f]{64}",item["sha256"])
+          and not item["path"].startswith("/") and ".." not in item["path"].split("/")
+          for item in data["sources"]), "模板交付依据异常")
+    check(all(item["path"]==dest+"/index.html" or
+              (item["path"].startswith(dest+"/static/") and ".." not in item["path"].split("/")
+              and item["path"].lower().endswith((".js",".mjs",".css",".woff2",".woff",".png",".jpg",
+                ".jpeg",".gif",".ico",".webp",".ttf",".otf",".avif",".svg",".webmanifest",".wasm")))
+              for item in build["files"]), "模板交付内容超出范围")
+    check(sum(x["path"]==dest+"/index.html" for x in build["files"])==1, "静态首页丢失或重复")
+
+
 def verify_delivery(env):
+    for build in env.get("static_builds",[]):
+        verify_build_assets(build)
     receipt=env.get("static_delivery")
-    if not receipt:return
+    if not receipt:
+        check(not any(row.get("delivery") and row.get("state")=="ready" for row in env.get("static_builds",[])),
+              "已构建的模板缺少交付记录")
+        return
     check(receipt.get("state") in ("unbound","matched","staged","unconfirmed"),"静态资源状态异常")
     if receipt["state"]=="unbound":
         check(receipt["error"] and not receipt.get("files"),"未绑定资源有交付记录")
@@ -2277,10 +2332,18 @@ def verify_delivery(env):
     check(re.fullmatch(r"/(?:[\w-]+/)*(?:static|assets)/",prefix)
           and re.fullmatch("[0-9a-f]{64}",receipt["settings_sha256"]),"静态资源入口依据不明")
     material={}
+    indexes=[]
     for build in env["static_builds"]:
-        if build.get("state")!="ready" or not build.get("vite"):continue
+        if build.get("state")!="ready" or not (build.get("vite") or build.get("delivery")):continue
         dest=build["output"]
-        check(dest==build["vite"]["destination"] and re.fullmatch(r"[\w-]+(?:/[\w-]+)*",dest)
+        if build.get("delivery"):
+            verify_template_build(build,prefix)
+            if "settings" in build["delivery"]:
+                check(not indexes and build["delivery"]["settings"]==receipt["settings"] and
+                      {"path":receipt["settings"],"sha256":receipt["settings_sha256"]} in build["delivery"]["sources"],
+                      "模板使用的设置文件与资源响应不符")
+            indexes.append(dest+"/index.html")
+        else: check(dest==build["vite"]["destination"] and re.fullmatch(r"[\w-]+(?:/[\w-]+)*",dest)
               and dest.split("/").count("static")==1 and build["exit_code"]==0
               and re.fullmatch(r"[0-9a-f]{64}",build["vite"]["sha256"]) and build["phase"]=="delivered",
               "资源交付目录或构建退出码不符")
@@ -2314,6 +2377,11 @@ def verify_delivery(env):
     check(links,"没有可用静态文件")
     if receipt["state"]!="matched":return
     probes=receipt["observations"]
+    if indexes:
+        check(len(indexes)==1 and receipt["document_sha256"]==material[indexes[0]]["sha256"]
+              and any(x["entry"] for x in links.values())
+              and {x["url"] for x in links.values() if x["entry"]} <= {p["url"] for p in probes},
+              "页面入口与构建模板或脚本不匹配")
     check(any(v.get("staticfiles") and v["source_readonly"] and v["name"]=="application" for v in env["services"]) and
           re.fullmatch(r"[0-9a-f]{64}",receipt["document_sha256"]) and receipt["page"]==env["readiness_history"][-1].get("landing",{}).get("path","/")
           and probes and len({o["url"] for o in probes})==len(probes) and
@@ -2583,6 +2651,25 @@ def prior_business(s, p):
     return expected
 
 
+def review_route_history(steps):
+    output=[]
+    seen=set()
+    for row in reversed(steps):
+        if row.get("status")!="executed" or row["action"]["kind"] not in ("open","home","reveal"):
+            continue
+        view=row["after"]
+        key=(row["actor"],view["path"],view.get("view_id"))
+        if not key[1] or key[1]=="[private]" or view.get("browser_error") or key in seen:
+            continue
+        seen.add(key)
+        scene=view.get("scene") or {}
+        output.append(dict(call=row["call"],actor=key[0],path=key[1],headings=scene.get("headings",[])[:2],
+                           forms=scene.get("forms",0),prerequisites=view.get("prerequisites",[]),
+                           requires_identity=bool(view.get("identity_prompt"))))
+        if len(output)==12:break
+    return output
+
+
 def verify_pilot_inputs(policy, discovery, j):
     """Reconstruct the exact sanitized planning request for each decision.
     A matching call id alone cannot validate later edits to a site's state.
@@ -2607,7 +2694,12 @@ def verify_pilot_inputs(policy, discovery, j):
           "已批准的目标未逐批记录或重复")
     cursor=0
     steps=j["steps"]
+    has_history="navigation_memory" in policy
+    if has_history:
+        check(type(policy["navigation_memory"]) is int and policy["navigation_memory"]==1,
+              "未知的页面历史版本")
     for index,b in enumerate(j["batches"]):
+        previous_views=review_route_history(steps[:cursor]) if has_history else []
         budget=b.get("browser_requests")
         if budget:
             check(type(budget["initial"]) is int and budget["initial"]==300
@@ -2624,6 +2716,10 @@ def verify_pilot_inputs(policy, discovery, j):
         batch={str(i):goals[key] for i,key in enumerate(b["goals"],1)}
         history=[]
         for r in steps[cursor:cursor+b["decisions"]]:
+            for view in [r.get("before") or {},r.get("after") or {}]:
+                if "view_id" in view:
+                    check(policy.get("local_views")==1 and positive_id(view["view_id"])
+                          and "#" not in view["path"],"页面状态编号缺少授权或无效")
             raw=r["before"].get("scene")
             if raw is not None:
                 counters={"dialogs","controls","forms","alerts","required","invalid","busy","additional_headings"}
@@ -2634,8 +2730,9 @@ def verify_pilot_inputs(policy, discovery, j):
             check("earlier_obstacles" in r and not set(r["context"])-{"evidence","recent_client_resets"},
                   "决策上下文存在未声明字段或缺失")
             evidence=r["context"]["evidence"]
-            check(evidence.get("prior_business")== (j.get("handoff") or None)
-                  and not set(evidence)-{"writes","contrasts","readbacks","prior_business"},
+            check((evidence.get("previous_views")==previous_views if has_history else "previous_views" not in evidence)
+                  and evidence.get("prior_business")== (j.get("handoff") or None)
+                  and not set(evidence)-{"writes","contrasts","readbacks","prior_business","previous_views"},
                   "模型继承的业务操作与已复核记录不符")
             check(evidence["writes"]==[x["action"]["slot"] for x in steps[:cursor]
                   if x["status"]=="executed" and x["action"]["kind"] in ("create","create_api")],
@@ -2652,6 +2749,170 @@ def verify_pilot_inputs(policy, discovery, j):
         if b["stop"]=="model_stop":
             check(b["decisions"]>0 and steps[cursor-1]["status"]=="stop","停止依据缺失")
     check(cursor==len(steps),"分组未覆盖所有决策")
+
+
+def object_origin(s, p, actor, option):
+    """Resolve a read handle from the reviewed, frozen parent and its actual events."""
+    policy = p["pilot"]
+    check(type(policy.get("object_reads")) is int and policy["object_reads"] == 1
+          and policy.get("handoff_version") == 1 and policy.get("decision_version") == 2,
+          "未授权的跨阶段读取")
+    c = numbered(p["automation"]["transfers"]["cases"], option["root"])["contract"]
+    contract = digest(c)
+    parents = [r for r in s["transfer_results"] if r["contract"] == contract]
+    check(len(parents) == 1 and actor in (c["writer"], c["reader"], c["control"]),
+          "读取角色或父对象不唯一")
+    parent = parents[0]
+    check(parent["parent"] == digest(p) and parent["state"] in ("observed", "verified")
+          and parent["chain"] == digest(parent["events"]) and positive_id(parent["object_id"]),
+          "缺少已复核的父记录")
+    step = option["step"]
+    check(type(step) is int and step >= 0, "对象序号无效")
+    if step:
+        work = s["scenario_execution"]
+        flows = [row for row in work["flows"] if row["contract"] == contract]
+        check(work["parent"] == parent["parent"] and work["chain"] == digest(work["flows"])
+              and len(flows) == 1 and flows[0]["parent_id"] == parent["object_id"]
+              and flows[0]["parent_chain"] == parent["chain"], "后续操作未绑定对应父对象")
+        rounds = flows[0]["rounds"]
+        source = numbered(rounds, step)
+        check(source["state"] == "observed" and source["readback"] is True
+              and source["chain"] == digest(source["events"]) and positive_id(source["object_id"])
+              and source["depends_on"] == digest(rounds[:step-1]), "子对象缺少已完成的读回记录")
+        op = source["operation"]
+        path, sample = op["collection"], op["sample"]
+        expected = source["form_sha256"]
+        phase = "writer_read"
+    else:
+        source = parent
+        path, sample = c["path"], "root"
+        expected = digest({c["field"]: parent["marker"]})
+        phase = "owner_read"
+    event = [e for e in source["events"] if e["phase"] == phase]
+    check(len(event) == 1 and event[0]["method"] == "GET" and event[0]["status"] == 200
+          and event[0]["matched"] is True and positive_id(event[0]["object_id"])
+          and event[0]["object_id"] == source["object_id"]
+          and (event[0]["fields_sha256"] == expected if step else
+               event[0]["value_sha256"] == digest(parent["marker"])
+               and event[0]["path"] == c["detail"].replace("{id}", str(source["object_id"]))),
+          "读回依据与来源对象不符")
+    check(option == dict(kind="revisit", root=option["root"], step=step,
+                         collection=path, sample=sample), "读取选项与冻结目录不符")
+    return dict(choice=option, actor=actor, chain=source["chain"], object_id=source["object_id"],
+                method="GET", path=event[0]["path"], expected_sha256=expected)
+
+
+def verify_object_read(s, p, actor, option, r):
+    origin = object_origin(s, p, actor, option)
+    receipt = r["object_receipt"]
+    status, size = receipt["status"], receipt["size"]
+    received, fields = receipt["received_id"], receipt["fields_sha256"]
+    check(r["actor"] == actor and type(status) is int and 100 <= status <= 599
+          and type(r["http"]) is int and r["http"] == status
+          and type(size) is int and size >= 0
+          and isinstance(receipt["response_sha256"], str)
+          and re.fullmatch("[0-9a-f]{64}", receipt["response_sha256"])
+          and (received is None or positive_id(received))
+          and fields in (None, origin["expected_sha256"])
+          and (size > 0 or (receipt["response_sha256"] == sha(b"") and received is fields is None)),
+          "对象复读响应无效")
+    same = status == 200 and received == origin["object_id"] and fields == origin["expected_sha256"]
+    expected = dict(origin, status=status, size=size, response_sha256=receipt["response_sha256"],
+                    received_id=received, fields_sha256=fields, same=same)
+    feedback = dict(actor=actor, counts={}, channel="api", path="[object]", same_object=same)
+    check(digest(receipt) == digest(expected) and digest(r["after"]) == digest(feedback),
+          "对象复读与实际证据不一致")
+
+
+def review_object_options(s, p, r, dispatched):
+    actor = r["actor"]
+    offered = set()
+    for item in r.get("choices", []):
+        if item.get("kind") == "revisit":
+            object_origin(s, p, actor, item)
+            key = (actor, item["root"], item["step"])
+            check(key not in dispatched and key not in offered, "同一身份重复索取对象读取权")
+            offered.add(key)
+    act = r.get("action") or {}
+    if act.get("kind") != "revisit" or r["status"] != "executed":
+        check("object_receipt" not in r, "未完成读取却存在成功回执")
+    if act.get("kind") != "revisit" or "authorization" not in r:
+        return
+    key = (actor, act["root"], act["step"])
+    check(key in offered and digest(act) == digest(numbered(r["choices"], r["move"]["choice"])),
+          "复读操作超出本次实际选择")
+    dispatched.add(key)
+    if r["status"] == "executed":
+        verify_object_read(s, p, actor, act, r)
+
+
+def review_form_options(policy, step, known):
+    """Check server receipt, selected marker and the public, value-free form record."""
+    enabled = "form_version" in policy
+    if enabled:
+        check(type(policy["form_version"]) is int and policy["form_version"]==1
+              and policy.get("scene_version")==1 and policy.get("decision_version")==2,
+              "未知的表单观测版本")
+    before=step["before"]
+    for view in [before,step.get("after") or {}]:
+        if "linked_records" in view:
+            check(enabled and type(view["linked_records"]) is dict and view["linked_records"]
+                  and not view.get("identity_prompt") and view["path"]!="[private]"
+                  and all(re.fullmatch("R[1-9][0-9]*",k) and type(items) is list and items
+                          and all(re.fullmatch("[0-9a-f]{64}",x) for x in items)
+                          and type(view["counts"][k]) is int and len(items)==view["counts"][k]
+                          for k,items in view["linked_records"].items()),
+                  "详情链接与精确标记计数不符")
+        if "prerequisites" in view:
+            rows=view["prerequisites"]
+            check(enabled and not view.get("identity_prompt") and type(rows) is list and rows
+                  and all(set(v)=={"field","available"}
+                          and re.fullmatch("[A-Za-z][a-zA-Z_-]{0,32}",v["field"])
+                          and not re.search("(?i)passw|secret|token|csrf|credential|mail|address|auth|session|account",v["field"])
+                          and type(v["available"]) is int and v["available"]>=0 for v in rows),
+                  "前置字段记录无效")
+    for choice in step["choices"]:
+        typ=choice.get("source")
+        if typ not in ("blank_form","simple_query"):
+            continue
+        keys={"kind","source","path","field","method","label","slot"}
+        check(enabled and not before.get("identity_prompt") and before["path"]!="[private]"
+              and re.fullmatch(r"/[a-zA-Z][\w/-]*/?",choice["path"]),
+              "表单入口未授权或不明确")
+        if typ=="blank_form":
+            check(set(choice)==keys|{"shape","encoding"} and choice["kind"]=="create"
+                  and choice["method"]=="post"
+                  and re.search(r"(?i)(?:^|[/_-])(?:new|add|create)(?:$|[/_-])|新建|新增|创建",before["path"])
+                  and re.fullmatch("(?i)name|title|label|summary|subject|caption|heading",choice["field"])
+                  and re.fullmatch(r"(?i)(?:save|add|create|new)(?: (?:new )?[a-z]{2,24}){0,2}|(?:保存|新增|新建|创建)[一-龥]{0,10}",choice["label"])
+                  and re.fullmatch("[a-f0-9]{64}",choice["shape"])
+                  and re.fullmatch("R[1-9][0-9]*",choice["slot"])
+                  and choice["encoding"] in ("multipart/form-data","application/x-www-form-urlencoded"),
+                  "临时记录表单授权无效")
+        else:
+            check(set(choice)==keys and choice["kind"]=="search" and choice["method"]=="get"
+                  and choice["label"]=="检索"
+                  and re.search(r"(?i)/(?:search|find|lookup|query|filter)/?$",choice["path"])
+                  and re.fullmatch("(?i)q|s|query|term|search|text|filter|keyword",choice["field"])
+                  and (choice["slot"] in ("absent","clear") or choice["slot"] in known),
+                  "检索入口或对象无效")
+    act=step.get("action") or {}
+    typ=act.get("source")
+    if "form_proof" in step or (typ=="blank_form" and step["status"]=="executed"):
+        check(enabled and typ=="blank_form" and act in step["choices"]
+              and type(step["http"]) is int and 200<=step["http"]<400
+              and step["form_proof"].get("payload_checked") is True
+              and step["form_proof"]==dict(status=step["http"],marker_sha256=digest(step["marker"]),
+                      shape=act["shape"],actor=step["actor"],path=act["path"],field=act["field"],
+                      payload_checked=True),"表单提交与已授权字段或回执不符")
+    if typ=="simple_query" and step["status"]=="executed":
+        slot=act["slot"]
+        check(step["http"]==200 and step["after"]["path"]==act["path"] and
+              ((slot=="absent" and re.fullmatch("qa-[a-f0-9]{16}",step["query"])
+                and step["query"] not in known.values()) or
+               (slot=="clear" and step["query"]=="") or
+               (slot in known and step["query"]==known[slot])),
+              "检索回执与授权对象不符")
 
 
 def verify_pilot(s, p):
@@ -2684,7 +2945,7 @@ def verify_pilot(s, p):
         setup = p["automation"]["environment"]["onboarding"]
         check(setup["state"] == "verified" and
               policy["session_entry"] == d["session_entry"] ==
-              {"actor": setup["actor"], "path": setup["comparison_path"]} and
+              p["automation"]["environment"].get("prepared_entry",{"actor": setup["actor"], "path": setup["comparison_path"]}) and
               setup["actor"] != "anonymous" and setup["actor"] in policy["actors"],
               "探索入口与会话核实依据不符")
     refs = {x["id"]: x["refs"] for x in d.get("blueprints", [])}
@@ -2774,6 +3035,11 @@ def verify_pilot(s, p):
     routes = d.get("inventory", {}).get("routes", [])
     cursors = {}
     last_group = None
+    dispatched_reads = set()
+    if "object_reads" in policy:
+        check(type(policy["object_reads"]) is int and policy["object_reads"] == 1
+              and policy.get("handoff_version") == 1 and policy.get("decision_version") == 2,
+              "未知的跨阶段读取协议")
     for n, r in enumerate(j["steps"], 1):
         call = calls[n - 1]
         leaf = call.get("underlying_call") or {}
@@ -2787,6 +3053,8 @@ def verify_pilot(s, p):
             in ("stop", "blocked", "executed", "dispatched", "thinking"),
             "探索步骤无效",
         )
+        review_object_options(s, p, r, dispatched_reads)
+        review_form_options(policy,r,{k:j["steps"][w[0]-1]["marker"] for k,w in writes.items()})
         if policy.get("directory_version") == 1:
             check(actor == r["actor"], "角色切换与上一操作不一致")
             if last_group != r["batch"]:
@@ -2874,6 +3142,7 @@ def verify_pilot(s, p):
                 "create",
                 "create_api",
                 "read_api",
+                "revisit",
             )
             and r["after"]["actor"] == (a["actor"] if kind == "switch" else r["actor"])
             and r["after"]["actor"] in policy["actors"],
@@ -3277,10 +3546,95 @@ def verify_go_deployment(env, plan):
     verify_bun_assets(env, plan["bun_assets"])
 
 
+def preference_receipt(env,row,action):
+    import re
+    setup=env["onboarding"]
+    data=row["observed"]
+    redirects=data["redirects"]
+    path=action["path"]
+    allowed={"language","lang","locale","timezone","time_zone","time_zone_id","region","skin","theme","color_scheme","date_format","time_format","week_start"}
+    check(env["environment"]=="isolated" and setup["state"]=="verified" and
+          data["session"]==setup["actor"]=="member" and data["entry"]==setup["comparison"][0]["path"]
+          and data["identity_verified"] is data["unchanged"] is True and data["snapshot"]==env["snapshot"]
+          and action["kind"]=="initial_preferences" and action["method"]=="POST" and action["strategy"]=="unchanged_defaults"
+          and action["preferences"]==data["controls"]==sorted(set(data["controls"])) and set(data["controls"])<=allowed
+          and data["controls"] and re.fullmatch(r"/(?:[a-z]{2}(?:[-_][a-z]{2})?/)?(?:setup|first[-_]?run|onboarding|wizard|welcome)/(?:profile|preferences|region|localization|locale|settings|appearance)/?",path,re.I)
+          and data["document"]==path and data["requested"]==redirects[0]["path"]=="/"
+          and len(redirects)>=2 and redirects[-1]=={"path":path,"status":200} and data["status"]==200
+          and all(hop["status"] in (301,302,303,307,308) and re.fullmatch(r"/[\w./-]*",hop["path"]) for hop in redirects[:-1]),
+          "偏好准备缺少成员身份、首页重定向或有效字段范围")
+    if row["state"]=="blocked":
+        check(row.get("error") and not env.get("prepared_entry"),"不完整偏好错误地用于后续探索")
+        return
+    result=row["result"]
+    submission=result["submission"]
+    requests=result["requests"]
+    confirm=result["confirmation"]
+    m,a=confirm["comparison"]
+    dest=result["entry"]
+    check(row["state"]=="advanced" and env["prepared_entry"]=={"actor":"member","path":dest}
+          and dest not in (path,data["entry"]) and result["redirected_to"] not in (path,data["entry"])
+          and digest({k:v for k,v in result.items() if k!="digest"})==result["digest"]
+          and submission["path"]==path and submission["method"]=="POST" and 200<=submission["status"]<400
+          and type(submission["count"]) is int and submission["count"]==1
+          and requests.get("POST "+path+" "+str(submission["status"]))==1
+          and sum(v for k,v in requests.items() if k.startswith("POST "))==1
+          and all(requests.get("GET "+h["path"]+" "+str(h["status"]),0)>=1 for h in redirects)
+          and sum(v for k,v in requests.items() if k.startswith("GET / "))>=2
+          and requests.get("GET "+dest+" 200",0)>=1
+          and result["reentry"]=={"path":dest,"status":200} and confirm["comparison_path"]==dest
+          and sum(v for k,v in confirm["requests"].items() if k.startswith("GET "+dest+" "))>=2
+          and m["path"]==dest and m["status"]==200 and m["actor"]=="member" and not m["sign_in"]
+          and a["actor"]=="anonymous" and not a["signals"] and a["status"] in (200,401,403)
+          and m["view_sha256"]!=a["view_sha256"] and all(re.fullmatch("[0-9a-f]{64}",q["view_sha256"]) for q in (m,a))
+          and (m["signals"] or (a["sign_in"] and a["path"]!=dest)),
+          "默认偏好单次提交、应用重入或独立身份对照不完整")
+
+
+def verify_time_install(p,root=None):
+    from datetime import datetime,timezone
+    environment=p.get("automation",{}).get("environment") or {}
+    project=p.get("project") or {}
+    for dep in environment.get("dependencies",[]):
+        if dep.get("source")!="npm-at-commit":
+            continue
+        source=project["provenance"]
+        paths=sorted({project["workdirs"][name] for name,image in project["runners"].items()
+                      if image==dep["image"] and name in project["workdirs"]})
+        check(dep["commit"]==source["commit"] and re.fullmatch("[0-9a-f]{40}",source["commit"])
+              and dep["stack"]=="js" and source["anonymous"] is True and dep["origin"] in ("cached","built")
+              and re.fullmatch("sha256:[a-f0-9]{64}",dep["image"])
+              and dep["committed_at"]==source["committed_at"] and type(dep["committed_at"]) is int
+              and dep["before"]==datetime.fromtimestamp(source["committed_at"],timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+              and dep["lifecycle"]=="disabled" and set(dep["files"])=={"package.json","package-lock.json"}
+              and all(re.fullmatch("[0-9a-f]{64}",dep[k]) for k in ("manifest","package_sha256","lock_sha256","tree_sha256"))
+              and all(type(dep[k]) is int and dep[k]>=0 for k in ("installed","omitted_optional","required"))
+              and dep["installed"]>=dep["required"],"npm 提交时间、安装镜像或锁定清单未核实")
+        if dep.get("directory") is not None:
+            if paths:
+                check(dep["directory"] in paths,"npm 恢复目录未绑定运行器")
+            paths=[dep["directory"]]
+        check(paths, "npm 恢复缺少快照目录")
+        if root is not None:
+            root=root.resolve(strict=True)
+            for rel in paths:
+                folder=(root/rel).resolve(strict=True)
+                lock=(folder/"package-lock.json").resolve(strict=True)
+                package=(folder/"package.json").resolve(strict=True)
+                check(lock.is_relative_to(root) and package.is_relative_to(root) and sha(lock.read_bytes())==dep["lock_sha256"]
+                      and sha(package.read_bytes())==dep["package_sha256"],"npm 锁文件与快照不一致")
+                nodes=json.loads(lock.read_bytes())["packages"]
+                check(dep["installed"]+dep["omitted_optional"]==len(nodes)-1
+                      and dep["required"]==sum(1 for k,v in nodes.items() if k and v.get("optional") is not True),
+                      "npm 可选与必要安装计数不符")
+
+
 def verify_recovery_trial(env, row, action):
     kind=action["kind"]
     services=env.get("services",[])
     trial=row.get("trial")
+    if kind=="initial_preferences":
+        return preference_receipt(env,row,action)
     if kind=="declared_seed":
         check(row["observed"]["snapshot"]==env["snapshot"] and
               re.fullmatch(r"(?:create|seed|populate|initialize|init|load|setup)_(?:default_)?(?:roles|groups|categories|defaults|reference_data|initial_data|currencies|units|languages|countries|lookups|statuses|types)",action["command"])
@@ -3376,6 +3730,7 @@ def verify_recovery_trial(env, row, action):
 
 def verify_deployment_sources(root,p):
     root=root.resolve(strict=True)
+    verify_time_install(p,root)
     env=p.get("automation",{}).get("environment") or {}
     for row in p.get("automation",{}).get("transfers",{}).get("rounds",[]):
         for opt in row["options"]:
@@ -3396,6 +3751,11 @@ def verify_deployment_sources(root,p):
         for item in delivery.get("files",[]):
             if item.get("origin")=="django-static":
                 files.append((item["source"],item["sha256"]))
+        for build in env["static_builds"]:
+            if build.get("delivery"):
+                files.extend((f["path"],f["sha256"]) for f in build["delivery"]["sources"])
+            if (build.get("build_cache") or {}).get("config_sha256"):
+                files.append((build["workdir"]+"/nuxt.config.js",build["build_cache"]["config_sha256"]))
         files.extend((r["vite"]["config"],r["vite"]["sha256"]) for r in env["static_builds"] if r.get("vite"))
         for key,expected in files:
             source=(root/key).resolve(strict=True)
@@ -3423,6 +3783,10 @@ def verify_recovery(s, p):
     a = p.get("automation") or {}
     env = a.get("environment") or {}
     history = env.get("recovery", [])
+    advanced=[r for r in history if r.get("state")=="advanced"]
+    check(len(advanced)==int("prepared_entry" in env) and
+          all(numbered(r["options"],r["selection"]["choice"])["kind"]=="initial_preferences" for r in advanced),
+          "后续入口没有唯一的准备回执")
     calls = s.get("model", {}).get("calls", [])
     receipts = s.get("design_review", [])
     cmd = a.get("command")
@@ -3487,7 +3851,7 @@ def verify_recovery(s, p):
                         check(row["state"] != "observed", "错误的观察回执")
                 check(
                     bool(i)
-                    == (row["state"] in ("ready", "verified", "selected", "blocked", "observed", "seeded", "present", "unconfirmed")),
+                    == (row["state"] in ("ready", "verified", "selected", "blocked", "observed", "seeded", "present", "unconfirmed", "advanced")),
                     "恢复方式与选择不符",
                 )
                 if row.get("builds"):
@@ -4094,6 +4458,32 @@ def transfer_result(result,contract,option,actors,parent,version):
           "读回、反例或证据不足，不能支持所报的跨角色结论")
 
 
+def member_read_basis(option, choice):
+    if not choice["role_number"]:return
+    add=numbered(option["refs"],choice["boundary_ref"])
+    read=numbered(option["refs"],choice["read_ref"])
+    if (read["path"]!=add["path"] or read["sha256"]!=add["sha256"] or
+        not 0<read["line"]-add["end"]<=8):return
+    resource=option["path"].rstrip("/").split("/")[-1].lower()
+    if len(resource)<3 or re.fullmatch(
+        r"(?:api|v\d+|new|create|add|index|home|list|detail|custom|default|search|all|active|open|public|general)",resource):
+        return
+    noun=r"[\s_-]*".join(map(re.escape,re.split("[-_]",re.sub(r"(?<!s)s$","",resource))))+r"s?"
+    add_text=" ".join(add["quote"].replace("*","").split())
+    read_text=" ".join(read["quote"].replace("*","").split())
+    if not (re.search("(?i)(?<![a-z0-9])"+noun+"(?![a-z0-9])",add_text)
+            and re.search(r"(?i)\b(?:members?|collaborators?|participants?)\b|成员|协作者",add_text)
+            and re.search(r"(?i)\badd(?:ed|ing)?\b|添加|加入",add_text)
+            and not re.search(r"(?i)\b(?:no|never|without|only their|their own|its own|not|cannot|denied|restricted to|assigned to)\b|不得|无法|不能|仅自己", add_text)):
+        return
+    if not re.fullmatch(r"(?i)(?:now |then )?(?:the |a )?(?:new(?:ly added)? |added )"
+                        r"(?:members?|users?|participants?|collaborators?) (?:can|may) "
+                        r"(?:now )?(?:access|read|view|see|open) (?:the |this |that )?"+noun+r"[.!]?",read_text):
+        return
+    return dict(kind="member_read", read_ref=choice["read_ref"],add_ref=choice["boundary_ref"],
+                basis=digest([add,read]),control="observed_only")
+
+
 def verify_transfers(s,p):
     calls=(s.get("model") or {}).get("calls",[])
     ids=[i for i,c in enumerate(calls,1) if c["task"]=="transfer_plan"]
@@ -4180,7 +4570,19 @@ def verify_transfers(s,p):
         markers.add(result["marker"])
         row=next(r for r in journal["rounds"] if r["call"]==case["call"])
         choice=numbered(row["selection"]["cases"],case["number"])
-        transfer_result(result,c,numbered(row["options"],choice["resource"]),actors,s["digest"],version)
+        option=numbered(row["options"],choice["resource"])
+        transfer_result(result,c,option,actors,s["digest"],version)
+        claim=None
+        if "member_scope_version" in journal:
+            check(type(journal["member_scope_version"]) is int and journal["member_scope_version"]==1
+                  and version==2,"未知成员读回协议")
+            if c["mode"]=="membership" and result["state"]=="observed":
+                basis=member_read_basis(option,choice)
+                if basis:
+                    claim=dict(**basis,status="verified",reader=c["reader"],
+                               object_id=result["object_id"],chain=result["chain"])
+        check(result.get("read_claim")==claim and (claim is not None or "read_claim" not in result),
+              "成员读取结论缺少独立依据或夸大了对照结果")
 
 
 def check_collection(row):
@@ -4888,6 +5290,7 @@ def verify_continuation(s, p):
 
 
 def verify_inventory(s, p):
+    verify_time_install(p)
     verify_visibility(s,p)
     verify_delivery(p.get("automation",{}).get("environment") or {})
     verify_transfers(s,p)
@@ -5251,6 +5654,7 @@ def verify_native_only(s, p, f):
             )
             continue
         verify_go_events(report)
+        verify_build_assets(report)
         verify_jest_suites(report)
         if report.get("preparation"):
             if (p.get("automation") or {}).get("deployment_protocol") == 2 and report.get("format") == "build":
@@ -5774,12 +6178,54 @@ def scoped_source(source, p, rows):
     )
 
 
+def review_interruption(m, s):
+    """Validate the checkpoint boundary without adjudicating unfinished effects."""
+    stamp = s["interruption"]
+    p = s["plan"]
+    approval = s.get("approval") or {}
+    check(s["status"] in ("interrupted", "blocked") and s["integrity"] is False
+          and s["decision"] == s["project_decision"] == "inconclusive" and s.get("finished")
+          and s.get("workflow_state") != "COMPLETED" and stamp["prior_state"] == s.get("workflow_state")
+          and stamp["reason"] == "workflow_incomplete" and stamp["replayed"] is False
+          and type(stamp["version"]) is int and stamp["version"] == 1,
+          "中断证据不应出现已完成裁决")
+    check(s["digest"] == digest(p) == m["digest"] == stamp["plan_digest"]
+          and p["input"] == s["input"] and p.get("automation") == s.get("automation")
+          and stamp["approved_digest"] == approval.get("digest")
+          and (not approval or approval["digest"] == s["digest"])
+          and all(stage.get("status") != "running" for stage in s["stages"]),
+          "中断方案、原审批或阶段记录不一致")
+    pending = []
+    for key in ("automation", "pilot", "transfer_results", "scenario_execution", "visibility_results",
+                "publication_result", "command_result", "lookup_result", "live_decisions", "adaptive"):
+        stack = [("/" + key, s.get(key))]
+        while stack:
+            current, item = stack.pop()
+            if isinstance(item, dict):
+                status = item.get("state")
+                if ((item.get("status") in ("thinking", "dispatched") and "call" in item)
+                        or (status in ("planning", "pending", "selected", "executing")
+                            and set(item).intersection({"call", "method", "options", "sources", "input_digest"}))):
+                    pending.append(current)
+                stack.extend((current + "/" + k.replace("~", "~0").replace("/", "~1"), v)
+                             for k, v in item.items())
+            elif isinstance(item, list):
+                stack.extend((current + "/" + str(n), v) for n, v in enumerate(item))
+    check(sorted(pending) == stamp["pending"], "未确认调度记录不符")
+    return dict(id=s["id"], decision="inconclusive", verified=False, status=s["status"],
+                pending=len(pending), gap_count=len(s.get("gaps", [])),
+                reason="只核对中断时的归档与冻结方案，未确认在途操作，未核验业务结论")
+
+
 def review(path, source=None):
     m, f = unpack(path)
     s = f["workflow.json"]
     check(
         m["format_version"] == "fusion-v1" and s["id"] == m["id"], "归档类型或编号不符"
     )
+    if "interruption" in s:
+        check(source is None, "中断归档仅支持状态复核，不能据此核验整个源码和业务结果")
+        return review_interruption(m, s)
     if source is not None:
         check("automation" in s and "plan" in s, "需要已冻结的自动验收快照")
     if "plan" not in s:
@@ -5836,6 +6282,8 @@ def review(path, source=None):
     }
     if (s.get("publication_result") or {}).get("article"):
         scoped_observations["article"] = s["publication_result"]["article"]["state"]
+    for index, item in enumerate(s.get("visibility_results", []), 1):
+        scoped_observations[f"visibility_{index}"] = item["state"]
     references = []
     transfers=p.get("automation",{}).get("transfers",{})
     for row in transfers.get("rounds",[]):
@@ -5962,6 +6410,7 @@ def review(path, source=None):
         tests = report.get("tests", [])
         allowed = {key + " not set" for key in p["input"].get("external_keys", [])}
         verify_go_events(report)
+        verify_build_assets(report)
         verify_node_phases(report)
         if "subtests" in report:
             n = report["subtests"].get("passed")

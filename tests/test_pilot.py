@@ -45,6 +45,7 @@ async def site(
     delayed=False,
     signin=False,
     refuse=False,
+    tabs=False,
 ):
     values = []
     app = web.Application()
@@ -67,6 +68,9 @@ async def site(
                 text='<input placeholder="Username"><input type="password">',
                 content_type="text/html",
             )
+        if tabs:
+            body += """<button role="tab" type="button"
+                onclick="location.hash='panel=private_cookie_A';this.innerText='Details'">Summary</button>"""
         if delayed:
             body += "<script>const f=document.querySelector('form'); f.onsubmit=e=>{e.preventDefault();setTimeout(()=>f.submit(),430)}</script>"
         return web.Response(text=body + "</ul></main>", content_type="text/html")
