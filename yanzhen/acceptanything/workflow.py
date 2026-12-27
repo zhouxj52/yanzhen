@@ -464,22 +464,10 @@ class Job:
                 progress()
 
             async def read_basis():
-                previous={}
-                prior_designs={}
-                if self.req.resume_reading:
-                    from .checkpoint import index
-                    try:
-                        old=await self.thread(load,self.req.resume_reading,True)
-                        require(old["request"]["repository"]==self.req.repository and old["request"].get("brief","")==self.req.brief,"仓库或独立依据变化")
-                        previous=index(old,self.project)
-                        if self.req.resume_design:
-                            from .checkpoint import designs
-                            require(old["id"]==self.req.resume_reading and
-                                    old["request"]["scope_confirmed"]==self.req.scope_confirmed,
-                                    "来源任务或范围不同")
-                            prior_designs=designs(old,self.project)
-                    except Exception as exc:
-                        self.gap("checkpoint","历史证据无法复用 "+type(exc).__name__,kind="coverage")
+                from .checkpoint import restore
+                previous, prior_designs, note = await self.thread(restore, load, self.req, self.project)
+                if note:
+                    self.scope.report["resume"] = note
                 try:
                     await exploration.interpret(
                         self.scope, self.flow_model, progress, previous=previous,

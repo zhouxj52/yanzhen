@@ -987,8 +987,18 @@ dialog textarea {
 input[type="checkbox"] {
   accent-color: #454bc5;
 }
-#refs select {
-  width: 95px;
+#independent {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+#historyNote {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.6;
+}
+#historyChoice {
+  margin-top: 6px;
 }
 #panel img {
   width: 100%;
@@ -1208,10 +1218,12 @@ button:focus-visible {
   font-size: 12px;
 }
 #refs input {
+  flex: 1 1 0;
   min-width: 0;
 }
 #refs select {
-  width: auto;
+  flex: 0 0 86px;
+  width: 86px;
 }
 
 .drafts, .draft-trace, #panelTitle {

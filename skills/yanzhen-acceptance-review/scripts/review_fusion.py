@@ -583,6 +583,62 @@ def sealed_drafts(s,d,calls):
     return resolved
 
 
+def verify_pending(s, d, batch, material):
+    row=batch.get("pending_origin") or {}
+    note=d.get("resume") or {}
+    origin=row.get("origin") or {}
+    check(note.get("parent") and row.get("parent")==s["request"]["resume_reading"]==note["parent"]
+          and row.get("archive")==note["archive"] and row["material"]==material
+          and row.get("seal")==digest({k:v for k,v in row.items() if k!="seal"})
+          and re.fullmatch("[a-f0-9]{32}",origin["parent"])
+          and re.fullmatch("[a-f0-9]{64}",origin["archive"])
+          and origin["parent"]!=s["id"]
+          and (origin["parent"]!=note["parent"] or origin["archive"]==note["archive"])
+          and ("number" not in origin or (type(origin["number"]) is int and origin["number"]>0))
+          and batch.get("unknown") is True and batch.get("reason")=="unknown_prior"
+          and batch.get("state")=="deferred"
+          and not any(k in batch for k in ("call","answer","checkpoint","error","accepted","selected")),
+          "待核对的历史请求与来源、材料或调用记录不一致")
+    for c in (s.get("model") or {}).get("calls",[]):
+        leaf=c.get("underlying_call") or c
+        for k in ("call_id","request_id","early_turn_id"):
+            check(not origin.get(k) or leaf.get(k)!=origin[k],"重复计入未知请求")
+
+
+def verify_resume(s,d):
+    # Pre-receipt archives can have reading checkpoints without a resume note.
+    note=d.get("resume")
+    rows=d.get("reading",[])+d.get("draft_batches",[])
+    if note is None:
+        check(not any("pending_origin" in r for r in rows),"缺少历史调用来源")
+        return
+    req=s["request"]
+    check(note["version"]==1 and req["ref_kind"]=="commit"
+          and note["parent"]==req["resume_reading"]!=s["id"]
+          and note["design"] is req.get("resume_design",False)
+          and re.fullmatch("[0-9a-f]{32}",note["parent"]),"历史任务标识不符")
+    if "fallback" in note:
+        check(note["fallback"] in ("archive","parent","repository","requirements","revision",
+                                   "snapshot","approval","version")
+              and "archive" not in note and "design_fallback" not in note
+              and not any("checkpoint" in r or "pending_origin" in r for r in rows),
+              "不可复用的来源仍带有历史回答")
+        return
+    check(re.fullmatch("[0-9a-f]{64}",note["archive"])
+          and req["ref"]==s["plan"]["project"]["provenance"]["commit"]
+          and all(r["checkpoint"]["archive"]==note["archive"] for r in rows if "checkpoint" in r)
+          and (not "design_fallback" in note or
+               note["design"] and note["design_fallback"] in ("scope","design")
+               and not any("checkpoint" in r for r in d.get("draft_batches",[]))),
+          "续读与历史设计的来源不一致")
+    for row in d.get("reading",[]):
+        if "pending_origin" in row:
+            verify_pending(s,d,row,digest(row["sources"]))
+    for row in d.get("draft_batches",[]):
+        if "pending_origin" in row:
+            verify_pending(s,d,row,row["material"])
+
+
 def verify_drafts(s, d):
     if "draft_batches" not in d and "blueprints" not in d:
         return
@@ -590,7 +646,7 @@ def verify_drafts(s, d):
     items = {i["id"]: i for i in d["obligations"]}
     batches = d["draft_batches"]
     archived=sealed_drafts(s,d,calls)
-    fresh=[b for b in batches if "checkpoint" not in b]
+    fresh=[b for b in batches if "checkpoint" not in b and "pending_origin" not in b]
     check(
         all(type(b.get("call")) is int for b in fresh)
         and [b["call"] for b in fresh]
@@ -616,7 +672,12 @@ def verify_drafts(s, d):
     seen = set()
     retry = None
     for b in batches:
-        call = b["call"]
+        pending="pending_origin" in b
+        if pending:
+            check(v2 and b["attempt"]==1 and b["declined"]==[] and not b["rejected"]
+                  and "outline_prompt" in d, "暂缓设计只允许引用未决的首批材料")
+            verify_pending(s,d,b,b["material"])
+        call = b.get("call")
         origin=archived.get(call)
         ledger=[origin["call"]] if origin else calls
         records=[origin["record"]] if origin else s.get("design_review",[])
@@ -644,7 +705,7 @@ def verify_drafts(s, d):
                 and not any(items[k].get("conflict") for k in b["sources"]),
                 "草案输入材料有变化",
             )
-            call_row=ledger[current_number-1]
+            call_row={} if pending else ledger[current_number-1]
             proof=call_row.get("underlying_call") or {}
             if "outline_prompt" in d or "input_digest" in b or "input_digest" in call_row or "input_digest" in proof:
                 recipe=d["outline_prompt"]
@@ -674,6 +735,8 @@ def verify_drafts(s, d):
             else:
                 check(b["attempt"] == 2 and retry == material, "草案重试无依据")
             retry = None
+            if pending:
+                continue
             c = ledger[current_number - 1]
             known = not _batch_unknown(c)
             if b["state"] == "unavailable":
@@ -2506,6 +2569,9 @@ def verify_reading(s, d):
                 "历史阅读回执不符",
             )
             raw = prior["record"]["unvalidated_model_candidate"]
+            if ("answer_digest" in metadata or metadata.get("provider")=="codex_sol"
+                or metadata.get("profile")=="codex-stdio-text/1"):
+                check(metadata.get("answer_digest")==digest(raw),"历史原文回答摘要不符")
         else:
             check("call" in batch, "原文阅读缺少调用编号")
             n = batch["call"]
@@ -8192,6 +8258,7 @@ def verify_inventory(s, p):
     if "baseline" not in a:
         return
     d = a.get("discovery", {"obligations": a["baseline"], "cases": []})
+    verify_resume(s, d)
     verify_reading(s, d)
     verify_features(d)
     verify_onboarding(p)

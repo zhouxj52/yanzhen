@@ -375,6 +375,8 @@ async def interpret(
         prior = (previous or {}).get(material)
         if material in unknown_material or (prior and prior.get("unknown")):
             receipt.update(state="deferred", reason="unknown_prior", unknown=True)
+            if prior and prior.get("pending_origin"):
+                receipt["pending_origin"] = prior["pending_origin"]
             continue
         if prior:
             try:

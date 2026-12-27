@@ -61,7 +61,15 @@
           /></label>
           <div id="independent">
             <label>必验要求（选填，每行一项）<textarea id="brief" rows="3" placeholder="[R1] GET /health 返回 200&#10;[R2] 访客不能修改记录"></textarea></label>
-            <label><input type="checkbox" id="confirmed"> 确认以上要求覆盖本次交付范围</label>
+            <label class="flex check"><input type="checkbox" id="confirmed"> 确认以上要求覆盖本次交付范围</label>
+            <label id="historyChoice" hidden>原文与设计
+              <select id="historyMode">
+                <option value="fresh">重新阅读和设计</option>
+                <option value="read">沿用已核对原文，重新设计</option>
+                <option value="design" id="historyDesign">沿用已核对原文和用例草案</option>
+              </select>
+              <small id="historyNote" class="muted"></small>
+            </label>
           </div>
           <div class="flex" id="refs" hidden>
             <select id="kind" aria-label="版本类型">

@@ -371,6 +371,14 @@ async def plan(scope, model, save, *, previous=None):
                 hypotheses=hypotheses(report, group),
             )
             batch.update(correction=list(feedback), input_digest=digest(request))
+            hold = (previous or {}).get("pending:" + batch["material"])
+            if hold and not attempt:
+                batch.pop("call")
+                batch.update(state="deferred", reason="unknown_prior", unknown=True,
+                             pending_origin=hold["pending_origin"])
+                batches.append(batch)
+                save()
+                break
             cached = (previous or {}).get(batch["input_digest"]) if not attempt else None
             # Accept entire design batches only after re-running today's policy.
             # Never borrow bindings, permissions, or results.

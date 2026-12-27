@@ -658,10 +658,34 @@ function recoveryPanel(s) {
     const h=handoff.selection;
     html+=card("环境受阻 · 模型研判",'<div class="basis"><p>'+esc(h.diagnosis)+'</p><p>待核对 · '+esc(h.next_evidence)+'</p><p>选读 '+h.batches.length+' 批材料 · 尚未执行</p></div>');
   }
-  const saved=s.automation?.discovery?.reading?.filter(b=>b.checkpoint)||[];
-  if(saved.length){
-    html+=card("原文续读",'<div class="basis"><p>沿用 '+saved.length+' 批已核对原文 · 本次重新执行</p>'+
-      details("历史任务与证据摘要",saved.map(b=>({job:b.checkpoint.parent,archive:b.checkpoint.archive,original:b.checkpoint.origin,call:b.checkpoint.call,accepted:b.accepted})))+'</div>');
+  const discovery = s.automation?.discovery || {};
+  const resume = discovery.resume;
+  const historyRows = (discovery.reading || []).concat(discovery.draft_batches || []);
+  const saved = (discovery.reading || []).filter(b => b.checkpoint);
+  const accepted = (discovery.draft_batches || []).filter(b => b.checkpoint);
+  const pending = historyRows.filter(b => b.pending_origin);
+  if (resume || saved.length || accepted.length) {
+    const reasons = {
+      archive: "历史归档不可用或完整性校验未通过", approval: "历史任务尚未封存或未经确认",
+      parent: "历史任务编号不符", repository: "仓库地址变化", requirements: "独立要求变化",
+      version: "原文记录版本不同", revision: "提交变化", snapshot: "源码快照变化",
+      design: "历史设计的来源校验未通过", scope: "确认范围变化"
+    };
+    const msg = resume?.fallback || resume?.design_fallback;
+    const title = resume?.fallback ? "原文与用例不沿用" :
+      resume?.design_fallback ? "设计需重新生成" : "历史回执核对";
+    const pendingRows = pending.map(b => b.pending_origin.origin);
+    html += card(title, '<div class="basis">' +
+      (msg ? '<p>' + esc(reasons[msg] || "旧记录不适用") + '</p>' : "") +
+      '<p>沿用原文 ' + saved.length + ' 批 · 沿用设计 ' + accepted.length + ' 批' +
+      (pending.length ? ' · 待核对 ' + pending.length + ' 批' : "") + '</p>' +
+      (pending.length ? '<p>旧请求尚无终态，相关批次暂缓，未再次提交。</p>' +
+        details("未决请求", pendingRows) : "") +
+      (saved.length || accepted.length ? '<p class="muted">沿用内容不计入本次调用和执行结果。</p>' +
+        details("历史任务与证据摘要", saved.concat(accepted).map(b => ({
+          job:b.checkpoint.parent, archive:b.checkpoint.archive, original:b.checkpoint.origin,
+          call:b.checkpoint.number ?? b.checkpoint.call, accepted:b.accepted
+        }))) : "") + '</div>');
   }
   const visibility=s.automation?.visibility;
   if(visibility?.cases?.length){
@@ -1860,6 +1884,7 @@ function controls(reset = true) {
   $("requirements").closest("label").hidden = auto;
   $("requirements").required = !auto;
   $("independent").hidden = !auto;
+  refreshReuse();
   $("repoTitle").textContent = auto ? "公开仓库地址" : "源码（选填）";
   $("repo").placeholder = auto
     ? "https://github.com/组织/仓库 或 GitLab 地址"
@@ -1912,7 +1937,24 @@ function controls(reset = true) {
         : "公开模型会收到需求、可见控件与接口说明。请仅使用可公开的测试数据。") +
     "自测容器无外网连接，按需连接独立的临时测试数据库。";
 }
+let checkpointSource;
+function refreshReuse() {
+  const source = checkpointSource;
+  const matching = source && $("variant").value === "auto"
+    && $("kind").value === "commit" && $("ref").value.trim() === source.commit
+    && $("repo").value.trim() === source.repository && $("brief").value === source.brief;
+  const allowDesign = matching && source.design && $("confirmed").checked === source.confirmed;
+  $("historyChoice").hidden = !matching;
+  $("historyDesign").disabled = !allowDesign;
+  const choice = $("historyMode");
+  if (!matching || (!allowDesign && choice.value === "design")) choice.value = "fresh";
+  $("historyNote").textContent = !matching ? "" :
+      choice.value === "fresh" ? "这次将重新阅读、设计和执行。"
+      : "仅沿用校验通过的原件。未决批次保留原请求，环境和执行结果重新获取。";
+}
+
 function openForm(old = null) {
+  checkpointSource = null;
   parent = old?.automation ? null : old;
   $("start").reset();
   $("formError").textContent = "";
@@ -1951,6 +1993,16 @@ function openForm(old = null) {
       ? "commit"
       : old.input.ref_kind;
     $("ref").value = old.automation.provenance?.commit || old.input.ref;
+    $("startTitle").textContent = "重新自动验收";
+    if (old.sha256 && old.approval?.approved && old.workflow_state === "COMPLETED"
+        && old.automation.provenance?.commit && old.automation.discovery?.reading_version === 2
+        && old.request && old.id) {
+      checkpointSource = {
+        id: old.id, repository: old.request.repository, brief: old.request.brief || "",
+        commit: old.automation.provenance.commit, confirmed: !!old.request.scope_confirmed,
+        design: old.request.ref_kind === "commit" && old.automation.discovery?.draft_version === 2
+      };
+    }
   }
   $("variant").options[2].disabled = false;
   controls();
@@ -2000,6 +2052,11 @@ $("start").onsubmit = async (ev) => {
         ref_kind: $("kind").value,
         ref: $("ref").value.trim(),
       });
+    refreshReuse();
+    if (checkpointSource && $("historyMode").value !== "fresh") {
+      automatic.resume_reading = checkpointSource.id;
+      automatic.resume_design = $("historyMode").value === "design";
+    }
     const x = await api(
       "jobs",
       $("variant").value === "auto" ? automatic : req,
@@ -2018,6 +2075,8 @@ $("value").oninput = () => {
   if ($("mode").value === "cloud") controls();
 };
 $("repo").oninput = () => controls(false);
+for (const field of ["kind", "ref", "brief", "confirmed", "historyMode"])
+  $(field).addEventListener("input", refreshReuse);
 document.addEventListener("click", async (ev) => {
   const el = ev.target.closest("button");
   if (!el) return;
