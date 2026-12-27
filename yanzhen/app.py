@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 import os
 import re
 
@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
-from . import __version__
+from . import __version__, store
 from .demo import router as demo_router
 from .adapters import list_adapters
 from .exports import verify_evidence
@@ -33,15 +33,18 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app):
-        manager.recover()
-        verify_service.recover()
-        fusion.recover()
-        if os.getenv("YZ_SOURCE_PREWARM") == "1":
-            verify_service.source_runs.begin_warmup()
-        yield
-        await fusion.close()
-        await verify_service.close()
-        await manager.shutdown()
+        async with AsyncExitStack() as lifetime:
+            # Hold ownership across every recoverer, live task and final archive.
+            lifetime.enter_context(store.service_owner())
+            lifetime.push_async_callback(manager.shutdown)
+            lifetime.push_async_callback(verify_service.close)
+            lifetime.push_async_callback(fusion.close)
+            manager.recover()
+            verify_service.recover()
+            fusion.recover()
+            if os.getenv("YZ_SOURCE_PREWARM") == "1":
+                verify_service.source_runs.begin_warmup()
+            yield
 
     app = FastAPI(title="验真 · 软件验收工作台", version=__version__, lifespan=lifespan)
     app.state.jobs = manager

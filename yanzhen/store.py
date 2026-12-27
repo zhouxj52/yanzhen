@@ -5,12 +5,39 @@ import json
 import re
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
+
+from filelock import FileLock, Timeout
 
 from .models import Bundle, Run
 from .settings import ARTIFACTS
 
 LOCK = threading.RLock()
+
+
+@contextmanager
+def service_owner():
+    """Only the live workspace owner may recover, mutate or seal jobs.
+
+    Keep the lock inode stable. A stale file is harmless after a process dies.
+    A new service on a different TCP port is still a competing writer.
+    """
+    root = ARTIFACTS.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(
+        root / ".workbench.lock", mode=0o600, fallback_to_soft=False, preserve_lock_file=True,
+    )
+    try:
+        lock.acquire(blocking=False)
+    except Timeout as exc:
+        raise RuntimeError(
+            "已有工作台正在使用此任务目录。请连接现有服务，或为新实例设置独立的 YZ_ARTIFACTS_DIR。"
+        ) from exc
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def safe_id(value: str) -> str:
