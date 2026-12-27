@@ -114,7 +114,7 @@ def mandate(discovery, target, *, detailed=False):
     """Bind the goal inventory and actor pool before any exploration."""
     return {
         "version": 2,
-        **({"decision_version":2,"scene_version":1,"request_scope":"batch","handoff_version":1,"local_views":1,"object_reads":1,"control_reads":1,"form_version":1,"record_version":1,"navigation_memory":1} if detailed else {}),
+        **({"decision_version":2,"scene_version":1,"request_scope":"batch","handoff_version":1,"local_views":1,"object_reads":1,"control_reads":1,"form_version":1,"record_version":1,"navigation_memory":1,"notice_version":1} if detailed else {}),
         **({"session_entry": discovery["session_entry"]} if discovery.get("session_entry") else {}),
         **({"test_identities": discovery["test_identities"]} if detailed and discovery.get("test_identities") else {}),
         "readback_version": 1,
@@ -622,7 +622,7 @@ class Explorer:
         scene = None
         if self.policy.get("scene_version")==1:
             from .pilot_scene import observe
-            scene = await observe(page,self.tool.redact)
+            scene = await observe(page,self.tool.redact,notices=self.policy.get("notice_version")==1)
         current_url = page.url
         address = in_scope_page(self.tool.policy, current_url) if local else self.tool.policy.validate(current_url)
         url = urlsplit(address)
@@ -671,6 +671,8 @@ class Explorer:
                     "e=>!e.form && !e.closest('form,a') && !e.hasAttribute('formaction')"
                 ):
                     continue
+                if self.policy.get("notice_version")==1 and await el.evaluate("e=>!!e.closest('[role=alert]')"):
+                    continue
                 label = (
                     await el.get_attribute("aria-label") or await el.inner_text()
                 ).strip()
@@ -709,7 +711,7 @@ class Explorer:
             # Do not offer a submission on a different SPA view than the one
             # selected by the model. Opaque IDs reveal no fragment value.
             fragment=urlsplit(current_url).fragment
-            if fragment:
+            if fragment or (self.policy.get("notice_version")==1 and url.query):
                 key=(self.actor, address, fragment)
                 state["view_id"]=self.local_views.setdefault(key,len(self.local_views)+1)
             require(page.url==current_url,"页面已变化，重新观察")
@@ -739,6 +741,7 @@ class Explorer:
                     continue
                 opts.append(form)
             require(page.url==current_url,"页面已变化，重新观察")
+        self.last_observed_url = current_url
         return state, self.options(opts)
 
     def options(self, opts):
@@ -989,6 +992,7 @@ class Explorer:
                 self.created_records = related_records.anchors(j["steps"])
                 self.trail = related_records.lineage(j["steps"], self.created_records, self.actor)
             before, menu = await self.snapshot()
+            original_url = getattr(self, "last_observed_url", None)
             if self.tool.network_budget < 0:
                 return "requests_exhausted"
             if (
@@ -1278,7 +1282,15 @@ class Explorer:
                     )
                 else:
                     live, available = await self.ui_snapshot()
-                    require(before == live and act in available, "页面已变化，重新观察")
+                    require(act in available, "页面已变化，重新观察")
+                    if self.policy.get("notice_version")==1:
+                        require(original_url and self.last_observed_url == original_url and
+                                (await self.page()).url == original_url, "页面已变化，重新观察")
+                    if before != live:
+                        from .pilot_scene import recheck
+                        proof = recheck(before, live, act["kind"]) if self.policy.get("notice_version")==1 else None
+                        require(proof and available.count(act) == 1, "页面已变化，重新观察")
+                        row["notice_recheck"] = proof
                 require(available.count(act) == 1, "当前控件不唯一")
                 if act["kind"] in WRITES:
                     op_key = operation_key(goal["id"], before["actor"], act)
@@ -1298,6 +1310,7 @@ class Explorer:
                             row["action"],
                             row["input_digest"],
                             row["call"],
+                            *([row["notice_recheck"]] if "notice_recheck" in row else []),
                         ]
                     ),
                 )

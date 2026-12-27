@@ -2743,6 +2743,11 @@ def verify_pilot_inputs(policy, discovery, j):
             raw=r["before"].get("scene")
             if raw is not None:
                 counters={"dialogs","controls","forms","alerts","required","invalid","busy","additional_headings"}
+                if "notice_version" in policy:
+                    counters.add("notice_controls")
+                    check(type(policy["notice_version"]) is int and policy["notice_version"]==1 and
+                          raw["notice_controls"] <= raw["controls"] and (not raw["notice_controls"] or raw["alerts"]),
+                          "通知控件与页面观测不符")
                 check(set(raw)==counters|{"headings","empty"} and type(raw["empty"]) is bool
                       and all(type(raw[k]) is int and raw[k]>=0 for k in counters)
                       and len(raw["headings"])<=8 and all(isinstance(t,str) and len(t)<=64 for t in raw["headings"]),
@@ -3034,6 +3039,31 @@ def review_form_options(policy, step, known):
               "检索回执与授权对象不符")
 
 
+def verify_notice(policy, r, parent):
+    if "notice_recheck" not in r:
+        return
+    proof, snapshot, action = r["notice_recheck"], r["before"], r["action"]
+    first, after = snapshot["scene"], proof["observed"]
+    keys={"controls","alerts","notice_controls"}
+    check(policy.get("notice_version")==1 and policy.get("scene_version")==1
+          and policy.get("local_views")==1 and r["status"] in {"executed","blocked","dispatched"}
+          and snapshot["path"] not in ("[private]","[unavailable]") and not snapshot.get("identity_prompt")
+          and not snapshot.get("browser_error") and r["actor"]==snapshot["actor"]
+          and action["kind"] in ("open","home","reload","reveal")
+          and r["choices"].count(action)==1 and numbered(r["choices"],r["move"]["choice"])==action
+          and not any(first[k] for k in ("busy","invalid","empty","dialogs"))
+          and set(proof)=={"observed","removed","removed_controls","unique"} and proof["unique"] is True
+          and set(after)==keys and all(type(view[k]) is int and view[k]>=0 for view in (first, after) for k in keys)
+          and all(view["notice_controls"]<=view["controls"] and
+                  (not view["notice_controls"] or view["alerts"]) for view in (first,after))
+          and type(proof["removed"]) is type(proof["removed_controls"]) is int
+          and proof["removed"]==first["alerts"]-after["alerts"]>0
+          and proof["removed_controls"]==first["notice_controls"]-after["notice_controls"]
+              ==first["controls"]-after["controls"]>=0
+          and r["authorization"]==digest([parent,r["actor"],r["goal"],action,r["input_digest"],r["call"],proof]),
+          "通知消失复核不能用于未授权操作或其他页面变化")
+
+
 def verify_pilot(s, p):
     policy = p.get("pilot")
     j = s.get("pilot")
@@ -3176,6 +3206,7 @@ def verify_pilot(s, p):
             in ("stop", "blocked", "executed", "dispatched", "thinking"),
             "探索步骤无效",
         )
+        verify_notice(policy,r,j["parent"])
         review_object_options(s, p, r, dispatched_reads)
         review_related_records(policy, r, j["steps"][:n-1])
         review_form_options(policy,r,{k:j["steps"][w[0]-1]["marker"] for k,w in writes.items()})
@@ -3247,7 +3278,8 @@ def verify_pilot(s, p):
             and r["refs"] == refs[r["goal"]]
             and any(r["batch"] == b["goals"] for b in j["batches"])
             and r["authorization"]
-            == digest([j["parent"], r["actor"], r["goal"], a, r["input_digest"], n]),
+            == digest([j["parent"], r["actor"], r["goal"], a, r["input_digest"], n,
+                       *([r["notice_recheck"]] if "notice_recheck" in r else [])]),
             "探索步骤偏离模型选择或授权",
         )
         kind = a["kind"]
