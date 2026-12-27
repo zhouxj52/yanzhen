@@ -2996,6 +2996,41 @@ def review_related_records(policy, step, prior):
         check("record_read" not in step and "record_read" not in view, "未执行的步骤出现读回结果")
 
 
+def review_server_table(policy,step,known):
+    trace=step["table_probe"]
+    action=step["action"]
+    view=step["after"]
+    records=trace["observations"]
+    control=trace["control"]
+    check(action["source"]=="prepared_form" and step["status"]=="executed"
+          and trace["actor"]==step["actor"]==view["actor"]=="member"
+          and trace["path"]==view["path"] and trace["slot"]==action["slot"]
+          and trace["marker_sha256"]==digest(step["marker"])
+          and re.fullmatch("qa-[a-f0-9]{16}",control)
+          and control!=step["marker"] and control not in known.values()
+          and view["server_table"]==dict(slot=trace["slot"],state=trace["state"])
+          and trace["chain"]==digest([action,step["form_proof"],{k:v for k,v in trace.items() if k!="chain"}]),
+          "表格取证的请求入口、身份或标记不符")
+    check(type(records) is list and len(records)<=2,"服务器取证请求次数不符")
+    if records:
+        check(policy["session_entry"]==dict(actor="member",path=trace["path"]),"服务器读回未访问已核实入口")
+    samples=[]
+    for event in records:
+        check(type(event["status"]) is int and 100<=event["status"]<=599 and re.fullmatch("[a-f0-9]{64}",event["response_sha256"])
+              and type(event["bytes"]) is int and event["bytes"]>=0, "响应凭据不完整")
+        if "cells" in event:
+            sample=event["cells"]
+            check(event["status"]==200 and event["bytes"]>0 and re.fullmatch("[a-f0-9]{64}",sample["positions"])
+                  and all(type(sample[k]) is int and sample[k]>=0 for k in ("rows","matches","absent")),
+                  "表格响应缺少有效行计数")
+            samples.append(sample)
+    verdict="unavailable"
+    if len(samples)==2 and not trace.get("error"):
+        a,b=samples
+        verdict="returned" if a==b and a["rows"] and a["matches"]==1 and not a["absent"] else "inconclusive"
+    check(trace["state"]==verdict,"服务器返回的标记缺少独立复读或空白对照")
+
+
 def review_form_options(policy, step, known):
     """Check server receipt, selected marker and the public, value-free form record."""
     enabled = "form_version" in policy
@@ -3023,6 +3058,21 @@ def review_form_options(policy, step, known):
                   "前置字段记录无效")
     for choice in step["choices"]:
         typ=choice.get("source")
+        if typ=="prepared_form":
+            ref=policy["reference_data"]
+            form=ref["form"]
+            check(enabled and set(choice)=={"kind","method","encoding","source","shape","label","path","required",
+                   "slot","field","preparation"} and choice["preparation"]==ref["evidence"]
+                   and not before.get("identity_prompt") and form["actor"]==step["actor"]==before["actor"]=="member"
+                   and choice["path"]==form["path"]==before["path"] and choice["kind"]=="create"
+                   and choice["method"]=="post" and choice["encoding"]=="application/x-www-form-urlencoded"
+                   and choice["required"]==form["fields"]==before["prerequisites"]
+                   and all(positive_id(v["available"]) for v in form["fields"])
+                   and re.fullmatch(r"(?i)(?:[a-z_][a-z_0-9-]*\[)?(?:description|note|title|summary|name|label|subject|caption|comment)\]?",choice["field"])
+                   and re.fullmatch(r"(?i)(?:save|add|create|new)(?: (?:new )?[a-z]{2,24}){0,2}|(?:保存|新增|新建|创建)[一-龥]{0,10}",choice["label"])
+                   and re.fullmatch("[a-f0-9]{64}",choice["shape"]) and re.fullmatch("R[1-9][0-9]*",choice["slot"]),
+                   "未见证的前置数据、表单或身份")
+            continue
         if typ not in ("blank_form","simple_query","new_draft"):
             continue
         keys={"kind","source","path","field","method","label","slot"}
@@ -3049,13 +3099,16 @@ def review_form_options(policy, step, known):
                   "检索入口或对象无效")
     act=step.get("action") or {}
     typ=act.get("source")
-    if "form_proof" in step or (typ in ("blank_form","new_draft") and step["status"]=="executed"):
-        check(enabled and typ in ("blank_form","new_draft") and act in step["choices"]
+    if "form_proof" in step or (typ in ("blank_form","new_draft","prepared_form") and step["status"]=="executed"):
+        check(enabled and typ in ("blank_form","new_draft","prepared_form") and act in step["choices"]
               and type(step["http"]) is int and 200<=step["http"]<400
               and step["form_proof"].get("payload_checked") is True
               and step["form_proof"]==dict(status=step["http"],marker_sha256=digest(step["marker"]),
                       shape=act["shape"],actor=step["actor"],path=act["path"],field=act["field"],
                       payload_checked=True),"表单提交与已授权字段或回执不符")
+    if ("table_probe" in step or (step.get("after") or {}).get("server_table")
+        or typ=="prepared_form" and step["status"]=="executed"):
+        review_server_table(policy,step,known)
     if typ=="simple_query" and step["status"]=="executed":
         slot=act["slot"]
         check(step["http"]==200 and step["after"]["path"]==act["path"] and
@@ -3117,6 +3170,7 @@ def verify_pilot(s, p):
         "未知入口目录版本",
     )
     d = p["automation"]["discovery"]
+    check(policy.get("reference_data")==d.get("reference_data"),"可用选项未绑定到准备回执")
     check(policy.get("test_identities") == d.get("test_identities"), "模型使用了未发布的测试身份")
     if policy.get("session_entry") or d.get("session_entry"):
         setup = p["automation"]["environment"]["onboarding"]
@@ -3937,10 +3991,123 @@ def verify_new_members(p, history):
     check(actual == {k:n for k,n in posts.items() if k.startswith("POST ")}, "新建回执与实际发出的请求不一致")
 
 
+def verify_reference_sources(root, action):
+    files=action["files"]
+    spec="src/DataFixtures/"+action["group"]+".php"
+    expected={spec,"config/bundles.php","bin/console","composer.lock","composer.json"}
+    expected.update("src/Entity/"+k+".php" for k in action["tables"])
+    check(set(files)==expected,"缺少数据组或实体来源")
+    verify_attested_paths(files, root)
+    code=(root/spec).read_text(encoding="utf-8-sig")
+    check(re.search(r"(?m)^(?:final )?class "+re.escape(action["group"])+r"\s+extends Fixture\s*\{",code)
+          and "namespace "+action["fixture"].rsplit("\\",1)[0]+";" in code
+          and set(re.findall(r"\bnew\s+([A-Za-z]\w*)\s*\(",code))==set(action["tables"])
+          and "doctrine/doctrine-fixtures-bundle" in json.loads((root/"composer.json").read_text())["require-dev"]
+          and "->persist(" in code and "->flush(" in code, "夹具定义与选择不符")
+    for name, table in action["tables"].items():
+        contents=(root/"src/Entity"/(name+".php")).read_text()
+        check(re.findall(r"""#\[ORM\\Table\(\s*name:\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]""",contents)==[table],
+              "实体与初始化表名不同")
+
+
+def verify_reference_group(env, row, action):
+    option=action
+    scope=action["scope"]
+    obs=row["observed"]
+    form=action["form"]
+    fields=form["fields"]
+    identity=env["onboarding"]
+    setup=env["php_initialization"]
+    profile=setup["profile"]
+    check(action["protocol"]==1 and type(action["protocol"]) is int
+          and env["environment"]=="isolated" and obs["snapshot"]==env["snapshot"]
+          and profile["kind"]=="doctrine_migrate" and profile["mode"]=="isolated_new_database"
+          and setup["state"]=="service_responded" and identity["method"]=="declared_console"
+          and identity["state"]=="verified" and obs["entry"]==env.get("prepared_entry",dict(actor="member",path=identity.get("comparison_path")))
+          and form["actor"]==obs["entry"]["actor"]==identity["actor"]=="member"
+          and re.fullmatch(r"/[a-zA-Z][\w/-]*/?",form["path"])
+          and re.search(r"(?i)(?:^|[/_-])(?:new|add|create)(?:$|[/_-])",form["path"]),
+          "准备计划未绑定已登录的临时库与创建表单")
+    check(re.fullmatch(r"[a-zA-Z]\w*\\DataFixtures\\"+re.escape(action["group"]),action["fixture"])
+          and re.fullmatch("[A-Za-z_][a-zA-Z0-9_]*",action["group"])
+          and action["tables"] and all(re.fullmatch("[A-Za-z_][a-zA-Z0-9_]*",k)
+                 for k in [*action["tables"],*action["tables"].values()])
+          and len(set(action["tables"].values()))==len(action["tables"])
+          and fields and len({x["field"] for x in fields})==len(fields)
+          and all(type(x["available"]) is int and x["available"]>=0
+                  and re.fullmatch("[A-Za-z][a-zA-Z_-]{0,32}",x["field"]) for x in fields),
+          "数据组名称、映射或字段无效")
+    missing={f["field"].lower().removesuffix("_id") for f in fields if f["available"]==0}
+    before=option["before"]
+    check(missing and missing<={k.lower() for k in action["tables"]}
+          and set(before["rows"])==set(action["tables"].values())
+          and all(type(v) is int and v==0 for v in before["rows"].values())
+          and re.fullmatch("[0-9a-f]{64}",before["other_counts"])
+          and positive_id(before["table_count"]) and before["table_count"]>=len(before["rows"]),
+          "没有必填空字段或目标表原本已有记录")
+    driver,tag={"mysql":("mysql","mysql:8.0"),"pgsql":("postgres","postgres:16-alpine")}[profile["database"]]
+    check(scope["driver"]==driver and re.fullmatch("sha256:[0-9a-f]{64}",scope["image"])
+          and all(re.fullmatch("[a-f0-9]{64}",scope[k]) for k in ("network","application","database"))
+          and any(s["name"]=="database" and s["container"]==scope["database"] and s["requested"]==tag
+                  and s["probe"]["state"]=="ready" for s in env["services"])
+          and any(s["name"]=="application" and s["container"]==scope["application"]
+                  and s["source_readonly"] is True and s["entry"]=="public/index.php" for s in env["services"]),
+          "夹具任务指向了另一环境或不可用服务")
+    if row["state"]=="blocked":
+        check(bool(row.get("error")),"未说明准备任务阻断原因")
+        return
+    res=row["result"]
+    commands=res["commands"]
+    stages=["install","capability","append"]
+    check(commands and [x["phase"] for x in commands]==stages[:len(commands)]
+          and all(type(x["exit_code"]) is int and re.fullmatch("[a-f0-9]{64}",x["output_sha256"])
+                  and type(x["output_bytes"]) is int and x["output_bytes"]>=0 for x in commands)
+          and all(x["exit_code"]==0 for x in commands[:-1])
+          and res["scope"]==digest(scope) and res["intent"]==digest(action),"初始化执行身份或阶段不符")
+    if len(commands)<3:
+        check(row["state"]=="unconfirmed" and not row.get("views") and "after" not in res and "command" not in res,
+              "未实际加载数据却记录完成")
+        return
+    check(res["capability"]==["--append","--group"]
+          and res["command"]==["php","bin/console","doctrine:fixtures:load","--no-interaction","--no-ansi",
+                               "--append","--group="+action["group"]],"未限制为单个追加数据组")
+    after=res["after"]
+    views=row.get("views",[])
+    observed=(len(views)==1 and views[0]["path"]==form["path"] and views[0]["actor"]==form["actor"]
+              and [v["field"] for v in views[0]["fields"]]==[v["field"] for v in fields]
+              and all(positive_id(v["available"]) for v in views[0]["fields"]))
+    ok=(commands[-1]["exit_code"]==0 and res["selected_only"] is True and observed
+        and before["other_counts"]==after["other_counts"] and before["table_count"]==after["table_count"]
+        and after["rows"].keys()==before["rows"].keys() and all(positive_id(v) for v in after["rows"].values()))
+    check(row["state"]==("seeded" if ok else "unconfirmed"),"CLI、必填候选或第三方表的数量与准备结论不符")
+
+
+def verify_reference_binding(p,history):
+    d=p["automation"]["discovery"]
+    entries=[]
+    for row in history:
+        choice=row.get("selection",{}).get("choice")
+        if not choice:continue
+        opt=numbered(row["options"],choice)
+        if opt["kind"]!="reference_group": continue
+        goals={b["id"]:b for b in d["blueprints"]}
+        claims=row["observed"]["goals"]
+        check(claims and all(goals[x["id"]]["refs"]==x["refs"] and x["refs"]
+                    and goals[x["id"]]["flow"]["title"]==x["title"] for x in claims),
+              "数据准备缺少有引用的用例草案")
+        check(opt["scope"]["image"] in p["project"]["runners"].values(),"测试工具镜像与项目不符")
+        if row["state"]=="seeded":
+            entries.append(dict(form=row["views"][0],evidence=digest(row)))
+    check(entries==([d["reference_data"]] if "reference_data" in d else []),
+          "表单没有对应的准备回执或缺少可用选项")
+
+
 def verify_recovery_trial(env, row, action):
     kind=action["kind"]
     services=env.get("services",[])
     trial=row.get("trial")
+    if kind=="reference_group":
+        return verify_reference_group(env,row,action)
     if kind=="local_suite":
         listener = env["listener_trial"]
         check(row["observed"]["snapshot"] == action["snapshot"] == env["snapshot"]
@@ -4322,6 +4489,8 @@ def verify_deployment_sources(root,p):
         n=row.get("selection",{}).get("choice")
         if not n:continue
         opt=numbered(row["options"],n)
+        if opt["kind"]=="reference_group":
+            verify_reference_sources(root,opt)
         if opt["kind"]=="declared_seed":
             for key in ("source","implementation"):
                 item=(root/opt[key]).resolve(strict=True)
@@ -4342,6 +4511,8 @@ def verify_recovery(s, p):
     env = a.get("environment") or {}
     history = env.get("recovery", [])
     verify_new_members(p, history)
+    if "discovery" in a:
+        verify_reference_binding(p,history)
     advanced=[r for r in history if r.get("state")=="advanced"]
     check(len(advanced)==int("prepared_entry" in env) and
           all(numbered(r["options"],r["selection"]["choice"])["kind"]=="initial_preferences" for r in advanced),

@@ -593,6 +593,11 @@ class Job:
                 }
             if self.sandbox.info.get("prepared_entry"):
                 self.scope.report["session_entry"]=dict(self.sandbox.info["prepared_entry"])
+            from . import reference_groups
+
+            await reference_groups.prepare(
+                self.sandbox, self.target, self.scope.report, self.flow_model, self.thread, progress
+            )
             try:
                 await discover(
                     self.scope,

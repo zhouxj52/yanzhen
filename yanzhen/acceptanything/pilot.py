@@ -117,6 +117,7 @@ def mandate(discovery, target, *, detailed=False):
         **({"decision_version":2,"scene_version":1,"request_scope":"batch","handoff_version":1,"local_views":1,"object_reads":1,"control_reads":1,"form_version":1,"record_version":1,"navigation_memory":1,"notice_version":1} if detailed else {}),
         **({"session_entry": discovery["session_entry"]} if discovery.get("session_entry") else {}),
         **({"test_identities": discovery["test_identities"]} if detailed and discovery.get("test_identities") else {}),
+        **({"reference_data": discovery["reference_data"]} if detailed and discovery.get("reference_data") else {}),
         "readback_version": 1,
         "directory_version": 1,
         "effect": "observation-only",
@@ -727,6 +728,9 @@ class Explorer:
             forms, missing = await blank_forms.discover(page,current_url,self.tool.redact)
             if self.policy.get("record_version") == 1:
                 forms.extend(await related_records.discover(page, current_url, self.trail, self.tool.redact))
+            if self.policy.get("reference_data"):
+                from . import prepared_forms
+                forms.extend(await prepared_forms.discover(page,self.policy["reference_data"],self.actor))
             links=await blank_forms.linked_records(page,{k:v for k,v in self.markers.items() if not counts[k]})
             for key, values in links.items():
                 if values:
@@ -898,13 +902,22 @@ class Explorer:
                 slot, "" if slot == "clear" else "qa-" + secrets.token_hex(8)
             )
             require(await page.locator(act["edit"]).count() == 1, "控件定位不唯一")
-            await page.locator(act["edit"]).fill(marker)
+            prepared = act.get("source") == "prepared_form"
+            if prepared:
+                from . import prepared_forms
+                require(kind == "create" and not act["extra"], "准备操作范围变化")
+                permit = await prepared_forms.fill(page, act, self.policy["reference_data"], self.actor, marker)
+            else:
+                await page.locator(act["edit"]).fill(marker)
             for field in act["extra"]:
                 await page.locator(field["locator"]).fill(sample(field["type"], marker))
             if kind == "create":
                 destination=tool.policy.validate(act["path"])
+                from . import blank_forms
+                if prepared:
+                    tool.form_payload_guard = permit
                 if act.get("source") in {"blank_form", "new_draft"}:
-                    from . import blank_forms, related_records
+                    from . import related_records
                     tool.form_payload_guard = (
                         await related_records.bind(page, act, marker, self.trail)
                         if act["source"] == "new_draft" else await blank_forms.bind(page, act, marker)
@@ -937,7 +950,7 @@ class Explorer:
                     require(result is not None, "表单回执缺失")
                     r["http"] = result.status
                     require(200 <= result.status < 400, "表单未受理")
-                    if act.get("source") in {"blank_form", "new_draft"}:
+                    if act.get("source") in {"blank_form", "new_draft", "prepared_form"}:
                         r["form_proof"]=blank_forms.proof(act,self.actor,marker,result.status)
             finally:
                 tool.allow_mutations = False
@@ -1221,6 +1234,13 @@ class Explorer:
                         "可先从已知入口创建前置对象再返回表单。blank_form 只提交单个临时标记和默认空值。"
                         "simple_query 可用已创建对象的编号查找，另用 absent、clear 做对照。HTTP 受理不代表写入成功。"
                     )
+                if self.policy.get("reference_data"):
+                    prompt["instruction"]+=(
+                        "prepared_form 允许在刚完成前置数据复核的隔离实例中创建记录。它会选取各必填框的"
+                        "首个可用样本，保持其他默认值，用独立标记标识新记录。根据目标决定是否执行。"
+                        "server_table.returned 表示服务器在两次独立请求的表格行中都返回了唯一标记且无对照标记。"
+                        "这不等于页面显示，需另行检查 counts 和重新加载。不得把创建操作推断为其他操作已验证。"
+                    )
                 j.setdefault("instructions",prompt["instruction"])
             row = {
                 "actor": self.actor,
@@ -1350,6 +1370,9 @@ class Explorer:
                 if act.get("source") == "created_record":
                     row["record_read"] = after["record_read"] = related_records.observation(act, row["http"], after)
                 row.update(status="executed", after=after)
+                if act.get("source") == "prepared_form":
+                    from .prepared_forms import table_probe
+                    await table_probe(self, row)
                 for slot, count in after["counts"].items():
                     if act["kind"] not in (
                         "open",

@@ -818,8 +818,14 @@ function explorationPanel(s) {
       进展:blocked?.reason||(rows.some(r=>r.status==="executed")?"仅导航或准备":"未执行"),
       停止原因:stops.find(r=>r.batch.includes(id))?.stop_detail?.observation || groups.find(g=>g.goals?.includes(id))?.stop};
   });
+  const tableProbes=steps.filter(r=>r.table_probe);
+  const tableState={returned:"两次返回同一记录",inconclusive:"记录未核实",unavailable:"无法复查"};
   return card("自主探索",
     '<div class="basis"><p>'+counts+' 步操作 · '+acted.length+' 次业务尝试 · '+reads.length+' 次标记读回 · '+reads.filter(r=>r.cross_session).length+' 次跨会话读回</p>'+
+    (tableProbes.length?details("服务端记录与页面显示",tableProbes.map(r=>({
+      记录:r.table_probe.slot,入口:r.table_probe.path,服务器复读:tableState[r.table_probe.state]||"未核实",
+      提交后页面可见标记:r.after?.counts?.[r.table_probe.slot]??"未观测",
+      响应:r.table_probe.observations.map(o=>({状态:o.status,匹配:o.cells?.matches,空白对照:o.cells?.absent,摘要:o.response_sha256}))}))):"")+
     '<p class="muted">探索结果仅供复核，不计入验收通过。</p>'+
     stops.map(({stop_detail:d})=>'<p><b>'+esc(reasonLabel[d.category]||d.category)+'</b>　'+esc(d.observation)+'</p>'+
       (d.required?'<p>'+esc(d.required)+'</p>':"")+(d.alternatives?.length?details("考虑过的其他操作",d.alternatives):"")).join("")+
