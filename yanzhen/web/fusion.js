@@ -1621,15 +1621,21 @@ function modelActivity(s) {
   const tasks = {interpret_requirements:"阅读需求", business_outline:"设计测试用例", restore_environment:"恢复环境",
     assemble_environment:"规划部署", autonomous_business:"选择业务操作", continue_business:"设计后续样本",
     transfer_plan:"规划跨角色操作", visibility_plan:"规划可见性对照", documented_readback:"选择接口对照",
-    next_observation:"分析页面", interaction:"规划交互", broadcast_journey:"规划视频验证"};
+    next_observation:"分析页面", interaction:"规划交互", broadcast_journey:"规划视频验证",
+    linked_view_plan:"设计列表与详情核对", role_collection_plan:"规划跨角色列表核对"};
   const old = s.model_interruption, live = s.model_activity || [];
   const batches = [s.model, s.environment_model, s.adaptive?.usage, s.pilot?.usage,
     s.scenario_execution?.usage, ...(s.live_decisions || []).map(d=>d.usage)];
-  const unknown = new Map();
+  const unknown = new Map(), deferred = new Map(), rejected = new Map(), invalid = new Map();
   for (const usage of batches) for (const c of usage?.calls || []) {
     const r = c.underlying_call || c;
-    if (r.outcome === "unknown" && r.request_sent)
-      unknown.set(r.call_id || r.request_id || r, r);
+    const id = r.call_id || r.request_id || r;
+    if (r.outcome === "unknown" && r.request_sent) unknown.set(id, r);
+    if (r.outcome === "not_sent" && !r.request_sent) deferred.set(id,r);
+    if (r.outcome === "rejected" && r.request_sent) {
+      const local = r.response_event === "complete" || r.turn_status === "completed";
+      (local ? invalid : rejected).set(id,r);
+    }
   }
   if (old) for (const r of old.records)
     if (old.unknown.includes(r.call_id)) unknown.set(r.call_id,r);
@@ -1645,9 +1651,24 @@ function modelActivity(s) {
       '</b><small>'+esc([r.model || r.provider, status, name && "编号 "+String(name).slice(0,12)].filter(Boolean).join(" · "))+'</small></span>'+
       (elapsed >= 0 ? '<span class="muted">'+esc(seconds(Math.round(elapsed)))+'</span>' : "")+'</div>';
   }).join("");
+  const exceptions = [
+    [deferred, "未发送"], [rejected, "上游拒绝或未完成"], [invalid, "答复未通过本地校验"]
+  ].filter(([calls]) => calls.size);
+  const note = exceptions.map(([calls,label]) => {
+    const entries = [...calls.values()];
+    const causes = [...new Set(entries.map(v => v.cooldown ? "调用时处于限流期" :
+      v.quota || v.provider_error === "usageLimitExceeded" ? "额度不足" :
+      v.http_status >= 400 ? "HTTP "+v.http_status :
+      v.health_failure ? "上游健康检查未通过" : null).filter(Boolean))];
+    return details([label+" "+entries.length+" 次", ...causes].join(" · "),
+      entries.map(v => ({操作:tasks[v.task]||v.task, 连接:v.provider, 模型:v.model||v.requested_model,
+        调用编号:v.call_id, 回执:v.response_event||v.turn_status, 服务状态:v.http_status,
+        原因:v.provider_error||v.health_failure||v.error_type, 等待秒数:v.cooldown?.remaining||v.retry_after_seconds})));
+  }).join("");
   return (live.length ? card("模型执行中",rows(live,true)) : "") +
     (unknown.size ? card("模型调用结果未知",rows([...unknown.values()],false)+
-      details("派发记录",[...unknown.values()])) : "");
+      details("派发记录",[...unknown.values()])) : "") +
+    (note ? card("模型调用异常", '<div class="basis">'+note+'</div>') : "");
 }
 function render(s) {
   const checks = tests(s),

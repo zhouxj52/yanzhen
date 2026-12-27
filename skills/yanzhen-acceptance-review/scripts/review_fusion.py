@@ -428,6 +428,18 @@ def verify_http_call(c, leaf, records, seen):
     sent = leaf["request_sent"]
     outcome = leaf["outcome"]
     terminal = leaf.get("response_event")
+    if "cooldown" in leaf:
+        wait=leaf["cooldown"]
+        check(not sent and outcome=="not_sent" and not terminal and status is None
+              and "prompt_sha256" not in leaf and set(wait)=={"until","remaining"}
+              and all(type(x) is int and x>0 for x in wait.values())
+              and wait["remaining"]<=wait["until"],"限流等待不应记为已发出")
+    if "retry_after_seconds" in leaf or "retry_not_before" in leaf:
+        sec=leaf.get("retry_after_seconds")
+        check(type(sec) is int and sec>=0 and ((sent and status==429) or
+              (not sent and provider=="openbmb_free" and leaf.get("health_failure")))
+              and ("retry_not_before" not in leaf or sec>0 and type(leaf["retry_not_before"]) is int
+                   and leaf["retry_not_before"]>sec), "HTTP 限流回执与请求结果不符")
     check(type(sent) is bool and (status is None or type(status) is int and 100 <= status < 600)
           and terminal in (None, "complete", "error") and (not terminal or sent and status == 200)
           and (sent or status is None and not leaf.get("request_id") and not leaf.get("response_id")),
@@ -9397,6 +9409,34 @@ def reviewed_relationships(s,p):
     return out
 
 
+def interrupted_http(row, job):
+    """Do not infer an answer from an interrupted public HTTP exchange."""
+    required={"job","call_id","task","model","prompt_digest","provider","dispatch_at","updated_at","stage"}
+    profiles={"opencode_free":"deepseek-v4.1-flash-free","openbmb_free":"MiniCPM5-15B-A2.5B"}
+    check(required<=set(row)<=required|{"request_id","http_status","response_event"}
+          and all(type(v) is str and v for v in row.values())
+          and row["job"]==job and profiles.get(row["provider"])==row["model"]
+          and re.fullmatch("[a-f0-9]{32}",row["call_id"])
+          and re.fullmatch("[a-f0-9]{64}",row["prompt_digest"])
+          and re.fullmatch("[a-zA-Z0-9_:-]+",row["task"]), "HTTP 调用不属于该任务或模型")
+    status=row.get("http_status")
+    queued=row["provider"]=="openbmb_free"
+    ticket=row.get("request_id")
+    stage=row["stage"]
+    check((status is None or re.fullmatch("[1-5][0-9]{2}",status)) and
+          (not ticket or queued and status=="200" and re.fullmatch("[a-f0-9]{32}",ticket)),
+          "HTTP 受理编号或状态不符")
+    known_rejection=status in {"400","401","402","403","404","405","413","415","422","429"}
+    if stage=="terminal":
+        check(status=="200" and row.get("response_event") in ("error","complete")
+              and (not queued or ticket),"没有已受理请求的终态")
+    else:
+        check("response_event" not in row and (
+            stage=="accepted" and ticket or stage=="sending" and status is None
+            or stage=="rejected" and known_rejection or stage=="unknown" and not known_rejection),
+            "HTTP 请求派发阶段或结果不一致")
+
+
 def verify_interrupted_dispatch(s):
     if "model_interruption" not in s:
         return
@@ -9406,17 +9446,21 @@ def verify_interrupted_dispatch(s):
           and s.get("workflow_state")!="COMPLETED" and s["decision"]=="inconclusive"
           and s.get("project_decision","inconclusive")=="inconclusive" and not s["integrity"]
           and set(record)=={"version","records","replayed","unknown"}
-          and type(record["version"]) is int and record["version"]==1 and record["replayed"] is False,
+          and type(record["version"]) is int and record["version"] in (1,2) and record["replayed"] is False,
           "中断派发记录不能作为放行依据")
     rows=record["records"]
-    check(isinstance(rows,list) and rows,"模型中断记录缺失")
+    check(isinstance(rows,list) and rows and
+          record["version"]==(2 if any("provider" in r for r in rows) else 1),"模型中断记录缺失或协议不符")
     excluded=[]
     known={}
     seen=set()
     required={"job","call_id","task","model","prompt_digest","dispatch_at","updated_at","stage","thread_id"}
     for row in rows:
         stage=row["stage"]
-        check(required <= set(row) <= required|{"request_id","early_turn_id","turn_status"}
+        if "provider" in row:
+            interrupted_http(row,s["id"])
+        else:
+            check(required <= set(row) <= required|{"request_id","early_turn_id","turn_status"}
               and all(type(v) is str and v for v in row.values())
               and row["job"] == s["id"] and row["model"]=="gpt-6.2-sol"
               and re.fullmatch("[a-f0-9]{32}",row["call_id"])
@@ -9430,7 +9474,7 @@ def verify_interrupted_dispatch(s):
                    if stage=="terminal" else "turn_status" not in row), "派发检查点缺少依据")
         for key in ("dispatch_at","updated_at"):
             check(datetime.fromisoformat(row[key]).tzinfo is not None,"缺少派发时间")
-        for name,value in (("call", row["call_id"]),("thread",row["thread_id"]),
+        for name,value in (("call", row["call_id"]),("thread",row.get("thread_id")),
                            ("turn",row.get("request_id",row.get("early_turn_id")))):
             if value:
                 check((name,value) not in seen,"不同调用复用了同一请求编号")
@@ -9450,6 +9494,15 @@ def verify_interrupted_dispatch(s):
             leaf=c.get("underlying_call") or {}
             if leaf.get("call_id") in known:
                 r=known[leaf["call_id"]]
+                if "provider" in r:
+                    check(all(r.get(k)==leaf.get(k) for k in ("task","dispatch_at","provider","response_event"))
+                          and leaf.get("requested_model")==r["model"] and leaf.get("request_sent") is True
+                          and r["prompt_digest"]==leaf.get("prompt_sha256")
+                          and ("request_id" not in r or r["request_id"]==leaf.get("request_id"))
+                          and r.get("http_status")== (str(leaf["http_status"]) if "http_status" in leaf else None)
+                          and (r["stage"]=="terminal" or leaf.get("outcome")!="completed"),
+                          "HTTP 派发检查点与已存回执不同")
+                    continue
                 check(all(r.get(k)==leaf.get(k) for k in ("thread_id","task","prompt_digest","dispatch_at"))
                       and all(k not in r or r[k]==leaf.get(k) for k in ("request_id","turn_status"))
                       and (r["stage"]=="terminal" or leaf.get("outcome")!="completed"),

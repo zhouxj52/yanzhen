@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from ..settings import model_config, ROOT
 from .schema import Action, Bundle, ContractSet, Decision, GenericContract, Target
 from .oracle import operation_gaps
+from . import dispatch, http_admission
 
 
 class ModelUnavailable(ValueError):
@@ -30,7 +31,7 @@ def response_outcome(entry):
     status = entry.get("http_status")
     if entry.get("response_event") in ("complete", "error"):
         return "rejected"
-    if status in {400, 401, 402, 403, 404, 405, 413, 415, 422, 429}:
+    if status in dispatch.HTTP_REFUSALS:
         return "rejected"
     # A proxy timeout or a lost event stream says nothing about server completion.
     return "unknown"
@@ -119,6 +120,11 @@ class ModelClient:
                             "所有标识只选给定编号。无须的可选属性请省略。不判断通过或失败。"
                             + json.dumps(schema.model_json_schema(),ensure_ascii=False))
         try:
+            if self.provider in FREE_HTTP:
+                try:
+                    http_admission.admit(entry)
+                except ValueError as exc:
+                    raise ModelUnavailable(str(exc)) from exc
             if self.provider == 'openjiuwen_team':
                 from .team import complete as team_complete
                 payload, usage = await team_complete(self, task, data, schema)
@@ -173,14 +179,16 @@ class ModelClient:
                     if self.provider in FREE_HTTP:
                         from .schema import digest
                         entry["prompt_sha256"] = digest(body)
+                        dispatch.http_mark(entry,"sending")
                     entry.update(request_sent=True, requested_model=config["model"], call_id=call_id)
                     response = await client.post(config["base_url"] + "/chat/completions", headers={"Authorization":"Bearer " + config["key"]} if config["key"] else {}, json=body)
                     entry['http_status'] = response.status_code
                     if self.provider == "opencode_free" and response.status_code != 200 and response.status_code < 400:
                         raise ModelUnavailable("免费接口未返回完成响应")
-                    if response.headers.get('retry-after'):
+                    if self.provider != "opencode_free" and response.headers.get('retry-after'):
                         entry['retry_after'] = response.headers['retry-after'][:48]
                     if response.status_code == 429 and self.provider == 'opencode_free':
+                        http_admission.observe(entry,response)
                         raise ModelUnavailable("OpenCode 免费 DeepSeek 暂无额度或被限流（HTTP 429），请稍后重试。未切换模型")
                     if response.status_code >= 400:
                         raise ModelUnavailable(f"Model endpoint returned HTTP {response.status_code}")
@@ -192,7 +200,8 @@ class ModelClient:
                             or "flash" not in raw["model"].lower() or "pro" in raw["model"].lower()):
                         raise ModelUnavailable("上游未确认 DeepSeek Flash 响应身份")
                     entry.update(model=raw.get("model",config["model"]), response_id=raw.get("id"),
-                                 request_id=response.headers.get("x-request-id") or call_id,
+                                 request_id=response.headers.get("x-request-id") or (
+                                     raw["id"] if self.provider == "opencode_free" else call_id),
                                  http_status=response.status_code)
                     choice = raw["choices"][0]
                     if self.provider == "opencode_free":
@@ -253,6 +262,8 @@ class ModelClient:
             raise
         finally:
             entry["duration_ms"] = round((time.monotonic()-started)*1000)
+            if self.provider in FREE_HTTP:
+                dispatch.http_close(entry)
             from .security import Redactor
             from .. import store
             from ..store import write_json

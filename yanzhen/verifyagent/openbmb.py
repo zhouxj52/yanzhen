@@ -8,6 +8,8 @@ import re
 
 import httpx
 
+from . import dispatch, http_admission
+
 ENDPOINT = "https://openbmb-minicpm5-15b-a2-5b-demo.hf.space"
 MODEL = "MiniCPM5-15B-A2.5B"
 
@@ -67,6 +69,7 @@ async def predict(prompt, entry, proxy):
     ) as client:
         try:
             raw = await connect(client, "GET", ENDPOINT + "/health", timeout=10)
+            http_admission.observe(entry, raw)
             health = raw.raise_for_status().json()
             if (
                 not isinstance(health, dict)
@@ -79,12 +82,13 @@ async def predict(prompt, entry, proxy):
             raise
         entry.pop("outcome", None)
         entry.update(
-            request_sent=True,
             requested_model=MODEL,
             model=MODEL,
             identity_source="space /health",
             prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
         )
+        dispatch.http_mark(entry, "sending")
+        entry["request_sent"] = True
         r = await connect(
             client,
             "POST",
@@ -92,15 +96,21 @@ async def predict(prompt, entry, proxy):
             json={"data": [prompt, [], False, 0.1, 0.95]},
         )
         entry["http_status"] = r.status_code
+        http_admission.observe(entry, r)
         r.raise_for_status()
+        if r.status_code != 200:
+            raise ValueError("公开模型未确认提交状态")
         identifier = r.json()["event_id"]
         if not re.fullmatch("[a-f0-9]{32}", identifier):
             raise ValueError("无法校验公开模型事件编号")
         entry["request_id"] = identifier
+        dispatch.http_mark(entry, "accepted")
         async with client.stream(
             "GET", ENDPOINT + "/gradio_api/call/predict/" + identifier
         ) as stream:
             stream.raise_for_status()
+            if stream.status_code != 200:
+                raise ValueError("公开模型事件流未就绪")
             event = ""
             async for line in stream.aiter_lines():
                 if line.startswith("event:"):

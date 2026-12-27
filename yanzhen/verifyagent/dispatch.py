@@ -74,6 +74,112 @@ def mark(entry, stage):
             activity[key] = row
 
 
+HTTP_MODELS = {
+    "openbmb_free": "MiniCPM5-15B-A2.5B",
+    "opencode_free": "deepseek-v4.1-flash-free",
+}
+HTTP_REFUSALS = frozenset({400, 401, 402, 403, 404, 405, 413, 415, 422, 429})
+
+
+def http_mark(entry, stage):
+    """Persist transport progress without inventing a Codex thread or response id."""
+    context = _job.get()
+    if context is None:
+        return
+    base, activity = context
+    key = store.safe_id(entry["call_id"])
+    stamp = now()
+    if stage == "sending":
+        entry["dispatch_at"] = stamp
+    row = dict(
+        job=store.safe_id(base.name),
+        call_id=key,
+        provider=entry["provider"],
+        task=entry["task"],
+        model=entry["requested_model"],
+        prompt_digest=entry["prompt_sha256"],
+        dispatch_at=entry["dispatch_at"],
+        updated_at=stamp,
+        stage=stage,
+    )
+    if "http_status" in entry:
+        row["http_status"] = str(entry["http_status"])
+    # Public providers control full headers and model text. Store no free-form
+    # server string in a checkpoint. An opaque event id can be used for lookup.
+    if row["provider"] == "openbmb_free" and entry.get("request_id"):
+        row["request_id"] = entry["request_id"]
+    if stage == "terminal":
+        row["response_event"] = entry["response_event"]
+    if not valid_http(row):
+        raise ValueError("HTTP 模型调用与检查点不符")
+    store.write_json(base / "dispatch" / (key + ".json"), row)
+    if activity is not None:
+        if stage in ("terminal", "unknown", "rejected"):
+            activity.pop(key, None)
+        else:
+            activity[key] = row
+
+
+def valid_http(row):
+    common = {
+        "job",
+        "call_id",
+        "task",
+        "model",
+        "prompt_digest",
+        "provider",
+        "dispatch_at",
+        "updated_at",
+        "stage",
+    }
+    if not (
+        common <= row.keys() <= common | {"request_id", "http_status", "response_event"}
+        and all(isinstance(v, str) and v for v in row.values())
+        and HTTP_MODELS.get(row["provider"]) == row["model"]
+        and re.fullmatch("[a-f0-9]{32}", row["call_id"])
+        and re.fullmatch("[a-f0-9]{64}", row["prompt_digest"])
+        and re.fullmatch("[a-zA-Z0-9_:-]+", row["task"])
+    ):
+        return False
+    stage = row["stage"]
+    status = row.get("http_status")
+    event = row.get("response_event")
+    handle = row.get("request_id")
+    if status and not re.fullmatch("[1-5][0-9]{2}", status):
+        return False
+    queued = row["provider"] == "openbmb_free"
+    if handle and not (
+        queued and status == "200" and re.fullmatch("[a-f0-9]{32}", handle)
+    ):
+        return False
+    if stage == "terminal":
+        return (
+            status == "200"
+            and event in {"complete", "error"}
+            and (not queued or bool(handle))
+        )
+    if event:
+        return False
+    if stage == "accepted":
+        return bool(handle)
+    if stage == "sending":
+        return status is None
+    if stage == "rejected":
+        return status is not None and int(status) in HTTP_REFUSALS
+    return stage == "unknown" and (status is None or int(status) not in HTTP_REFUSALS)
+
+
+def http_close(entry):
+    if _job.get() is None or not entry.get("dispatch_at"):
+        return
+    if entry.get("response_event") in ("complete", "error"):
+        http_mark(entry, "terminal")
+    elif entry.get("http_status") in HTTP_REFUSALS:
+        http_mark(entry, "rejected")
+    else:
+        http_mark(entry, "unknown")
+
+
 def read(directory):
     """Resolve only the transport, including a terminal event lost before validation."""
     records = []
@@ -84,6 +190,15 @@ def read(directory):
         if path.is_symlink() or not path.is_file():
             raise ValueError("模型检查点路径异常")
         row = json.loads(path.read_text("utf-8"))
+        if isinstance(row, dict) and "provider" in row:
+            if not (
+                valid_http(row)
+                and row["job"] == directory.name
+                and row["call_id"] == store.safe_id(path.stem)
+            ):
+                raise ValueError("HTTP 模型检查点与任务不符")
+            records.append(row)
+            continue
         if not (
             isinstance(row, dict)
             and row["job"] == directory.name
@@ -137,7 +252,7 @@ def preserve(state, directory):
     if not rows:
         return
     state["model_interruption"] = dict(
-        version=1,
+        version=2 if any("provider" in r for r in rows) else 1,
         records=rows,
         replayed=False,
         unknown=[

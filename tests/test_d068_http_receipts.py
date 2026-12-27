@@ -74,6 +74,8 @@ def test_no_implicit_retry_or_delivery_credit(tmp_path, monkeypatch, result, out
 
     client = asyncio.run(run())
     assert len(sent) == client.dispatched_call_count() == 1
+    if result == "success":
+        assert client.calls[0]["request_id"] == client.calls[0]["response_id"] == "remote-id"
     assert client.calls[0]["outcome"] == outcome
     state = receipt(tmp_path, client)
     VERIFY(state)
