@@ -92,8 +92,14 @@ def cache_variables(app, module, data):
     getter = cache.get("LOCATION")
     if isinstance(getter, ast.Name):
         getter = assigned.get(getter.id)
+    return layered_variables(app,module,body,getter,r"(?:[A-Z][A-Z0-9_]*_)?REDIS(?:_URL)?")
+
+
+def layered_variables(app,module,body,getter,syntax,*,method="get",sources=None):
+    """One unambiguous environment binding via a statically referenced config table."""
     if not (isinstance(getter, ast.Call) and len(getter.args) == 2
-            and isinstance(getter.func, ast.Attribute) and getter.func.attr == "get"
+            and all(kw.arg == "fallback" for kw in getter.keywords)
+            and isinstance(getter.func, ast.Attribute) and getter.func.attr == method
             and isinstance(getter.func.value, ast.Name)):
         return set()
     section, key = map(_literal, getter.args)
@@ -140,8 +146,10 @@ def cache_variables(app, module, data):
                         and ast.unparse(env.func) in ("os.getenv", "os.environ.get")):
                     continue
                 variable = _literal(env.args[0])
-                if re.fullmatch(r"(?:[A-Z][A-Z0-9_]*_)?REDIS(?:_URL)?", variable):
+                if re.fullmatch(syntax, variable):
                     names.add(variable)
+                    if sources is not None:
+                        sources.add(file)
     return names if len(names) == 1 else set()
 
 
@@ -413,11 +421,12 @@ def temporary_paths(app, module):
 
 
 def site_variable(app, module):
-    candidates = list(
-        wrapped_keys(
-            app, module, _read(app, _settings(app, module)), names=("SITE_URL",)
-        )
-    )
+    data = _read(app, _settings(app, module))
+    body=_tree(data)
+    keys=set(wrapped_keys(app,module,data,names=("SITE_URL",)))
+    keys.update(layered_variables(app,module,body,_assigned(body).get("SITE_URL"),
+                                  r"(?:[A-Z][A-Z0-9_]*_)?SITE_URL"))
+    candidates=sorted(keys)
     return (
         candidates[0]
         if len(candidates) == 1 and re.fullmatch(r"[A-Z][A-Z0-9_]*", candidates[0])

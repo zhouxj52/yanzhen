@@ -727,13 +727,14 @@ def django_command(root, app):
     return None
 
 
-def launch(sb, image, rel, module):
+def launch(sb, image, rel, module, *, release=None):
     runners = sb.project["runners"]
     for k in ["undetected", "pytest"]:
         runners.pop(k, None)
-    if "wheel" in runners:
-        runners["wheel"] = image
-    runners["django-test"] = image
+    if not release:
+        if "wheel" in runners:
+            runners["wheel"] = image
+        runners["django-test"] = image
     sb.project["workdirs"]["django-test"] = rel
     sb.project["django_settings"] = module[1]
     project = sb.project
@@ -817,6 +818,18 @@ def launch(sb, image, rel, module):
     from . import static_delivery
     settings=(sb.root/rel).joinpath(*module[1].split(".")).with_suffix(".py")
     static_delivery.stage(sb,settings,sb.root/rel)
+    build = ""
+    if release:
+        from .django_release import BUILD_NAME
+        require(image==project["runners"]["wheel"]==release["worker"] and
+                release["application"]==project["runners"]["django-test"] and
+                release["snapshot"]==project["source_sha256"] and release["settings"]==module[1] and
+                release["folder"]==rel and BUILD_NAME.fullmatch(release["command"]) and
+                len(release["mode"])==1 and all(re.fullmatch("(?:[A-Z][A-Z0-9_]*_)?DEBUG",k) and v=="false"
+                                                  for k,v in release["mode"].items()),"构建工具或目录有误")
+        env.update(release["mode"],BROWSER="none")
+        build = ('echo assets > /tmp/.yz-stage; cp -R /opt/npm-seed /tmp/yz-npm; '
+                 'python -u manage.py "$2" > /tmp/.yz-assets 2>&1; ')
     init = ("echo migrate > /tmp/.yz-stage; python -u manage.py migrate --noinput --verbosity=1 > /tmp/.yz-migrations; "
             if pre_migrate else "")
     ident = sb.start(
@@ -827,11 +840,14 @@ def launch(sb, image, rel, module):
             binding
             + 'cp -R /source /tmp/project; cd "/tmp/project/$1"; '
             + init
-            + "echo fixtures > /tmp/.yz-stage; python /runner.py; echo serve > /tmp/.yz-stage; "
+            + "echo fixtures > /tmp/.yz-stage; python /runner.py; "
+            + build
+            + "echo serve > /tmp/.yz-stage; "
             + "exec python manage.py runserver --noreload "
             + "0.0.0.0:8000",
             "runner",
             rel,
+            *([release["command"]] if release else []),
         ],
         env,
         source=True,
@@ -849,8 +865,12 @@ def launch(sb, image, rel, module):
     sb.primary = ("application", 8000)
     sb.info["services"][-1].update(entry=rel + "/manage.py runserver", port=8000,
                                   staticfiles=bool(getattr(sb,"delivery_root",None)),
-                                  stages=(["migrate"] if pre_migrate else []) + ["fixtures","serve"])
+                                  stages=(["migrate"] if pre_migrate else []) + ["fixtures"] + (["assets"] if release else []) + ["serve"])
     sb.gateway()
+    if release:
+        line=call("exec",ident,"sh","-ec","test -f /tmp/.yz-assets && test ! -L /tmp/.yz-assets && sha256sum /tmp/.yz-assets")
+        require(re.fullmatch(r"[0-9a-f]{64}  /tmp/\.yz-assets",line.strip()),"缺少资源构建回执")
+        sb.info["release_build"]=dict(log_sha256=line[:64],worker=image,command=release["command"],exit_code=0)
     static_delivery.verify(sb)
     data = call("exec", ident, "cat", "/tmp/.fixtures")
     import json

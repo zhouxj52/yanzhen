@@ -4780,12 +4780,109 @@ def verify_sample(env,row,opt):
           and re.fullmatch("[0-9a-f]{64}",landing["response_sha256"]),"样本没有新的业务记录和可访问的同源入口")
 
 
+def release_sources(root,opt):
+    """Recheck the selected deployment line and no-input build in the actual source tree."""
+    import ast
+    app = Path(opt["folder"])
+    files = opt["files"]
+    entry = Path(opt["implementation"])
+    cmd = opt["command"]
+    mod = opt["settings"]
+    settings = app.joinpath(*mod.split("."))
+    check(not app.is_absolute() and app.as_posix() == opt["folder"] and ".." not in app.parts
+          and re.fullmatch(r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*", mod)
+          and entry.is_relative_to(app) and entry.parts[-3:] == ("management","commands",cmd+".py")
+          and re.fullmatch(r"(?:build|rebuild|compile)(?:_?(?:frontend|assets|static|staticfiles))?",cmd)
+          and Path(opt["source"]).suffix.lower() in {".md",".rst",".adoc"} and positive_id(opt["line"])
+          and {opt["source"],opt["implementation"],(app/"manage.py").as_posix()}.issubset(files)
+          and sum(x.as_posix() in files for x in (settings.with_suffix(".py"),settings/"__init__.py"))==1,
+          "发布命令、入口或目录不符")
+    verify_attested_paths(files,root)
+    if root is None:return
+    line=numbered((root/opt["source"]).read_text(errors="replace").splitlines(),opt["line"])
+    matched=re.fullmatch(r"\s*(?:(?:\([\w-]+\))?\$\s+)?(?:(?:poetry|uv) run )?python3? (?:-m ([a-zA-Z_]\w*)|(?:\./)?([\w./-]*manage\.py)) ([a-z_]+)\s*",line)
+    check(matched and matched[3]==cmd and bool(matched[1]) == ("entry" in opt), "构建声明被替换")
+    if matched[1]:
+        check((app/matched[1]/"__main__.py").as_posix()==opt["entry"] and opt["entry"] in files,"未核对模块命令入口")
+        main=(root/opt["entry"]).read_text(errors="replace")
+        check(re.search(r"""setdefault\(\s*["']DJANGO_SETTINGS_MODULE["']\s*,\s*["']"""+re.escape(mod)+r"""["']\s*\)""", main)
+              and re.search(r"\bexecute_from_command_line\(\s*(?:sys\.argv)?\s*\)", main),"构建入口设置未绑定")
+    else:
+        check(matched[2] in ("manage.py",(app/"manage.py").as_posix()),"命令目录与项目不符")
+    tree = ast.parse((root/entry).read_bytes())
+    calls = [x for x in ast.walk(tree) if isinstance(x,ast.Call) and x.args]
+    commands={tuple(getattr(a,"value",None) if isinstance(a,ast.Constant) else None for a in x.args[0].elts)
+              for x in calls if ast.unparse(x.func) in ("subprocess.check_call","subprocess.run")
+              and isinstance(x.args[0],(ast.List,ast.Tuple))}
+    check({("npm","ci"),("npm","run","build")} <= commands and
+          any(getattr(x.func,"id",None)=="call_command" and getattr(x.args[0],"value",None)=="collectstatic"
+              and any(k.arg=="interactive" and getattr(k.value,"value",None) is False for k in x.keywords)
+              for x in calls),"未核对前端工具或非交互构建步骤")
+
+
+def verify_release_assets(env,row,opt):
+    from datetime import datetime
+    release_sources(None,opt)
+    observed=row["observed"]
+    deps=[x for x in env["dependencies"] if x.get("stack")=="python-node" and x.get("status")=="ready"
+          and x["manifest"]==opt["manifest"] and x["base"]==opt["application"] and x["image"]==opt["worker"]]
+    check(opt["protocol"]==1 and len(deps)==1 and
+          all(opt["files"].get(path)==sha for path,sha in deps[0]["sources"].items())
+          and len(opt["mode"])==1 and all(re.fullmatch(r"(?:[A-Z][A-Z0-9_]*_)?DEBUG",k) and v=="false" for k,v in opt["mode"].items())
+          and opt["worker"]!=opt["application"] and env["snapshot"]==observed["snapshot"]==opt["snapshot"]
+          and observed["authorized_origin_only"] is True and re.fullmatch("[0-9a-f]{64}",observed["home"])
+          and observed["offline_vite_ports"]==sorted(set(observed["offline_vite_ports"]))
+          and observed["offline_vite_ports"] and all(type(p) is int and 0<p<65536 for p in observed["offline_vite_ports"]),
+          "发布准备与原环境不一致")
+    trial=row.get("trial")
+    if trial:
+        check(trial["selection"]==digest(opt) and trial["snapshot"]==env["snapshot"]
+              and datetime.fromisoformat(trial["finished"])>=datetime.fromisoformat(trial["started"]),
+              "候选实例没有对应的构建输入")
+    ok=row["state"]=="verified"
+    before=env
+    if ok:
+        check(len(env.get("retired_deployments",[]))==1,"缺少原实例")
+        before=env["retired_deployments"][0]
+    base=[x for x in before["services"] if x["name"]=="application"]
+    check(len(base)==1 and base[0]["image"]==opt["application"] and base[0]["source_readonly"] is True
+          and before["ready"]==observed["ready"] and before["state"]["roles"]==observed["roles"]
+          and before["state"].get("asset_mode",{})==observed.get("mode",{}),
+          "原实例变化或丢失")
+    if not ok:
+        check(row["state"]=="blocked" and "release_build" not in env and "result" not in row
+              and (not trial or trial["state"]=="rolled_back"),"未核实的实例不能替换现有服务")
+        return
+    active=[x for x in env["services"] if x["name"]=="application"]
+    check(len(active)==1 and active[0]["source_readonly"] is True and active[0]["image"]==opt["worker"]
+          and active[0]["container"]!=base[0]["container"] and active[0]["stages"][-3:]==["fixtures","assets","serve"]
+          and active[0]["entry"]==opt["folder"]+"/manage.py runserver"
+          and trial["state"]=="verified" and row["result"]==digest(trial)
+          and trial["build"]==env["release_build"] and trial["build"]["command"]==opt["command"]
+          and trial["build"]["exit_code"]==0 and trial["build"]["worker"]==opt["worker"]
+          and re.fullmatch("[0-9a-f]{64}",trial["build"]["log_sha256"])
+          and trial["ready"]==env["ready"] and trial["ready"]["status"]==200
+          and trial["mode"]==env["state"]["asset_mode"]=={"debug":False,"vite":False}
+          and set(observed["roles"])<=set(trial["roles"]) and trial["roles"]==env["state"]["roles"]
+          and sorted(x["service"] for x in trial["liveness"])==sorted(x["name"] for x in env["services"])
+          and all(x["running"] is True and x["oom"] is False for x in trial["liveness"]),
+          "新服务缺少可信的构建、进程或身份回执")
+    page=trial["page"]
+    check(re.fullmatch("[0-9a-f]{64}",page["home"]) and any(x["content_type"].endswith("javascript") for x in page["assets"])
+          and all(x["status"]==200 and x["content_type"] in {"text/css","text/javascript","application/javascript"}
+              and re.fullmatch(r"/(?:[a-zA-Z0-9_@-]+/)*[a-zA-Z0-9_.-]+\.(?:m?js|css)",x["path"])
+              and re.fullmatch("[0-9a-f]{64}",x["sha256"]) and x["sha256"]!=sha(b"") for x in page["assets"]),
+          "没有可核对的同源脚本响应")
+
+
 def verify_recovery_trial(env, row, action):
     kind=action["kind"]
     services=env.get("services",[])
     trial=row.get("trial")
     if kind=="reference_group":
         return verify_reference_group(env,row,action)
+    if kind=="release_assets":
+        return verify_release_assets(env,row,action)
     if kind=="local_suite":
         listener = env["listener_trial"]
         check(row["observed"]["snapshot"] == action["snapshot"] == env["snapshot"]
@@ -5456,6 +5553,8 @@ def verify_deployment_sources(root,p):
             verify_reference_sources(root,opt)
         if opt["kind"]=="declared_sample":
             sample_source(root,opt)
+        if opt["kind"]=="release_assets":
+            release_sources(root,opt)
         if opt["kind"]=="declared_seed":
             for key in ("source","implementation"):
                 item=(root/opt[key]).resolve(strict=True)
@@ -5476,6 +5575,10 @@ def verify_recovery(s, p):
     env = a.get("environment") or {}
     history = env.get("recovery", [])
     verify_new_members(p, history)
+    published=[r for r in history if r.get("selection",{}).get("choice") and r["state"]=="verified"
+               and numbered(r["options"],r["selection"]["choice"])["kind"]=="release_assets"]
+    check(len(published)==int("release_build" in env)==len(env.get("retired_deployments",[])),
+          "缺少模型选择或原部署回执")
     prepared=[row["landing"]["path"] for row in history if "landing" in row and row.get("state")=="seeded"
               and numbered(row["options"],row["selection"]["choice"])["kind"]=="declared_sample"]
     check(prepared==(env.get("state") or {}).get("sample_entries",[]),"样本入口缺少恢复记录")

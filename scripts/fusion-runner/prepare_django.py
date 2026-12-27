@@ -13,6 +13,22 @@ import django
 
 from django.conf import settings
 
+if sys.argv[1:] == ["--asset-mode"]:
+    sys.argv = ["manage.py", "runserver", "--noreload", "0.0.0.0:8000"]
+    # Expose the mode and a loopback port only, never configured URLs or credentials.
+    if type(getattr(settings, "VITE_DEV_MODE", None)) is bool:
+        from urllib.parse import urlsplit
+        mode = dict(debug=settings.DEBUG is True, vite=settings.VITE_DEV_MODE)
+        try:
+            server = urlsplit(getattr(settings, "VITE_DEV_SERVER", ""))
+            if (server.scheme in ("http", "https") and server.hostname in ("localhost", "127.0.0.1", "::1")
+                    and not server.username and not server.password and server.port):
+                mode["loopback_port"] = server.port
+        except (ValueError, TypeError, AttributeError):
+            pass
+        print(json.dumps(mode))
+    raise SystemExit(0)
+
 dirs = []
 for database in settings.DATABASES.values():
     if database["ENGINE"] == "django.db.backends.sqlite3" and database.get("NAME"):
@@ -334,6 +350,17 @@ data = dict(
     csrf=csrf,
     paths=list(routes(get_resolver().url_patterns)),
 )
+if type(getattr(settings, "VITE_DEV_MODE", None)) is bool:
+    import subprocess
+    # Configuration can depend on the subcommand. Resolve the same arguments
+    # in a fresh interpreter without changing fixture or server configuration.
+    try:
+        output = subprocess.check_output(
+            [sys.executable, __file__, "--asset-mode"], stderr=subprocess.DEVNULL, timeout=12
+        )
+        data["asset_mode"] = json.loads(output)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        pass
 p = Path("/tmp/.fixtures")
 p.write_text(json.dumps(data, default=str))
 p.chmod(0o600)

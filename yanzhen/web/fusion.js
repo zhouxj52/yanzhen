@@ -608,8 +608,8 @@ function routeSummary(ledgers) {
 function recoveryPanel(s) {
   const env=s.automation?.environment, attempts=env?.recovery || [];
   const cmd=s.automation?.command, result=s.command_result;
-  const methods={local_suite:"独立服务与测试输入",local_member:"准备独立测试身份",initial_preferences:"完成首次设置",isolated_build_tools:"补齐锁定构建工具",declared_listener:"验证服务入口和监听",declared_seed:"初始化业务字典",doctrine_migrate:"迁移临时数据库",inspect:"检查部署依据",go_deployment:"Go 服务与数据库",django_settings:"Django 启动配置",artisan_migrate:"临时库迁移",go_module:"独立 Go 模块",composer_runtime:"PHP 运行时选版",declared_config:"部署模板",ci_sqlite:"CI 测试配置",source_wheel:"离线构建依赖",staged_node:"发布清单",workspace_node:"工作区服务",wizard:"首次安装",listen:"监听端口",entry:"服务入口"};
-  const states={scheduled:"已列入执行计划",provisioned:"已独立登录核验",seeded:"已核实字典变化",present:"已有数据，未重复初始化",unconfirmed:"已执行，数据待核对",observed:"已观察",planning:"模型研判中",unavailable:"选择无效或无响应",selected:"执行中",declined:"未采用",ready:"入口有响应",verified:"身份已核对",blocked:"未就绪"};
+  const methods={release_assets:"发布前端资源",declared_sample:"加载声明的示例数据",first_run:"首次站点初始化",reference_group:"准备业务基础数据",local_suite:"独立服务与测试输入",local_member:"准备独立测试身份",initial_preferences:"完成首次设置",isolated_build_tools:"补齐锁定构建工具",declared_listener:"验证服务入口和监听",declared_seed:"初始化业务字典",doctrine_migrate:"迁移临时数据库",inspect:"检查部署依据",go_deployment:"Go 服务与数据库",django_settings:"Django 启动配置",artisan_migrate:"临时库迁移",go_module:"独立 Go 模块",composer_runtime:"PHP 运行时选版",declared_config:"部署模板",ci_sqlite:"CI 测试配置",source_wheel:"离线构建依赖",staged_node:"发布清单",workspace_node:"工作区服务",wizard:"首次安装",listen:"监听端口",entry:"服务入口"};
+  const states={scheduled:"已列入执行计划",provisioned:"已独立登录核验",initializing:"正在初始化",seeded:"已核实数据变化",present:"已有数据，未重复初始化",unconfirmed:"已执行，数据待核对",observed:"已观察",planning:"模型研判中",unavailable:"选择无效或无响应",selected:"执行中",declined:"未采用",ready:"入口有响应",verified:"身份已核对",blocked:"未就绪"};
   const labels={baseline:"初始集合",create:"创建记录",find:"按标记查询",miss:"无匹配对照",list:"重新读取集合"};
   const trialStatus={pass:"两轮一致",review:"结果有差异",blocked:"证据不足"};
   let html="";
@@ -787,8 +787,10 @@ function recoveryPanel(s) {
     html+=card("环境恢复",'<div class="basis">'+
       (env.ready?.partial?'<p>首页异常，仅确认 '+esc(env.ready.probe)+' 可响应</p>':'')+
       attempts.map(t=>{
-        const opt=t.options?.[(t.selection?.choice||0)-1];
-        return '<details><summary>'+esc([methods[opt?.kind]||"恢复评估",states[t.state]||t.state,t.response?.status && "HTTP "+t.response.status, t.after_collection?.count!=null&&t.before_collection?.count!=null&&("记录 "+t.before_collection.count+" → "+t.after_collection.count),(t.trial?.duration_ms??t.duration_ms)!=null && (((t.trial?.duration_ms??t.duration_ms)/1000).toFixed(1)+" s")].filter(Boolean).join(" · "))+
+        const opt=t.options?.[(t.selection?.choice||0)-1] || (t.options?.length===1 && t.options[0]);
+        const status=opt?.kind==="release_assets" && t.state==="verified" ? "已切换，同源脚本可用" :
+          opt?.kind==="release_assets" && t.trial?.state==="rolled_back" ? "保留原实例" : states[t.state]||t.state;
+        return '<details><summary>'+esc([methods[opt?.kind]||"恢复评估",status,t.response?.status && "HTTP "+t.response.status, t.after_collection?.count!=null&&t.before_collection?.count!=null&&("记录 "+t.before_collection.count+" → "+t.after_collection.count),(t.trial?.duration_ms??t.duration_ms)!=null && (((t.trial?.duration_ms??t.duration_ms)/1000).toFixed(1)+" s")].filter(Boolean).join(" · "))+
           '</summary><p>'+esc(t.selection?.purpose || t.error || "")+'</p>'+details("失败现场、候选配置与回执",t)+'</details>';
       }).join("")+'</div>');
   }
