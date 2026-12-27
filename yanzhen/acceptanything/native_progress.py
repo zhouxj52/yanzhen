@@ -8,6 +8,7 @@ import subprocess
 import time
 
 from ..verifyagent.source_runner import docker
+from .native_activity import publish
 
 
 def completed(container):
@@ -90,6 +91,8 @@ def supervise(process, container, *, idle, interval=15, track=False):
             if observed is not None and observed > count:
                 count = observed
                 previous = now
+            if observed is not None or signal is not None:
+                publish("test_events", finished=count, migrations=migrated)
             if now - previous >= idle:
                 error = subprocess.TimeoutExpired("isolated test suite", idle)
                 if latest and latest["completed"] == count:
@@ -202,7 +205,9 @@ def go_execute(container, common, command, image, *, idle=600, interval=15):
                     proc.wait(timeout=interval)
                 except subprocess.TimeoutExpired:
                     units = go_compile_units(container)
-                    if go_milestones(stream, seen) or units > compiled:
+                    advanced = go_milestones(stream, seen)
+                    publish("go_events", finished=len(seen), compilation=units)
+                    if advanced or units > compiled:
                         compiled = max(compiled, units)
                         previous = time.monotonic()
                         # This is only a liveness counter, never part of the verdict.

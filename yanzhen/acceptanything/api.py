@@ -162,7 +162,10 @@ class Fusion:
             if identifier in self.jobs and state.get("status") == "running":
                 # The transport updates immutable rows on this event loop. Do
                 # not reread every previous call on each workbench refresh.
-                activity = self.jobs[identifier][0].model_activity
+                job = self.jobs[identifier][0]
+                if getattr(job, "native_activity", None) is not None:
+                    state["native_activity"] = job.native_activity.snapshot()
+                activity = job.model_activity
                 if activity:
                     state["model_activity"] = list(activity.values())
             run = self.service.active.get(state.get("run_id"))

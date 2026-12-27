@@ -1517,6 +1517,24 @@ function aside(s, checks) {
   );
   return '<aside class="stack">' + gates + meta + "</aside>";
 }
+function nativeActivity(s) {
+  const a = s.native_activity;
+  if (!a || s.status !== "running") return "";
+  const details = [];
+  const span = (start) => {
+    const n = Math.max(0, Math.floor((Date.now()-Date.parse(start))/1000));
+    return n < 60 ? n+" 秒" : Math.floor(n/60)+" 分 "+n%60+" 秒";
+  };
+  if (a.compilation) details.push("编译产物 "+a.compilation);
+  if (a.migrations) details.push("迁移事件 "+a.migrations);
+  if (a.finished) details.push((a.channel === "go_events" ? "包与测试终态事件 " : "完成事件 ")+a.finished);
+  if (a.advanced) details.push("最近进展 "+span(a.advanced)+"前");
+  if (!details.length) details.push("等待执行器返回进度或报告");
+  return card("项目自测执行中",'<div class="item"><span class="text"><b>'+
+    esc(a.index+" / "+a.total+"　"+a.runner)+'</b><small>'+esc(details.join(" · "))+
+    '</small></span><span class="muted">'+esc(span(a.started))+'</span></div>'+
+    (a.advanced ? '<p class="muted">进度事件仅用于观察运行状态，最终数量按完整报告统计。</p>':""));
+}
 function modelActivity(s) {
   const phases = {sending:"准备派发", waiting:"等待服务确认", accepted:"已受理", generating:"已开始生成"};
   const tasks = {interpret_requirements:"阅读需求", business_outline:"设计测试用例", restore_environment:"恢复环境",
@@ -1655,6 +1673,7 @@ function render(s) {
     '<div class="body"><div class="stack">' +
     review(s) +
     modelActivity(s) +
+    nativeActivity(s) +
     gaps +
     content +
     "</div>" +

@@ -281,6 +281,7 @@ class Job:
         self.event = asyncio.Event()
         self.identifier = uuid.uuid4().hex
         self.model_activity = {}
+        self.native_activity = None
         self.directory = root(self.identifier)
         self.state = dict(
             id=self.identifier,
@@ -1070,6 +1071,8 @@ class Job:
             )
 
     async def native(self):
+        from .native_activity import observing
+
         runners = self.project.get("runners", {})
         transfer = {} if "wheel" in runners and "django-test" in runners else None
         for runner in sorted(runners, key=lambda name: name != "wheel") if transfer is not None else runners:
@@ -1088,7 +1091,8 @@ class Job:
                     if len(inputs) == 3:
                         inputs.append(None)
                     inputs.append(transfer)
-                report=await self.thread(native.execute,*inputs)
+                with observing(self, runner, len(self.state["native"]) + 1, len(runners)):
+                    report=await self.thread(native.execute,*inputs)
                 item.update(report=report, state="completed", report_ref="native.json")
                 if not report["complete"]:
                     skipped = [t for t in report["tests"] if t["status"] == "skipped"]
