@@ -460,14 +460,30 @@ async def run(job, save):
         save()
 
 
-def handoff(s):
+def comparison_samples(row):
+    """Expose the observed control collection only when all three samples resolve."""
+    events=[e for e in row["events"] if e.get("phase","").startswith("sibling_")]
+    if comparison_state(row)!="unchanged_ids" or any(
+        e.get("method")!="GET" or e.get("scope",{}).get("partial") is not False
+        or type(e.get("count")) is not int or e["count"]!=len(e["ids"])
+        or not all(sc.rc.ident(k) for k in e["ids"]) or len(set(e["ids"]))!=len(e["ids"])
+        or type(e.get("hits")) is not int or e["hits"]!=0 or e.get("marker_in_body") is not False
+        or e.get("actor")!=events[0]["actor"] for e in events
+    ):
+        return None
+    return dict(actor=events[0]["actor"],reference="control",field="ids",samples=[
+        dict(phase=e["phase"].removeprefix("sibling_"),status=e["status"],count=e["count"],
+             matches=e["hits"],ids_digest=digest(sorted(e["ids"]))) for e in events])
+
+
+def handoff(s, *, witnessed=False):
     """Share verified observations, not handles, instructions, permissions or verdicts."""
     roots = s["plan"].get("automation", {}).get("transfers", {}).get("cases", [])
     observed_by_contract = {
         f["contract"]: f for f in (s.get("scenario_execution") or {}).get("flows", [])
     }
     summaries = []
-    for case in roots:
+    for index,case in enumerate(roots,1):
         key = digest(case["contract"])
         try:
             c, parent = verified_root(s, {"contract": key})
@@ -481,11 +497,13 @@ def handoff(s):
             membership=(c.get("role") or {}).get("name"),
             actions=[],
         )
+        if witnessed:
+            recap["root"]=index
         summaries.append(recap)
         flow = observed_by_contract.get(key)
         if not flow or flow.get("parent_chain") != parent["chain"]:
             continue
-        for row in flow.get("rounds", []):
+        for number,row in enumerate(flow.get("rounds", []),1):
             if row.get("state") != "observed" or row.get("chain") != digest(
                 row["events"]
             ):
@@ -503,6 +521,7 @@ def handoff(s):
                     cross_role=facts["cross_role"],
                     contrast=facts["contrast"],
                     paired=comparison_state(row),
+                    **(dict(step=number,controls=comparison_samples(row)) if witnessed else {}),
                 )
             )
     return summaries

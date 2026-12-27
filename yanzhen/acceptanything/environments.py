@@ -988,7 +988,9 @@ def serve_php(sb, *, runtime=None, profile=None):
     require(entry is not None, "缺少唯一 PHP 公开入口")
     suites = php_suites(sb.root)
     if suites and vendor:
-        sb.issues.append("隔离环境仅还原 Composer 运行时依赖，未安装开发套件")
+        from . import laravel_tests
+        if not profile or not laravel_tests.register(sb,suites):
+            sb.issues.append("PHPUnit 缺少可独立核实的测试数据库或开发套件")
         suites = {}
     if suites:
         sb.project["runners"].pop("undetected", None)

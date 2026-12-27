@@ -502,7 +502,7 @@ def frontend_assets(sb, rel, image, angular=None, *, vite=None, delivery=None):
         ) as handle:
             args = (
                 "exec",
-                *build_env(workspace_copy=member_build(sb.root, rel)),
+                *build_env(workspace_copy=member_build(sb.root, rel) and not (mount or delivery or needs_build_volume(sb.root, rel))),
                 "-w",
                 "/tmp/project/" + rel,
                 handle,
@@ -514,7 +514,10 @@ def frontend_assets(sb, rel, image, angular=None, *, vite=None, delivery=None):
             from . import build_steps
             prep=row["preparation"]=build_steps.prepare(sb.root,rel,args)
             require(all(x["exit_code"]==0 for x in prep),"前端构建前置条件未完成")
-            options = build_cache.build_env(mount, large=bool(mount or delivery or needs_build_volume(sb.root,rel)))
+            large = bool(mount or delivery or needs_build_volume(sb.root,rel))
+            options = build_cache.build_env(mount, large=large)
+            if large:
+                row["worker_budget"] = build_cache.worker_budget()
             if delivery:
                 for key,value in delivery["env"].items():
                     options+=("-e",key+"="+value)

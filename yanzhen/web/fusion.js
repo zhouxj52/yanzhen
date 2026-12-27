@@ -449,7 +449,7 @@ function nativeReport(s) {
                       .filter(Boolean)
                       .join(" · ")
                   : "")
-            : "未取得完整报告",
+            : n.tool_diagnostic ? missingTool(n.tool_diagnostic) : "未取得完整报告",
           !r?.complete
             ? label(failed ? "失败且有缺口" : skipped ? "有跳过" : "未完成", failed ? "fail" : "blocked")
             : failed
@@ -459,6 +459,26 @@ function nativeReport(s) {
       })
       .join(""),
   );
+}
+function missingTool(proof) {
+  const names = proof.unresolved?.length ? proof.unresolved.join("、") : proof.tool;
+  const observed = proof.diagnostic?.assertions;
+  return "未启动 · 缺少 " + names +
+    (observed ? " · 辅助诊断记录 " + observed.length + " 条断言" : "");
+}
+function diagnosticPanel(proof) {
+  const extra = proof.diagnostic;
+  const warnings = {component: "组件注册", console_error: "控制台错误", deprecated: "已弃用的接口"};
+  const results = extra?.assertions || [];
+  return '<div class="rows">' +
+    row("原生检查", "未启动") +
+    row("缺少的模块", proof.unresolved?.join("、") || proof.tool) +
+    (extra ? row("辅助诊断", (extra.state === "recorded" ?
+      results.filter(x=>x.status==="passed").length + " 通过，" +
+      results.filter(x=>x.status==="failed").length + " 失败，" +
+      results.filter(x=>x.status==="skipped").length + " 跳过" : "未取得报告") + " · 不计入验收") +
+      (extra.warnings.length ? row("警告",extra.warnings.map(k=>warnings[k] || k).join("、")) : "") : "") +
+    "</div>" + details("工具版本与执行证据",proof);
 }
 function batchSummary(s, d, env) {
   const batches = s.plan?.batches || s.batch_progress?.batches || [];
@@ -586,8 +606,8 @@ function routeSummary(ledgers) {
 function recoveryPanel(s) {
   const env=s.automation?.environment, attempts=env?.recovery || [];
   const cmd=s.automation?.command, result=s.command_result;
-  const methods={isolated_build_tools:"补齐锁定构建工具",declared_listener:"验证服务入口和监听",declared_seed:"初始化业务字典",doctrine_migrate:"迁移临时数据库",inspect:"检查部署依据",go_deployment:"Go 服务与数据库",django_settings:"Django 启动配置",artisan_migrate:"临时库迁移",go_module:"独立 Go 模块",composer_runtime:"PHP 运行时选版",declared_config:"部署模板",ci_sqlite:"CI 测试配置",source_wheel:"离线构建依赖",staged_node:"发布清单",workspace_node:"工作区服务",wizard:"首次安装",listen:"监听端口",entry:"服务入口"};
-  const states={seeded:"已核实字典变化",present:"已有数据，未重复初始化",unconfirmed:"已执行，数据待核对",observed:"已观察",planning:"模型研判中",unavailable:"选择无效或无响应",selected:"执行中",declined:"未采用",ready:"入口有响应",verified:"身份已核对",blocked:"未就绪"};
+  const methods={local_member:"准备独立测试身份",initial_preferences:"完成首次设置",isolated_build_tools:"补齐锁定构建工具",declared_listener:"验证服务入口和监听",declared_seed:"初始化业务字典",doctrine_migrate:"迁移临时数据库",inspect:"检查部署依据",go_deployment:"Go 服务与数据库",django_settings:"Django 启动配置",artisan_migrate:"临时库迁移",go_module:"独立 Go 模块",composer_runtime:"PHP 运行时选版",declared_config:"部署模板",ci_sqlite:"CI 测试配置",source_wheel:"离线构建依赖",staged_node:"发布清单",workspace_node:"工作区服务",wizard:"首次安装",listen:"监听端口",entry:"服务入口"};
+  const states={provisioned:"已独立登录核验",seeded:"已核实字典变化",present:"已有数据，未重复初始化",unconfirmed:"已执行，数据待核对",observed:"已观察",planning:"模型研判中",unavailable:"选择无效或无响应",selected:"执行中",declined:"未采用",ready:"入口有响应",verified:"身份已核对",blocked:"未就绪"};
   const labels={baseline:"初始集合",create:"创建记录",find:"按标记查询",miss:"无匹配对照",list:"重新读取集合"};
   const trialStatus={pass:"两轮一致",review:"结果有差异",blocked:"证据不足"};
   let html="";
@@ -607,6 +627,15 @@ function recoveryPanel(s) {
       (coverage?.unplanned?.length?details("未关联的依据与原因",coverage.unplanned.map(r=>({依据:d.obligations?.find(t=>t.id===r.item)?.text,原因:r.reason}))):"")+
       (d.blueprints?.length && lanes.environment?.state!=="ready"?'<p>草案待绑定运行环境，尚未执行。</p>':"")+
       details("分项时间与状态",lanes)+'</div>');
+  }
+  const actors=s.automation?.discovery?.test_identities;
+  if(actors){
+    html+=card("隔离测试身份",'<div class="basis"><p>'+
+      (actors.mode==="paired_read"?"已分别登录读取成员与对照成员":"已单独登录只读成员")+
+      (actors.read?" · 读取组勾选 "+esc(actors.read)+" · 对照组未勾选权限":"")+'</p>'+
+      '<p class="muted">身份准备完成，实际访问结果见业务操作记录。</p></div>');
+  }else if(env?.member_setup?.reason){
+    html+=card("隔离测试身份",'<div class="basis"><p>未新增身份 · '+esc(env.member_setup.reason)+'</p></div>');
   }
   const handoff=s.automation?.discovery?.handoff;
   if(handoff?.selection){
@@ -737,6 +766,7 @@ function explorationPanel(s) {
   const status={thinking:"规划中",dispatched:"执行中",executed:"已操作",stop:"已停止",blocked:"受阻"};
   const counts=steps.filter(r=>r.status==="executed").length;
   const rechecks=steps.filter(r=>r.status==="executed" && r.action?.kind==="revisit" && r.object_receipt);
+  const readStates={observed:"读到同一标记",refused:"服务拒绝访问",not_found:"未找到记录",login_required:"要求登录",unverified:"结果未确认"};
   const prerequisites = new Map();
   for (const r of steps) for (const v of [r.before, r.after]) {
     for (const item of v?.prerequisites || []) {
@@ -772,11 +802,12 @@ function explorationPanel(s) {
     stops.map(({stop_detail:d})=>'<p><b>'+esc(reasonLabel[d.category]||d.category)+'</b>　'+esc(d.observation)+'</p>'+
       (d.required?'<p>'+esc(d.required)+'</p>':"")+(d.alternatives?.length?details("考虑过的其他操作",d.alternatives):"")).join("")+
     (prerequisites.size?details("待填写的必选项 · "+prerequisites.size,Array.from(prerequisites.values())):"")+
-    (rechecks.length?details("同轮对象复查 · "+rechecks.length+" 次",rechecks.map(r=>({身份:r.actor,对象:r.action.collection,编号:r.action.root+" / "+r.action.step,响应:r.http,同一对象:r.object_receipt.same?"相符":"未核实"}))):"")+
+    (rechecks.length?details("同轮对象复查 · "+rechecks.length+" 次",rechecks.map(r=>({身份:r.actor,对象:r.action.collection,编号:r.action.root+" / "+r.action.step,响应:r.http,...(r.action.sample==="control_collection"?{对照集合:r.object_receipt.same_set===true?"编号未变":r.object_receipt.same_set===false?"检测到差异":"未完成",条数:r.object_receipt.count??"未知",匹配:r.object_receipt.matches??"未知"}:{同一对象:r.object_receipt.same?"相符":"未核实"})}))):"")+
     (missed.length?details("尚无业务尝试 · "+missed.length+" 个目标",missed):"")+
     (pending.length?'<p>'+esc(pending.length+" 个探索目标尚无页面或接口操作")+'</p>':"")+
     steps.map((r,i)=>'<details><summary>'+esc([i+1,r.actor,labels[r.action?.kind],r.action?.label || r.action?.field || r.action?.actor || r.action?.collection,status[r.status]].filter(Boolean).join(" · "))+
     '</summary><p>'+esc([r.move?.purpose,r.reason,r.http && "HTTP "+r.http,r.action?.source==="inventory" && "路由清单",r.object_receipt?(r.object_receipt.same?"对象与预期字段相符":"未确认同一对象"):r.after?.path].filter(Boolean).join(" · "))+'</p>'+
+    (r.record_read?'<p>'+esc(r.record_read.slot+" · "+(readStates[r.record_read.state]||"结果未确认")+" · HTTP "+r.record_read.status+" · "+r.record_read.matches+" 个标记")+'</p>':"")+
     (r.form_proof?.payload_checked?'<p>'+esc("表单字段已核对 · "+r.form_proof.field+" · HTTP "+r.form_proof.status)+'</p>':"")+
     (r.countercheck?'<p>'+esc("检索对照 · "+r.countercheck.object+" · "+r.countercheck.actor+" · 上次命中 "+(r.countercheck.observed??"—")+" · 待核对"+(r.countercheck.next_query==="absent"?"无匹配条件":"清空后的结果"))+'</p>':"")+
     details("依据、候选操作与前后状态",r)+'</details>').join("")+
@@ -1357,6 +1388,10 @@ function detail(key) {
   if (name === "native") {
     const task = s.native[n],
       r = task?.report;
+    if (!r && task?.tool_diagnostic) {
+      panel("项目自测 · 工具缺失",diagnosticPanel(task.tool_diagnostic));
+      return;
+    }
     const notes = (r?.tests || [])
       .filter((t) => t.status !== "passed")
       .map(
@@ -1386,6 +1421,9 @@ function detail(key) {
         ? '<div class="rows">' +
             row("命令", r.command.join(" ")) +
             row("工作目录", r.workdir || ".") +
+            (r.diagnostic ? row("执行异常",r.diagnostic) : "") +
+            (r.worker_budget ? row("构建并发",r.worker_budget.cpu_quota+" 核配额") : "") +
+            (r.preparation?.some(x=>x.record?.fixture) ? row("测试数据","独立测试库 · 已迁移并初始化") : "") +
             row(
               "通过",
               (r.tests || []).filter((t) => t.status === "passed").length,

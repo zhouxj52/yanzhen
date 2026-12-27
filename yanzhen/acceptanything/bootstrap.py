@@ -334,7 +334,10 @@ async def connect(ctx, origin, evidence, network):
         try:
             policy.validate(req.url)
             require(local(origin, req.url), "非当前实例")
-            if network.get("phase")=="preferences" and req.method not in {"GET","OPTIONS","HEAD"}:
+            if network.get("phase") == "fixture" and req.method not in {"GET","OPTIONS","HEAD"}:
+                from .role_fixture import authorizes
+                require(authorizes(network.get("permit"), req), "新建表单与批准的操作不一致或已提交")
+            elif network.get("phase")=="preferences" and req.method not in {"GET","OPTIONS","HEAD"}:
                 from .preferences import authorizes
                 permit=network.get("preference_form")
                 require(permit and authorizes(permit,req),"偏好表单未批准或已提交")
@@ -380,7 +383,7 @@ async def connect(ctx, origin, evidence, network):
             await route.abort("blockedbyclient")
 
     async def socket(ws):
-        if network.get("phase")=="preferences":
+        if network.get("phase") in {"preferences", "fixture"}:
             await ws.close()
             return
         addr = urlsplit(ws.url)
@@ -917,7 +920,7 @@ def landing_path(origin, url):
     return literal(path, "admin") or "/"
 
 
-async def verify(browser, source, origin, values, evidence, *, landing="/"):
+async def verify(browser, source, origin, values, evidence, *, landing="/", check_avatar=False):
     landing = landing_path(origin, origin + landing)
     evidence["comparison_path"] = landing
     jar = BrowserSession.capture(await source.cookies()).records
@@ -963,6 +966,16 @@ async def verify(browser, source, origin, values, evidence, *, landing="/"):
                 )
                 if flag
             ]
+            if check_avatar and re.fullmatch(r"qa[0-9a-f]{12}", values.get("account", "")):
+                # Narrow, synthetic-only account binding. Some UIs show only a
+                # profile image, including the account in its accessible name.
+                if await page.locator("img[alt]:visible").evaluate_all(
+                    r"""(images, name) => images.some(img =>
+                        img.alt.toLowerCase().split(/[^a-z0-9]+/).includes(name) &&
+                        img.closest('header, nav, button, [role=button], [role=navigation]'))""",
+                    values["account"],
+                ):
+                    matches.append("avatar")
             witness = dict(
                 actor=actor,
                 status=res.status if res else None,

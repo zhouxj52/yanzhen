@@ -440,6 +440,7 @@ def execute(project, runner, external=(), assets=None):
             from .revision import restore
             revision_info = restore(project,source)
         from .assets import angular_bundle, member_build, needs_build_volume
+        from . import web_delivery
 
         subdir = project.get("workdirs", {}).get(task, ".")
         yarn = False
@@ -451,6 +452,7 @@ def execute(project, runner, external=(), assets=None):
                 if yarn:
                     from .classic_yarn import material
                     material(manifest.parent,manifest.read_bytes())
+        delivery = web_delivery.native(source,subdir,project) if runner.startswith("npm-build") else None
         distributed = runner.startswith("npm-build") and member_build(source, subdir)
         parallel_bundle=runner.startswith("npm-build") and needs_build_volume(source,subdir)
         # Jest module and transform resolution uses real paths. Preserve a materialized
@@ -466,7 +468,13 @@ def execute(project, runner, external=(), assets=None):
         flags=django_ci_flags(source/subdir,project["django_settings"]) if django else {}
         bind_db = django and not (direct and project.get("django_test_profile"))
         php_profile = project.get("php_profile") if php else None
-        if php_profile:
+        laravel = php_profile and php_profile.get("kind")=="artisan_test"
+        if laravel:
+            from . import laravel_tests, environments
+            suites=environments.php_suites(source)
+            require(subdir=="." and project["php_suites"]==suites and runner in suites
+                    and php_profile == laravel_tests.identify(source,suites), "测试数据库声明与快照不符")
+        elif php_profile:
             from . import symfony_runtime
             require(php_profile in symfony_runtime.options(source), "PHP 配置与快照不符")
         from . import build_cache
@@ -479,7 +487,7 @@ def execute(project, runner, external=(), assets=None):
             or isinstance(node_suite, dict)
             or bool(nested and nested.get("workspace"))
             or runner.startswith("npm-build"),
-            large_build=angular or distributed or bool(mount) or parallel_bundle or local_modules,
+            large_build=angular or distributed or bool(mount or delivery) or parallel_bundle or local_modules,
             watch_build=runner.startswith("npm-build"),
             **({"build_cache": mount} if mount else {}),
             node_compile=runner.startswith("npm-build")
@@ -607,7 +615,7 @@ def execute(project, runner, external=(), assets=None):
 
                     common = (
                         "exec",
-                        *build_env(workspace_copy=(distributed or parallel_bundle) and not mount),
+                        *build_env(workspace_copy=distributed and not (mount or delivery or parallel_bundle)),
                         *common[1:],
                     )
                     from . import bun
@@ -622,8 +630,11 @@ def execute(project, runner, external=(), assets=None):
                         prerequisites = prepare_members(source, subdir, container)
                         from . import build_steps
                         prerequisites.extend(build_steps.prepare(source,subdir,common))
-                if mount:
-                    common = ("exec", *build_cache.build_env(mount, large=True), "-e", "NUXT_TELEMETRY_DISABLED=1", *common[1:])
+                if mount or delivery or parallel_bundle:
+                    options=build_cache.build_env(mount, large=True)
+                    for k,v in (delivery or {}).get("env",{}).items():
+                        options+=("-e", k+"="+v)
+                    common = ("exec", *options, "-e", "NUXT_TELEMETRY_DISABLED=1", *common[1:])
                 from .runtime_observation import memory_events, compare
 
                 from .build_progress import Watch
@@ -679,7 +690,9 @@ def execute(project, runner, external=(), assets=None):
                     format="build",
                     preparation=prerequisites,
                     shared_dependencies=angular,
-                    scratch="anonymous_volume" if angular or distributed or mount or parallel_bundle else "tmpfs",
+                    scratch="anonymous_volume" if angular or distributed or mount or delivery or parallel_bundle else "tmpfs",
+                    **({"delivery":delivery} if delivery else {}),
+                    **({"worker_budget":build_cache.worker_budget()} if mount or delivery or parallel_bundle else {}),
                     **({"build_cache": web_assets} if web_assets else {}),
                     **({"build_progress": watch.receipt()} if watch else {}),
                     resources=resources,
@@ -763,7 +776,11 @@ def execute(project, runner, external=(), assets=None):
                 )
             elif php:
                 binary = "phpunit"
-                if php_profile:
+                if laravel:
+                    common, receipt=laravel_tests.prepare(common,php_profile,db,docker)
+                    preparation.append(receipt)
+                    binary="vendor/bin/phpunit"
+                elif php_profile:
                     import secrets
                     values = symfony_runtime.environment(
                         php_profile, db["secret"] if db else secrets.token_hex(20), native=True)
@@ -822,6 +839,9 @@ def execute(project, runner, external=(), assets=None):
                     docker(*common, "cp", "-R", "/deps/node_modules", ".", timeout=90)
                 else:
                     docker(*common, "ln", "-s", "/deps/node_modules", "node_modules")
+                from . import test_tools
+                test_tools.check(runner,binary,base,container,common,source/subdir,image,docker,
+                    supplemental=bool(local_modules and not project.get("js_arguments") and not db))
                 command = [
                     binary,
                     *project.get("js_arguments", []),

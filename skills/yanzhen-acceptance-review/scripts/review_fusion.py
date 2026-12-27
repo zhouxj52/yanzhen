@@ -2267,6 +2267,11 @@ def console_member(env):
 
 
 def verify_build_assets(report):
+    if "worker_budget" in report:
+        check(report["worker_budget"] == dict(protocol="node-build-workers/v1",scope="build-only",
+              cpu_quota=2,preload_sha256="444af61c7a384f646800021c33bb33cb1a43767944d70275c8b642ee1bcd5d96")
+              and (report.get("format")=="build" or report.get("phase") in ("build","transfer","delivered")),
+              "构建并发调整超出范围")
     cache = report.get("build_cache")
     if cache is None:
         return
@@ -2629,6 +2634,9 @@ def verify_features(d):
 
 
 def prior_business(s, p):
+    witness=(p.get("pilot") or {}).get("control_reads")==1
+    root_indices={digest(case["contract"]):i for i,case in
+                  enumerate(p.get("automation",{}).get("transfers",{}).get("cases",[]),1)}
     contracts = {digest(v["contract"]):v["contract"]
         for v in p.get("automation",{}).get("transfers",{}).get("cases",[])}
     expected=[]
@@ -2641,13 +2649,25 @@ def prior_business(s, p):
         for flow in children:
             if flow["contract"]!=r["contract"]:
                 continue
-            for x in flow["rounds"]:
+            for position,x in enumerate(flow["rounds"],1):
                 if x["state"]=="observed":
-                    steps.append(dict(goal=x["goal"],collection=x["operation"]["collection"],
+                    detail={}
+                    if witness:
+                        control=None
+                        if x["paired"]=="unchanged_ids":
+                            values=[v for v in x["events"] if v["phase"].startswith("sibling_")]
+                            check([v["phase"] for v in values]==["sibling_before","sibling_after","sibling_repeat"],
+                                  "对照采样时序不完整")
+                            control=dict(actor=values[0]["actor"],reference="control",field="ids",
+                                samples=[dict(phase=v["phase"][8:],status=v["status"],count=v["count"],
+                                              matches=v["hits"],ids_digest=digest(sorted(v["ids"]))) for v in values])
+                        detail=dict(step=position,controls=control)
+                    steps.append(dict(**detail,goal=x["goal"],collection=x["operation"]["collection"],
                         sample=x["operation"]["sample"],actor=x["selection"]["actor"],
                         cross_role=x["cross_role"],contrast=x["contrast"],paired=x["paired"]))
         expected.append(dict(collection=c["path"],writer=c["writer"],reader=c["reader"],
-            control=c["control"],membership=(c.get("role")or{}).get("name"),actions=steps))
+            control=c["control"],membership=(c.get("role")or{}).get("name"),actions=steps,
+            **({"root":root_indices[r["contract"]]} if witness else {})))
     return expected
 
 
@@ -2732,7 +2752,8 @@ def verify_pilot_inputs(policy, discovery, j):
             evidence=r["context"]["evidence"]
             check((evidence.get("previous_views")==previous_views if has_history else "previous_views" not in evidence)
                   and evidence.get("prior_business")== (j.get("handoff") or None)
-                  and not set(evidence)-{"writes","contrasts","readbacks","prior_business","previous_views"},
+                  and evidence.get("test_identities") == policy.get("test_identities")
+                  and not set(evidence)-{"writes","contrasts","readbacks","prior_business","previous_views","test_identities"},
                   "模型继承的业务操作与已复核记录不符")
             check(evidence["writes"]==[x["action"]["slot"] for x in steps[:cursor]
                   if x["status"]=="executed" and x["action"]["kind"] in ("create","create_api")],
@@ -2796,6 +2817,22 @@ def object_origin(s, p, actor, option):
                event[0]["value_sha256"] == digest(parent["marker"])
                and event[0]["path"] == c["detail"].replace("{id}", str(source["object_id"]))),
           "读回依据与来源对象不符")
+    if option.get("sample")=="control_collection":
+        check(type(policy.get("control_reads")) is int and policy["control_reads"]==1 and step
+              and op.get("comparator") and source.get("paired")=="unchanged_ids"
+              and option==dict(kind="revisit",root=option["root"],step=step,collection=path,sample="control_collection"),
+              "未授权的对照集合")
+        samples=[e for e in source["events"] if e["phase"].startswith("sibling_")]
+        check([e["phase"] for e in samples]==["sibling_before","sibling_after","sibling_repeat"]
+              and all(e["actor"]==actor and e["method"]=="GET" and e["status"]==200 and e["path"]==source["comparison"]
+                      and e["path"]!=source["path"] and e["state"]=="observed" and e["hits"]==0
+                      and not e["marker_in_body"] and source["object_id"] not in e["ids"]
+                      and sorted(e["ids"])==sorted(samples[0]["ids"]) for e in samples),
+              "对照集合与先前身份或范围不一致")
+        for e in samples:
+            check_collection(e)
+        return dict(choice=option,actor=actor,chain=source["chain"],object_id=source["object_id"],method="GET",
+                    path=source["comparison"],expected_sha256=expected,baseline_sha256=digest(sorted(samples[0]["ids"])))
     check(option == dict(kind="revisit", root=option["root"], step=step,
                          collection=path, sample=sample), "读取选项与冻结目录不符")
     return dict(choice=option, actor=actor, chain=source["chain"], object_id=source["object_id"],
@@ -2806,6 +2843,27 @@ def verify_object_read(s, p, actor, option, r):
     origin = object_origin(s, p, actor, option)
     receipt = r["object_receipt"]
     status, size = receipt["status"], receipt["size"]
+    if option.get("sample")=="control_collection":
+        check(r["actor"]==actor and type(status) is int and 100<=status<=599 and type(r["http"]) is int
+              and r["http"]==status and type(size) is int and size>=0
+              and re.fullmatch("[0-9a-f]{64}",receipt["response_sha256"])
+              and (size>0 or receipt["response_sha256"]==sha(b"")),"对照响应无效")
+        expected=dict(origin,status=status,size=size,response_sha256=receipt["response_sha256"],same_set=None)
+        if "scope" in receipt:
+            check_collection(receipt)
+            ids=receipt["ids"]
+            check(status==200 and size>0 and type(receipt["count"]) is int and receipt["count"]==len(ids)
+                  and type(receipt["matches"]) is int and 0<=receipt["matches"]<=len(ids)
+                  and type(receipt["marker_in_body"]) is bool and all(positive_id(i) for i in ids)
+                  and len(set(ids))==len(ids),"对照集合记录无效")
+            equal=(not receipt["matches"] and not receipt["marker_in_body"] and origin["object_id"] not in ids
+                   and digest(sorted(ids))==origin["baseline_sha256"])
+            expected.update(ids=ids,count=len(ids),matches=receipt["matches"],marker_in_body=receipt["marker_in_body"],
+                            scope=receipt["scope"],same_set=equal)
+        feedback=dict(actor=actor,counts={},channel="api",path="[control]",same_set=expected["same_set"],
+                      count=expected.get("count"),matches=expected.get("matches"))
+        check(digest(receipt)==digest(expected) and digest(r["after"])==digest(feedback),"对照复查结果不一致")
+        return
     received, fields = receipt["received_id"], receipt["fields_sha256"]
     check(r["actor"] == actor and type(status) is int and 100 <= status <= 599
           and type(r["http"]) is int and r["http"] == status
@@ -2830,7 +2888,7 @@ def review_object_options(s, p, r, dispatched):
     for item in r.get("choices", []):
         if item.get("kind") == "revisit":
             object_origin(s, p, actor, item)
-            key = (actor, item["root"], item["step"])
+            key = (actor, item["root"], item["step"],item["sample"])
             check(key not in dispatched and key not in offered, "同一身份重复索取对象读取权")
             offered.add(key)
     act = r.get("action") or {}
@@ -2838,12 +2896,72 @@ def review_object_options(s, p, r, dispatched):
         check("object_receipt" not in r, "未完成读取却存在成功回执")
     if act.get("kind") != "revisit" or "authorization" not in r:
         return
-    key = (actor, act["root"], act["step"])
+    key = (actor, act["root"], act["step"],act["sample"])
     check(key in offered and digest(act) == digest(numbered(r["choices"], r["move"]["choice"])),
           "复读操作超出本次实际选择")
     dispatched.add(key)
     if r["status"] == "executed":
         verify_object_read(s, p, actor, act, r)
+
+
+def review_related_records(policy, step, prior):
+    """Link each offered record to a witnessed write, never just a matching route."""
+    version = policy.get("record_version")
+    action = step.get("action") or {}
+    related = [x for x in step["choices"] if x.get("source") in ("new_draft", "created_record")]
+    if not related and not step.get("record_read") and not (step.get("after") or {}).get("record_read"):
+        return
+    check(type(version) is int and version == policy.get("form_version") == 1,
+          "没有独立读回或子对象授权")
+    writes = {}
+    for r in prior:
+        a = r.get("action", {})
+        if (r["status"] == "executed" and a.get("source") in ("blank_form", "new_draft")
+                and a["kind"] == "create" and r["form_proof"]["payload_checked"] is True):
+            path = r["after"]["path"]
+            if (re.fullmatch(r"/[a-zA-Z][\w/-]*/?", path)
+                    and path.rstrip("/").split("/")[-1] == r["marker"]
+                    and r["after"]["counts"].get(a["slot"],0) > 0 and not r["after"].get("identity_prompt")
+                    and not re.search("(?i)/(drafts?|edit|delete|create|new|add)/",path)):
+                writes[a["slot"]] = r
+    for option in related:
+        if option["source"] == "created_record":
+            slot = option["ref"]
+            parent = writes[slot]
+            check(parent["actor"] != step["actor"] and option["path"] != step["before"]["path"]
+                  and option == dict(kind="open", source="created_record", path=parent["after"]["path"],
+                                     ref=slot, created=parent["call"], label="独立读回 " + slot),
+                  "读回地址、原始写入或身份不一致")
+        else:
+            parent = writes[option["parent"]]
+            owner = parent["actor"]
+            record = parent["after"]["path"].rstrip("/")
+            before = next((r for r in reversed(prior) if r["actor"] == owner
+                           and (r.get("action") or {}).get("kind") != "switch"), None)
+            check(before and owner == step["actor"] and option["arrived"] == before["call"]
+                  and before["status"] == "executed" and before["action"]["kind"] == "open"
+                  and before["action"].get("source") not in ("inventory","created_record")
+                  and before["http"] == 200 and before["before"]["path"].rstrip("/") == record
+                  and before["action"]["path"].startswith(record + "/")
+                  and re.search("(?i)/(?:create|new|add)(?:[-/][a-z][a-z_-]*)?/?$",before["action"]["path"])
+                  and re.fullmatch(re.escape(record) + r"/(?:drafts?|new)/[1-9]\d*/?",option["path"])
+                  and step["before"]["path"] == option["path"] == before["after"]["path"]
+                  and option["encoding"] == "application/x-www-form-urlencoded",
+                  "缺少本人新建容器与空白草稿之间的实际导航")
+    view = step.get("after") or {}
+    if action.get("source") == "created_record" and step["status"] == "executed":
+        code, n = step["http"], view["counts"][action["ref"]]
+        check(action in related and type(code) is int and code in (200,401,403,404)
+              and type(n) is int and n >= 0, "读回结果或对象标记缺失")
+        state = ("refused" if code in (401,403) and not n else
+                 "observed" if code == 200 and n and view["path"] == action["path"] and not view.get("identity_prompt") else
+                 "not_found" if code == 404 and not n else
+                 "login_required" if view.get("identity_prompt") and not n else "unverified")
+        check(step["record_read"] == view["record_read"] == dict(
+            slot=action["ref"], origin=action["created"], status=code, matches=n, state=state,
+            location=view["path"]), "独立读回结论不符")
+    else:
+        check("record_read" not in step and "record_read" not in view, "未执行的步骤出现读回结果")
 
 
 def review_form_options(policy, step, known):
@@ -2873,16 +2991,17 @@ def review_form_options(policy, step, known):
                   "前置字段记录无效")
     for choice in step["choices"]:
         typ=choice.get("source")
-        if typ not in ("blank_form","simple_query"):
+        if typ not in ("blank_form","simple_query","new_draft"):
             continue
         keys={"kind","source","path","field","method","label","slot"}
         check(enabled and not before.get("identity_prompt") and before["path"]!="[private]"
               and re.fullmatch(r"/[a-zA-Z][\w/-]*/?",choice["path"]),
               "表单入口未授权或不明确")
-        if typ=="blank_form":
-            check(set(choice)==keys|{"shape","encoding"} and choice["kind"]=="create"
+        if typ in ("blank_form","new_draft"):
+            extra = {"parent","arrived"} if typ == "new_draft" else set()
+            check(set(choice)==keys|{"shape","encoding"}|extra and choice["kind"]=="create"
                   and choice["method"]=="post"
-                  and re.search(r"(?i)(?:^|[/_-])(?:new|add|create)(?:$|[/_-])|新建|新增|创建",before["path"])
+                  and (typ=="new_draft" or re.search(r"(?i)(?:^|[/_-])(?:new|add|create)(?:$|[/_-])|新建|新增|创建",before["path"]))
                   and re.fullmatch("(?i)name|title|label|summary|subject|caption|heading",choice["field"])
                   and re.fullmatch(r"(?i)(?:save|add|create|new)(?: (?:new )?[a-z]{2,24}){0,2}|(?:保存|新增|新建|创建)[一-龥]{0,10}",choice["label"])
                   and re.fullmatch("[a-f0-9]{64}",choice["shape"])
@@ -2898,8 +3017,8 @@ def review_form_options(policy, step, known):
                   "检索入口或对象无效")
     act=step.get("action") or {}
     typ=act.get("source")
-    if "form_proof" in step or (typ=="blank_form" and step["status"]=="executed"):
-        check(enabled and typ=="blank_form" and act in step["choices"]
+    if "form_proof" in step or (typ in ("blank_form","new_draft") and step["status"]=="executed"):
+        check(enabled and typ in ("blank_form","new_draft") and act in step["choices"]
               and type(step["http"]) is int and 200<=step["http"]<400
               and step["form_proof"].get("payload_checked") is True
               and step["form_proof"]==dict(status=step["http"],marker_sha256=digest(step["marker"]),
@@ -2941,6 +3060,7 @@ def verify_pilot(s, p):
         "未知入口目录版本",
     )
     d = p["automation"]["discovery"]
+    check(policy.get("test_identities") == d.get("test_identities"), "模型使用了未发布的测试身份")
     if policy.get("session_entry") or d.get("session_entry"):
         setup = p["automation"]["environment"]["onboarding"]
         check(setup["state"] == "verified" and
@@ -2963,7 +3083,10 @@ def verify_pilot(s, p):
         refs["explore"] = []
     if "scene_version" in policy or "request_scope" in policy or "instructions" in j:
         if "handoff_version" in policy:
-            check(policy["handoff_version"]==1 and j.get("handoff")==prior_business(s,p),
+            if "control_reads" in policy:
+                check(type(policy["control_reads"]) is int and policy["control_reads"]==1
+                      and policy.get("object_reads")==1,"对照集合读取授权无效")
+            check(policy["handoff_version"]==1 and digest(j.get("handoff"))==digest(prior_business(s,p)),
                   "业务前置数据与现场证据不一致")
         else:
             check("handoff" not in j, "额外环境数据未授权")
@@ -3054,6 +3177,7 @@ def verify_pilot(s, p):
             "探索步骤无效",
         )
         review_object_options(s, p, r, dispatched_reads)
+        review_related_records(policy, r, j["steps"][:n-1])
         review_form_options(policy,r,{k:j["steps"][w[0]-1]["marker"] for k,w in writes.items()})
         if policy.get("directory_version") == 1:
             check(actor == r["actor"], "角色切换与上一操作不一致")
@@ -3629,10 +3753,138 @@ def verify_time_install(p,root=None):
                       "npm 可选与必要安装计数不符")
 
 
+
+def verify_new_members(p, history):
+    """Replay member preparation independently; no credential is part of the report."""
+    automation = p.get("automation") or {}
+    env, d = automation.get("environment") or {}, automation.get("discovery") or {}
+    audit = env.get("member_setup") or {}
+    receipts = [r for r in history if any(o.get("kind") == "local_member" for o in r.get("options", []))]
+    if not audit and not receipts:
+        check("test_identities" not in d, "额外身份缺少准备记录")
+        return
+    setup = env["onboarding"]
+    check(len(receipts) <= 1 and audit.get("version") == 1
+          and env["environment"] == "isolated" and setup["method"] == "declared_artisan"
+          and setup["state"] == "verified" and setup["actor"] == artisan_role(env) == "seed_admin"
+          and env["php_initialization"]["profile"]["mode"] == "isolated_new_database",
+          "多身份准备没有隔离数据库或初始会话")
+    if audit.get("state") != "provisioned":
+        check("test_identities" not in d and set(p["target"]["identities"]) == {"seed_admin"}
+              and set(env["state"]["roles"]) == {"seed_admin"}, "部分成功的身份不得进入业务流程")
+    if not receipts:
+        check(audit.get("state") in ("unsupported", "blocked") and audit.get("reason"),
+              "没有模型选择或缺少身份受阻依据")
+        return
+    row = receipts[0]
+    obs = row["observed"]
+    check(audit["call"] == row["call"] and audit["state"] == row["state"] and obs["claims"]
+          and obs["navigation"] == audit["navigation"] and obs["actor"] == "seed_admin"
+          and obs["snapshot"] == env["snapshot"], "多身份准备快照或模型决策不符")
+    claims = {q["blueprint"]: q for q in obs["claims"]}
+    outlines = {q["id"]: q for q in d["blueprints"]}
+    basis = {q["id"]: q["text"] for q in d["obligations"]}
+    check(len(claims) == len(obs["claims"]), "重复身份目标")
+    for key, q in claims.items():
+        bp = outlines[key]
+        check(q["refs"] == bp["refs"] and q["refs"] and q["title"] == bp["flow"]["title"]
+              and q["expected"] == bp["flow"]["expected"] and q["basis"] == [basis[k] for k in q["refs"]],
+              "多身份需求不对应草案或引用")
+    if row["state"] != "provisioned":
+        check(row["state"] in ("declined", "blocked", "unavailable", "unconfirmed")
+              and (not row.get("selection", {}).get("choice") or row.get("error")),
+              "未完成的身份没有失败原因")
+        return
+    action = numbered(row["options"], row["selection"]["choice"])
+    subject, group = obs["subject"], obs["group"]
+    data = row["result"]
+    paired = action["strategy"] == "paired_read"
+    actors = ["reader", "control"] if paired else ["reader"]
+    check(actors == action["actors"] == data["actors"] == [x["actor"] for x in data["operations"]]
+          and action["source"] == "seed_admin" and action["invite"] is False
+          and action["method"] == "POST" and action["path"] == subject["path"]
+          and action["shape"] == digest(subject) and action["refs"] and set(action["refs"]) <= claims.keys()
+          and set(p["target"]["identities"]) == set(env["state"]["roles"]) == {"seed_admin", *actors}
+          and d["test_identities"] == dict(source="seed_admin", mode=action["strategy"],
+              actors=actors, read=action.get("permission"), references=action["refs"], binding=digest(data)),
+          "多身份选择与实际发布的角色不符")
+    if paired:
+        permission = re.fullmatch(r"permissions\[([a-z][a-z_]{1,40})-(?:view|read)-all\]", action["permission"])
+        check(permission and action["permission"] in group["permissions"] and action["group"] == group["path"]
+              and action["group_shape"] == digest(group)
+              and all(re.search(r"(?i)\b" + re.escape(permission[1]) + r"s?\b", "\n".join(claims[k]["basis"]))
+                      for k in action["refs"]), "选择的读取权限缺少界面入口或独立依据")
+    else:
+        check(action["strategy"] == "existing_reader" and subject["readers"] == [action["role"]],
+              "没有唯一只读角色")
+    offered = {"/"}
+    for item in obs["navigation"]:
+        check(item["entry"] in offered, "准备入口未在界面出现")
+        if item.get("status") == 200:
+            offered.update(item["links"])
+    posts = audit["transport"]["requests"]
+    markers, roles, views = set(), set(), set()
+    for shape in ([group, subject] if paired else [subject]):
+        check(any(item.get("entry") == shape["path"] and item.get("state") == "observed"
+                  and item.get("shape") == digest(shape) for item in obs["navigation"])
+              and re.fullmatch(r"/[a-zA-Z/_-]+", shape["path"])
+              and re.search(r"(?i)/(?:create|add|new)(?:[-_/]|$)", shape["path"]),
+              "缺少确切的新建表单")
+    login_path, = [x["path"] for x in setup["steps"] if x["operation"] == "login" and x["completed"]]
+    for op in data["operations"]:
+        role = op["choice"]
+        check(re.fullmatch(r"(?:roles|groups)\[[1-9][0-9]*\]", role) and role not in roles
+              and op["invite"] is False, "测试组未分开或邀请未关闭")
+        roles.add(role)
+        current = subject
+        if paired:
+            link = op["link"]
+            current = link["shape"]
+            check(link["role"] == role and role not in subject["fields"] and link["label"] == op["group"]["marker"]
+                  and current["fields"].get(role) == "checkbox" and current["readers"] == subject["readers"]
+                  and current["notice"] == subject["notice"] and current["path"] == subject["path"]
+                  and set(current["fields"]) - set(subject["fields"]) == roles
+                  and all(current["fields"][k] == v for k,v in subject["fields"].items()),
+                  "新建组未在成员表单唯一读回")
+        else:
+            check(role == action["role"] and "group" not in op and "link" not in op, "成员组与模型选择不符")
+        for receipt, shape, choice in [(op, current, role)] + (
+            [(op["group"], group, action["permission"] if op["actor"] == "reader" else None)] if paired else []
+        ):
+            fields = {k for k,t in shape["fields"].items() if t != "checkbox" or k == choice}
+            check(receipt["sent"] is True and type(receipt["status"]) is int and receipt["status"] in (200,201,302,303)
+                  and receipt["path"] == shape["path"] and receipt["shape"] == digest(shape)
+                  and receipt["choice"] == choice and re.fullmatch(r"[0-9a-f]{64}", receipt["marker"])
+                  and receipt["marker"] not in markers and len(receipt["fields"]) == len(fields)
+                  and set(receipt["fields"]) == fields and shape["token"] in fields,
+                  "成员或权限组实际提交的字段不符")
+            markers.add(receipt["marker"])
+        login = op["login"]
+        member, anon = login["comparison"]
+        attempts = [r for r in login["steps"] if r["operation"] == "login"]
+        check(len(attempts) == 1 and attempts[0]["path"] == login_path and attempts[0]["completed"] is True
+              and login["result"] == "candidate" and login["api_session"] == "cookies"
+              and member["actor"] == "member" and member["status"] == 200 and not member["sign_in"]
+              and {"avatar","account"}.intersection(member["signals"]) and anon["actor"] == "anonymous"
+              and anon["status"] in (200,401,403) and not anon["signals"]
+              and member["view_sha256"] != anon["view_sha256"] and member["view_sha256"] not in views,
+              "成员未在独立会话中与匿名结果对照")
+        views.add(member["view_sha256"])
+    actual = {}
+    for op in data["operations"]:
+        for part in ([op, op["group"]] if paired else [op]):
+            key = f"POST {part['path']} {part['status']}"
+            actual[key] = actual.get(key, 0) + 1
+    check(actual == {k:n for k,n in posts.items() if k.startswith("POST ")}, "新建回执与实际发出的请求不一致")
+
+
 def verify_recovery_trial(env, row, action):
     kind=action["kind"]
     services=env.get("services",[])
     trial=row.get("trial")
+    if kind=="local_member":
+        check(row["state"] in ("provisioned", "unconfirmed", "blocked"), "身份准备没有明确状态")
+        return
     if kind=="initial_preferences":
         return preference_receipt(env,row,action)
     if kind=="declared_seed":
@@ -3728,6 +3980,151 @@ def verify_recovery_trial(env, row, action):
               "入口、数据库初始化或安装依据不匹配")
 
 
+
+def verify_attested_paths(files, source):
+    for path, expected in files.items():
+        check(isinstance(path,str) and path and not Path(path).is_absolute()
+              and path==Path(path).as_posix() and ".." not in Path(path).parts
+              and re.fullmatch("[a-f0-9]{64}",expected), "原生执行输入路径或摘要无效")
+        if source is not None:
+            root=Path(source).resolve(strict=True)
+            target=(root/path).resolve(strict=True)
+            check(target.is_relative_to(root) and target.is_file() and not (root/path).is_symlink()
+                  and sha(target.read_bytes())==expected,"原生执行输入与源码不一致")
+
+
+def verify_php_receipt(project,key,report,source):
+    profile=project.get("php_profile") or {}
+    laravel=profile.get("kind")=="artisan_test"
+    prep=report.get("preparation",[])
+    if not laravel:
+        check(not any((r.get("record") or {}).get("connection") and
+                      r.get("command",[])[:2]==["php","artisan"] for r in prep),
+              "原生测试数据缺少准备计划")
+        return
+    suite=profile["suite"]
+    name=profile["connection"]
+    driver=profile["database"]
+    check(profile["framework"]=="laravel" and profile["app_env"] in ("test","testing")
+          and type(profile["server_key"]) is bool
+          and suite in ("phpunit.xml","phpunit.xml.dist","phpunit.dist.xml")
+          and key=="phpunit-"+sha(suite.encode())[:12] and project["php_suites"]=={key:suite}
+          and profile["key"] in ("DB_HOST","DATABASE_URL","DB_URL","TEST_DATABASE_URL","TEST_DB_URL","DB_TEST_URL")
+          and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]*",name)
+          and driver in ("mysql","pgsql") and set(profile["inputs"]) - {suite,"composer.json","composer.lock"}
+            in ({"config/database.php"},{"app/Config/database.php"}) and len(profile["inputs"])==4,
+          "原生测试数据库配置无法匹配")
+    verify_attested_paths(profile["inputs"],source)
+    fixture=profile.get("fixture")
+    if fixture is not None:
+        seed=fixture["name"]
+        check(re.fullmatch(r"[A-Z][A-Za-z0-9]*Seeder",seed)
+              and len(fixture["sources"])>=2 and "database/seeders/"+seed+".php" in fixture["sources"]
+              and all(k in ("composer.json","database/seeders/"+seed+".php") or
+                      re.fullmatch(r"\.(?:github|forgejo|gitea)/workflows/[\w.-]+\.ya?ml",k)
+                      for k in fixture["sources"])
+              and fixture["sources"].get("composer.json",profile["inputs"]["composer.json"])==profile["inputs"]["composer.json"],
+              "测试夹具必须有命令来源和类声明")
+        verify_attested_paths(fixture["sources"],source)
+    if not report:
+        return
+    check(report["format"]=="junit" and report["workdir"]=="." and report["image"]==project["runners"][key]
+          and report["command"]==["vendor/bin/phpunit","--do-not-cache-result","--configuration",suite,
+                                 "--log-junit","/tmp/result.xml"]
+          and len(prep)==2 and all(type(r["exit_code"]) is int and r["exit_code"]==0 for r in prep)
+          and prep[0]["command"]==["database","temporary"]
+          and prep[1]["command"]==["php","artisan","migrate","--no-interaction","--database="+name],
+          "测试库、迁移或套件命令与计划不一致")
+    db,migration=[r["record"] for r in prep]
+    check(db["network"]=="internal" and db["scope"]==migration["scope"]=="native-only"
+          and db["provider"]=={"mysql":"mysql:8.0","pgsql":"postgres:16-alpine"}[driver]
+          and re.fullmatch("sha256:[0-9a-f]{64}",db["image"])
+          and db["probe"]["state"]=="ready" and db["probe"]["method"]=="database-query"
+          and migration["connection"]==name and migration["inputs"]==profile["inputs"]
+          and migration["variable"]==profile["key"] and migration["suite"]==suite and migration["driver"]==driver
+          and re.fullmatch("[a-f0-9]{64}",migration["output_sha256"])
+          and ("fixture" in migration)==(fixture is not None),
+          "原生测试库准备记录不完整")
+    if fixture is not None:
+        r=migration["fixture"]
+        check(type(r["exit_code"]) is int and r["exit_code"]==0 and r["sources"]==fixture["sources"]
+              and r["command"]==["php","artisan","db:seed","--no-interaction","--database="+name,"--class="+seed]
+              and re.fullmatch("[a-f0-9]{64}",r["output_sha256"]),"测试数据初始化不可复核")
+
+
+def verify_supplemental(task,project,key,source):
+    receipt=task["tool_diagnostic"]
+    versions=receipt["versions"]
+    missing=receipt["unresolved"]
+    known={"jest","vitest","babel-jest","jest-transform-stub","vue-jest","vue","vue-template-compiler","mocha","tap"}
+    tool=receipt["tool"]
+    check(task["state"]=="blocked" and not task.get("report") and not task.get("report_ref")
+          and project["runners"][key]==receipt["image"] and receipt["protocol"]=="js-runner/v1"
+          and receipt["scope"]=="native-only" and receipt["status"]=="missing_executable"
+          and tool in ("jest","vitest","mocha","tap")
+          and tool==project.get("nested_tests",{}).get(key,{}).get("tool",key)
+          and set(versions)<=known and set(missing)<=known-set(versions)
+          and missing==sorted(set(missing))
+          and set(receipt["inputs"])<={"package.json","package-lock.json","yarn.lock","pnpm-lock.yaml",
+                                       "jest.config.js","jest.config.cjs"},
+          "缺少命令的任务不得使用辅助工具补记为通过")
+    work=project.get("workdirs",{}).get(key,".")
+    verify_attested_paths({(Path(work)/k).as_posix():v for k,v in receipt["inputs"].items()},source)
+    if "diagnostic" not in receipt:
+        return
+    row=receipt["diagnostic"]
+    check(row["protocol"]=="assisted-jest/v1" and row["gate_eligible"] is False
+          and row["state"] in ("no_report","recorded") and row["tool_lock"]=="718002391a71cb7eb2c29041dff121454adac5dbf863b6e30e7b7b57eaab7f6c"
+          and tool=="jest" and "jest" in missing and versions.get("babel-jest")=="27.5.1"
+          and ("vue" not in versions or versions["vue"]==versions.get("vue-template-compiler")=="2.7.16")
+          and "package.json" in receipt["inputs"] and set(receipt["inputs"]) & {"package-lock.json","yarn.lock","pnpm-lock.yaml"}
+          and row["command"]==["node","/tmp/yz-test-tools/node_modules/jest/bin/jest.js","--runInBand","--json",
+                               "--outputFile=/tmp/yz-assist.json"]
+          and set(row["warnings"])<={"component","console_error","deprecated"}
+          and type(row["exit_code"]) is int and re.fullmatch("[a-f0-9]{64}",row["log_prefix_sha256"]),
+          "辅助工具版本、执行范围或记录异常")
+    if row["state"]=="no_report":
+        check(not {"assertions","suites","report_sha256"} & row.keys(),"无报告不得包含断言")
+        return
+    results=row["assertions"]
+    check(re.fullmatch("[a-f0-9]{64}",row["report_sha256"]) and type(row["suites"]["success"]) is bool
+          and len({t["key"] for t in results})==len(results)
+          and all(set(t)=={"key","status"} and re.fullmatch("[a-f0-9]{64}",t["key"])
+                  and t["status"] in ("passed","skipped","failed") for t in results),
+          "辅助断言缺失或重复")
+    verify_jest_suites(dict(format="jest",jest_suites=row["suites"],tests=results,complete=False))
+
+
+def verify_native_context(tasks,p,source):
+    project=p.get("project") or {}
+    for task in tasks:
+        if not task["id"].startswith("native-"):
+            check("tool_diagnostic" not in task,"辅助工具记录仅适用于原生检查")
+            continue
+        key=task["id"][7:]
+        report=task.get("report") or {}
+        if "tool_diagnostic" in task:
+            verify_supplemental(task,project,key,source)
+        if key.startswith("phpunit-"):
+            verify_php_receipt(project,key,report,source)
+        contract=report.get("delivery")
+        if contract is not None:
+            work=project["workdirs"][key]
+            check(key.startswith("npm-build") and report.get("format")=="build" and report["workdir"]==work
+                  and report["image"]==project["runners"][key]
+                  and contract["protocol"]=="container-static/v1" and contract["sources"]
+                  and contract["build_output"] in {work+"/"+leaf for leaf in ("dist","build","out")}
+                  and re.fullmatch(r"/(?:[\w-]+/)+",contract["prefix"])
+                  and all(name in {"PUBLIC_URL","PUBLIC_PATH","ASSET_PREFIX","BASE_URL"}
+                          and re.fullmatch(re.escape(contract["prefix"])+r"(?:[a-zA-Z0-9_-]+/)*",value)
+                          for name,value in contract["env"].items()),
+                  "独立前端构建与声明不一致")
+            verify_attested_paths({i["path"]:i["sha256"] for i in contract["sources"]},source)
+            for build in (p.get("automation") or {}).get("environment",{}).get("static_builds",[]):
+                if build.get("workdir")==work and build.get("delivery") is not None:
+                    check(contract==build["delivery"],"应用和原生构建的交付参数不一致")
+
+
 def verify_deployment_sources(root,p):
     root=root.resolve(strict=True)
     verify_time_install(p,root)
@@ -3783,6 +4180,7 @@ def verify_recovery(s, p):
     a = p.get("automation") or {}
     env = a.get("environment") or {}
     history = env.get("recovery", [])
+    verify_new_members(p, history)
     advanced=[r for r in history if r.get("state")=="advanced"]
     check(len(advanced)==int("prepared_entry" in env) and
           all(numbered(r["options"],r["selection"]["choice"])["kind"]=="initial_preferences" for r in advanced),
@@ -3851,7 +4249,7 @@ def verify_recovery(s, p):
                         check(row["state"] != "observed", "错误的观察回执")
                 check(
                     bool(i)
-                    == (row["state"] in ("ready", "verified", "selected", "blocked", "observed", "seeded", "present", "unconfirmed", "advanced")),
+                    == (row["state"] in ("ready", "verified", "selected", "blocked", "observed", "seeded", "present", "unconfirmed", "advanced", "provisioned")),
                     "恢复方式与选择不符",
                 )
                 if row.get("builds"):
@@ -6273,6 +6671,7 @@ def review(path, source=None):
     )
     verify_sol_calls(s)
     verify_inventory(s, p)
+    verify_native_context(s.get("native",[]),p,source)
     if source is not None:
         verify_deployment_sources(source,p)
     scoped_observations = {
@@ -6411,6 +6810,9 @@ def review(path, source=None):
         allowed = {key + " not set" for key in p["input"].get("external_keys", [])}
         verify_go_events(report)
         verify_build_assets(report)
+        verify_jest_suites(report)
+        if report.get("resources") and report.get("format")=="build":
+            verify_resource_events(report)
         verify_node_phases(report)
         if "subtests" in report:
             n = report["subtests"].get("passed")

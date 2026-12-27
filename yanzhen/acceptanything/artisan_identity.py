@@ -137,7 +137,7 @@ def select(raw):
         return options[0]
 
 
-def _owned(sb, *, framework="artisan"):
+def _owned(sb, *, framework="artisan", verified_seed=False):
     setup = sb.info.get("php_initialization") or {}
     if (
         sb.origin not in MANAGED_ORIGINS
@@ -149,7 +149,13 @@ def _owned(sb, *, framework="artisan"):
         or framework not in ("console","artisan")
         or setup.get("profile", {}).get("kind") != ("doctrine_migrate" if framework=="console" else "artisan_migrate")
         or setup.get("profile", {}).get("mode") != "isolated_new_database"
-        or sb.sessions
+        or (sb.sessions and not (
+            verified_seed and framework == "artisan" and set(sb.sessions) == {"seed_admin"}
+            and sb.info.get("identity_artisan", {}).get("state") == "created"
+            and sb.info.get("onboarding", {}).get("actor") == "seed_admin"
+            and sb.info["onboarding"].get("method") == "declared_artisan"
+            and sb.info["onboarding"].get("state") == "verified"
+        ))
         or sb.library
         or sb.fixture
         or not sb.networks

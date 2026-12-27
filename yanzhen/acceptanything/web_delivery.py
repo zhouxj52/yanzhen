@@ -156,6 +156,21 @@ def docker_bindings(text,rel,output,prefix):
                                destination=output,prefix=prefix,env=dict(env))
 
 
+def native(root,rel,project):
+    """Find the same container contract from the sealed job, never raw build flags."""
+    from .environments import django_root
+    from .runtime import settings_module
+    module=project.get("django_settings")
+    if not isinstance(module,str) or not re.fullmatch(r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)+",module):
+        return
+    app=django_root(root)
+    if not app or settings_module(app)!=module:
+        return
+    settings=app.joinpath(*module.split(".")).with_suffix(".py")
+    if settings.is_file() and not settings.is_symlink():
+        return declared(root,rel,app,settings)
+
+
 def declared(root,rel,app,settings):
     if not re.fullmatch(PATH,rel):
         return

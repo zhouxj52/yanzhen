@@ -375,6 +375,29 @@ def runtimes(root):
     ]
 
 
+# Extensions are selected from a fixed set of trusted OS package names.
+# A manifest supplies a constraint, never a package manager argument.
+NATIVE_EXTENSIONS = frozenset({
+    "ldap","soap","sockets","calendar","ftp","gettext","gmp","imap","pcntl",
+    "shmop","sysvmsg","sysvsem","sysvshm","tidy","xsl"
+})
+
+
+def development_extensions(root):
+    spec = json.loads((root / "composer.json").read_bytes())
+    lock = json.loads((root / "composer.lock").read_bytes())
+    constraints=[("composer.json",spec.get(key,{})) for key in ("require","require-dev")]
+    constraints.extend(("composer.lock",lib.get("require",{}))
+                       for kind in ("packages","packages-dev") for lib in lock.get(kind,[]))
+    result={}
+    for path,requirements in constraints:
+        require(isinstance(requirements,dict),"PHP 扩展声明格式无效")
+        for name in requirements:
+            if name.startswith("ext-") and name[4:] in NATIVE_EXTENSIONS:
+                result.setdefault(name,set()).add(path)
+    return {k:sorted(v)for k,v in sorted(result.items())}
+
+
 def replay(root, record, *, runtime=None, framework=False, development=False):
     from .runtime import diagnostic
     from .sandbox import local, obtain
@@ -425,9 +448,13 @@ RUN --network=none php /usr/bin/composer --no-plugins --no-scripts install --no-
         recipe = recipe.replace('"php$SERIES-exif"', '"php$SERIES-exif" "php$SERIES-xsl"')
         if development:
             # The base interpreter contains ICU data for English only. Resolve
-            # further system extensions only from the project's declared CI.
+            # extensions from locked requirements and CI, not suggestions.
             recipe = recipe.replace(" --no-dev", "")
             extra=["icu-data-full"]
+            required=development_extensions(root)
+            if required:
+                extra.extend("php$SERIES-"+name[4:] for name in required if name!="ext-xsl")
+                event["declared_extensions"]=required
             sources=[]
             for yml in sorted((root/".github/workflows").glob("*.y*ml")):
                 if yml.is_symlink() or not yml.is_file():continue
@@ -442,7 +469,8 @@ RUN --network=none php /usr/bin/composer --no-plugins --no-scripts install --no-
             recipe=recipe.replace('"php$SERIES-exif"', '"php$SERIES-exif" '+" ".join('"'+v+'"' for v in extra))
             event.update(native_packages=extra,ci_extensions=sources)
             event["runtime_check"] = "check-platform-reqs"
-        event["framework"] = "symfony"
+        event["framework"] = ("laravel" if "laravel/framework" in packages
+                              else "symfony" if "symfony/runtime" in packages else "composer")
     event.update(base=base, recipe=hashlib.sha256(recipe.encode()).hexdigest())
     with tempfile.TemporaryDirectory() as directory:
         dst = Path(directory)
@@ -478,7 +506,7 @@ RUN --network=none php /usr/bin/composer --no-plugins --no-scripts install --no-
                 event["diagnostic_sha256"] = hashlib.sha256(raw).hexdigest()
                 if b"lock file is not up to date" in raw:
                     reason = "锁与清单不同步"
-                elif b"requires php " in raw or b"requires ext-" in raw:
+                elif b"requires php " in raw or b"requires ext-" in raw or b"requires PHP extension ext-" in raw:
                     reason = "运行时版本或扩展不满足"
                 elif b"network disabled" in raw or b"Failed to download" in raw:
                     reason = "离线依赖缓存不完整"

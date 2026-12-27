@@ -43,6 +43,93 @@ class Object:
         )
 
 
+@dataclass(frozen=True)
+class Collection(Object):
+    """The one control collection whose full membership was observed during this write."""
+
+    baseline: tuple[int, ...]
+    marker: str
+
+    def receipt(self, actor):
+        return dict(
+            super().receipt(actor), baseline_sha256=digest(sorted(self.baseline))
+        )
+
+    def compare(self, actor, meta, body):
+        result = dict(
+            self.receipt(actor),
+            status=meta["status"],
+            size=meta["size"],
+            response_sha256=meta["response_sha256"],
+            same_set=None,
+        )
+        if meta["status"] != 200 or not meta.get("scope"):
+            return result
+        try:
+            items, _ = continuation.whole_collection(body)
+            ids = [transport.key(x) for x in items]
+            scope = meta["scope"]
+            require(
+                scope["partial"] is False
+                and all(scenario.rc.ident(v) for v in ids)
+                and len(set(ids)) == len(ids)
+                and all(n == len(ids) for n in scope["totals"] + scope["http_totals"]),
+                "对照集合不完整",
+            )
+            count = sum(continuation.witness(v, self.form) for v in items)
+            tagged = bool(meta["marker_in_body"] or self.marker in str(body))
+        except (TypeError, KeyError, ValueError, IndexError, AttributeError):
+            return result
+        result.update(
+            count=len(ids),
+            ids=ids,
+            matches=count,
+            scope=scope,
+            marker_in_body=tagged,
+            same_set=sorted(ids) == sorted(self.baseline)
+            and self.object_id not in ids
+            and not tagged
+            and count == 0,
+        )
+        return result
+
+
+def comparison(index, number, row, past, ids, op, form, contract):
+    if not op.get("comparator") or not (
+        evidence := continuation.comparison_samples(row)
+    ):
+        return
+    actor = row["selection"]["actor"]
+    principal = {"creator": contract["writer"], "participant": contract["reader"]}[
+        actor
+    ]
+    other = scenario.controls(past)[op["comparator"]]
+    path = scenario.fill(op["collection"], [*ids[:-1], other["object_id"]])
+    require(
+        actor in other["readers"]
+        and path == row["comparison"]
+        and evidence["actor"] == principal
+        and path != row["path"]
+        and other["object_id"] != ids[-1]
+        and re.fullmatch("qa[0-9a-f]{16}", row["marker"]),
+        "对照集合未在当前身份下完成采样",
+    )
+    first = next(e for e in row["events"] if e["phase"] == "sibling_before")
+    return Collection(
+        index,
+        number,
+        row["chain"],
+        row["object_id"],
+        path,
+        op["collection"],
+        form,
+        (principal,),
+        "control_collection",
+        tuple(first["ids"]),
+        row["marker"],
+    )
+
+
 def objects(state):
     """Derive read paths again from the approved schema and the bound ID."""
     p = state["plan"].get("automation", {})
@@ -134,10 +221,24 @@ def objects(state):
                         actors,
                         op["sample"],
                     )
+                    if (state["plan"].get("pilot") or {}).get("control_reads") == 1:
+                        entry = comparison(
+                            index, number, row, past, ids, op, form, contract
+                        )
+                        if entry:
+                            yield entry
                 past.append(row)
         except (TypeError, KeyError, IndexError, AttributeError, ValueError):
             # Incomplete history confers no further authority.
             continue
+
+
+def reference(option):
+    return (
+        option["root"],
+        option["step"],
+        option.get("sample") == "control_collection",
+    )
 
 
 class Reader:
@@ -145,7 +246,7 @@ class Reader:
 
     def __init__(self, job):
         self.job = job
-        self.sources = {(x.root, x.step): x for x in objects(job.state)}
+        self.sources = {reference(x.choice()): x for x in objects(job.state)}
         self.tried = set()
 
     def options(self, actor):
@@ -163,7 +264,7 @@ class Reader:
             type(option.get("root")) is int and type(option.get("step")) is int,
             "无效读取编号",
         )
-        key = (option["root"], option["step"])
+        key = reference(option)
         proof = self.sources.get(key)
         require(
             proof
@@ -184,10 +285,22 @@ class Reader:
             and s["plan"]["target"] == job.target.model_dump()
             and transport.proof_prefix(job)
             == s["plan"]["automation"]["transfers"]["actors"]
-            and next((v for v in objects(s) if key == (v.root, v.step)), None) == proof,
+            and next((v for v in objects(s) if key == reference(v.choice())), None)
+            == proof,
             "已核验的对象或临时会话发生变化",
         )
         self.tried.add((actor, key))
+        if isinstance(proof, Collection):
+            require(
+                type(policy.get("control_reads")) is int
+                and policy["control_reads"] == 1,
+                "没有对照读取授权",
+            )
+            meta, body = await transport.request(
+                job, actor, "GET", proof.path, marker=proof.marker
+            )
+            job.check_lease()
+            return proof.compare(actor, meta, body)
         meta, body = await transport.request(job, actor, "GET", proof.path)
         job.check_lease()
         comparison = continuation.proof(proof.form, body)

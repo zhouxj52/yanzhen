@@ -1,0 +1,1 @@
+{"name":"yz-jest27-tools","version":"1.0.0","private":true,"dependencies":{"jest":"27.5.1","vue-jest":"3.0.7","jest-transform-stub":"2.0.0","vue-template-compiler":"2.7.16","vue":"2.7.16","babel-core":"7.0.0-bridge.0","@babel/core":"7.28.5"}}

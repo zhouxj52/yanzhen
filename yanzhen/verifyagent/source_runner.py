@@ -141,6 +141,10 @@ def workspace(source, image, *, compile_tools=False, pytest_events=None, go_comp
             limits = ["--pids-limit=256" if arg.startswith("--pids-limit=") else
                       arg.replace("/tmp:rw,nosuid", "/tmp:rw,exec,nosuid") for arg in limits]
             extras = ["--mount", f"type=bind,source={pytest_events.resolve()},target=/runner/yz_subtests.py,readonly"]
+        if watch_build and node_compile and large_build and compile_tools:
+            from ..settings import ROOT
+            workers = ROOT / "scripts/fusion-runner/build-workers.cjs"
+            extras.extend(["--mount", f"type=bind,source={workers},target=/yz-build-workers.cjs,readonly"])
         if build_cache is not None:
             import tempfile
             from pathlib import Path

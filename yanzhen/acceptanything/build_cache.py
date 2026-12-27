@@ -229,10 +229,16 @@ def prepare(folder, enabled=True):
         yield mount,receipt
 
 
+def worker_budget():
+    path = ROOT / "scripts/fusion-runner/build-workers.cjs"
+    return dict(protocol="node-build-workers/v1", scope="build-only", cpu_quota=2,
+                preload_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+
 def build_env(mount,large=False):
     options=[]
     if large:
-        options.append("--max-old-space-size=3072")
+        options.extend(["--max-old-space-size=3072", "--require=/yz-build-workers.cjs"])
     if mount:
         options.append("--require=/yz-build-cache/offline.cjs")
     return ("-e","NODE_OPTIONS=" + " ".join(options)) if options else ()
