@@ -2721,6 +2721,38 @@ def review_route_history(steps):
     return output
 
 
+def scoped_context(s,p):
+    # Run after the trial-specific checks. No unreviewed response payloads reach
+    # the next planner, including when a subject has too few examples.
+    facts=[]
+    cases=(p["automation"].get("visibility") or {}).get("cases",[])
+    for case,row in zip(cases,s.get("visibility_results",[])):
+        if row["state"]=="verified":
+            c=case["contract"]
+            facts.append(dict(kind="public_view",goal=c["draft"],collection=c["path"],
+                              writer=c["writer"],reader=c["reader"],view=c["view"],
+                              hits=[x["hits"] for x in row["events"][-2:]]))
+    return facts
+
+
+def review_record_history(steps):
+    data=[]
+    for r in steps:
+        if r["status"]!="executed":
+            continue
+        if o:=r.get("table_probe"):
+            witness=r.get("submitted_fields") or {}
+            data.append(dict(kind="table",call=r["call"],goal=r["goal"],slot=o["slot"],actor=r["actor"],
+                             server=o["state"],comparison=o.get("fields"),
+                             names=[x["field"] for x in witness.get("fields",[])],
+                             minutes=witness.get("clock",{}).get("minutes"),
+                             visible=r["after"]["counts"].get(o["slot"])))
+        if o:=r.get("record_read"):
+            data.append(dict(kind="read",call=r["call"],goal=r["goal"],slot=o["slot"],actor=r["actor"],
+                             status=o["status"],state=o["state"],visible=o["matches"]))
+    return data
+
+
 def verify_pilot_inputs(policy, discovery, j):
     """Reconstruct the exact sanitized planning request for each decision.
     A matching call id alone cannot validate later edits to a site's state.
@@ -2786,10 +2818,17 @@ def verify_pilot_inputs(policy, discovery, j):
             check("earlier_obstacles" in r and not set(r["context"])-{"evidence","recent_client_resets"},
                   "决策上下文存在未声明字段或缺失")
             evidence=r["context"]["evidence"]
+            if "observation_version" in policy:
+                check("scoped" in evidence and "record_history" in evidence and
+                      digest(evidence["scoped"])==digest(j["scoped"]) and
+                      digest(evidence["record_history"])==digest(review_record_history(steps[:cursor])),
+                      "传给模型的分项观察、对象记录或先后顺序不符")
+            else:
+                check(not set(evidence)&{"scoped","record_history"},"未授权的分项观察")
             check((evidence.get("previous_views")==previous_views if has_history else "previous_views" not in evidence)
                   and evidence.get("prior_business")== (j.get("handoff") or None)
                   and evidence.get("test_identities") == policy.get("test_identities")
-                  and not set(evidence)-{"writes","contrasts","readbacks","prior_business","previous_views","test_identities"},
+                  and not set(evidence)-{"writes","contrasts","readbacks","prior_business","previous_views","test_identities","scoped","record_history"},
                   "模型继承的业务操作与已复核记录不符")
             check(evidence["writes"]==[x["action"]["slot"] for x in steps[:cursor]
                   if x["status"]=="executed" and x["action"]["kind"] in ("create","create_api")],
@@ -3331,6 +3370,12 @@ def verify_pilot(s, p):
         "未知入口目录版本",
     )
     d = p["automation"]["discovery"]
+    if "observation_version" in policy:
+        check(type(policy["observation_version"]) is int and policy["observation_version"]==1
+              and policy.get("decision_version")==2 and policy.get("scene_version")==1
+              and digest(j["scoped"])==digest(scoped_context(s,p)), "分项观察与本任务的原始记录不一致")
+    else:
+        check("scoped" not in j,"未授权的分项准备记录")
     check(policy.get("reference_data")==d.get("reference_data"),"可用选项未绑定到准备回执")
     check(policy.get("test_identities") == d.get("test_identities"), "模型使用了未发布的测试身份")
     if policy.get("session_entry") or d.get("session_entry"):

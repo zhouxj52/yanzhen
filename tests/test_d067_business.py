@@ -244,6 +244,20 @@ def test_visibility_full_flow_repeated_independent_read_and_no_replay(
     asyncio.run(vis.run(job, lambda: None))
     (result,) = job.state["visibility_results"]
     assert result["state"] == expected
+    from yanzhen.acceptanything.observations import scoped
+
+    reviewer = runpy.run_path(
+        "skills/yanzhen-acceptance-review/scripts/review_fusion.py"
+    )
+    facts = scoped(job.state)
+    assert facts == reviewer["scoped_context"](job.state, job.state["plan"])
+    assert len(facts) == int(expected == "verified")
+    if facts:
+        assert facts[0]["hits"] == [[1, 0, 0], [1, 0, 0]]
+        assert not any(value in str(facts) for value in result["markers"])
+        forged = deepcopy(job.state)
+        forged["visibility_results"][0]["parent"] = "0" * 64
+        assert not scoped(forged)
     before = len(calls)
     with pytest.raises(ValueError, match="不能重放"):
         asyncio.run(vis.run(job, lambda: None))
@@ -465,3 +479,62 @@ def test_unknown_dispatch_does_not_repeat_affected_goals_or_stop_unrelated_batch
         (["B"], "model_stop"),
     ]
     runner.replay.assert_awaited_once()
+
+
+def test_projection_preserves_distinct_identity_and_server_only_evidence():
+    from yanzhen.acceptanything.observations import records
+
+    reviewer = runpy.run_path(
+        "skills/yanzhen-acceptance-review/scripts/review_fusion.py"
+    )
+    rows = [
+        dict(
+            status="executed",
+            actor="writer",
+            call=1,
+            goal="entry",
+            table_probe=dict(
+                slot="R1",
+                state="returned",
+                fields="matched",
+                observations=["body-never-forward"],
+            ),
+            submitted_fields=dict(
+                fields=[dict(field="group", value="hidden-label")],
+                clock=dict(minutes=17),
+            ),
+            after=dict(counts={"R1": 0}),
+        ),
+        dict(status="blocked", actor="reader", call=2, goal="entry", record_read={}),
+    ]
+    for call, actor, code, count, state in (
+        (3, "reader", 200, 1, "observed"),
+        (4, "control", 404, 0, "not_found"),
+    ):
+        rows.append(
+            dict(
+                status="executed",
+                actor=actor,
+                call=call,
+                goal="entry",
+                record_read=dict(
+                    slot="R1",
+                    status=code,
+                    matches=count,
+                    state=state,
+                    location="/unshared",
+                ),
+            )
+        )
+    for pos in range(5):
+        assert records(rows[:pos]) == reviewer["review_record_history"](rows[:pos])
+    table, reader, control = records(rows)
+    assert table["comparison"] == "matched" and table["visible"] == 0
+    assert table["names"] == ["group"] and table["minutes"] == 17
+    assert reader["visible"] == 1 and reader["actor"] == "reader"
+    assert control["status"] == 404 and control["state"] == "not_found"
+    assert control["visible"] == 0 and control["actor"] == "control"
+    assert not any(
+        value in str(records(rows))
+        for value in ("unshared", "body-never-forward", "hidden-label")
+    )

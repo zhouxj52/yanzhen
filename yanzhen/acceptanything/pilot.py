@@ -118,6 +118,9 @@ def mandate(discovery, target, *, detailed=False):
         **({"session_entry": discovery["session_entry"]} if discovery.get("session_entry") else {}),
         **({"test_identities": discovery["test_identities"]} if detailed and discovery.get("test_identities") else {}),
         **({"reference_data": discovery["reference_data"]} if detailed and discovery.get("reference_data") else {}),
+        **({"observation_version": 1} if detailed and (
+            discovery.get("reference_data") or discovery.get("test_identities")
+            or discovery.get("blueprints")) else {}),
         **({"field_recheck": 1} if detailed and discovery.get("reference_data") else {}),
         **({"role_recheck": 1} if detailed and
            (discovery.get("test_identities") or {}).get("mode") == "paired_read" else {}),
@@ -508,7 +511,7 @@ class Explorer:
         # Old sealed policies must never silently acquire new tools.
         self.reader = None
         self.created_records, self.trail = {}, None
-        for version in ("role_recheck", "notice_version", "field_recheck"):
+        for version in ("role_recheck", "notice_version", "field_recheck", "observation_version"):
             if version not in policy:
                 current.pop(version, None)
         if "record_version" not in policy:
@@ -1173,6 +1176,27 @@ class Explorer:
             }
             detailed=self.policy.get("decision_version")==2
             if detailed:
+                if self.policy.get("observation_version")==1:
+                    from .observations import records
+                    prompt["evidence"]["scoped"]=j.get("scoped",[])
+                    prompt["evidence"]["record_history"]=records(j["steps"])
+                    channels = {fact.get("channel") for fact in j.get("handoff", [])}
+                    if "collection_detail" in channels:
+                        prompt["instruction"] += (
+                            "prior_business 中 collection_detail 是集合和两条详情的往返抽样，"
+                            "consistent 不代表分页、过滤或写入已验收。"
+                        )
+                    if "rtmp" in channels:
+                        prompt["instruction"] += "rtmp 仅涉及播放试验，不代表聊天可用。"
+                    if j.get("scoped"):
+                        prompt["instruction"] += (
+                            "scoped 的 public_view 是创建后匿名查询和复读，hits 的首项是"
+                            "正例命中数，其余是逐项改变条件的对照。"
+                        )
+                    prompt["instruction"] += (
+                        "record_history 是已实测的对象，visible 是当时页面的标记数，server 仅为服务端观察。"
+                        "利用已有证据推进尚未证实的步骤，不重复写入，不把抽样推为整体通过。"
+                    )
                 if self.policy.get("test_identities"):
                     prompt["evidence"]["test_identities"] = self.policy["test_identities"]
                     prompt["instruction"] += (
@@ -1680,6 +1704,9 @@ async def run(job, save):
         "steps": [],
         "receipts": [],
     }
+    if policy.get("observation_version")==1:
+        from .observations import scoped
+        j["scoped"]=scoped(state)
     if policy.get("handoff_version")==1:
         from .continuation import handoff
         j["handoff"]=handoff(state,witnessed=policy.get("control_reads")==1)
