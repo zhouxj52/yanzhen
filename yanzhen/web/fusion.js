@@ -800,11 +800,151 @@ function recoveryPanel(s) {
   }
   return html;
 }
+const pilotActions = {
+  revisit: "复查已创建对象", catalog: "入口目录", fill: "填写", enter: "确认输入",
+  open: "打开", reload: "刷新", home: "回到首页", reveal: "展开", switch: "切换身份",
+  create: "创建", create_api: "接口创建", read_api: "接口读取", search: "检索",
+};
+const actorLabels = {
+  seed_admin: "初始管理员", reader: "读取成员", control: "对照成员", member: "普通成员",
+  anonymous: "匿名", creator: "创建者", participant: "参与者",
+};
+const actorLabel = name => Object.hasOwn(actorLabels, name) ? actorLabels[name] : name;
+const pilotAttempts = new Set(["create", "create_api", "search", "enter", "read_api"]);
+const contrastLabels = {
+  control_missing: "对照身份返回 404", control_forbidden: "对照身份返回 403",
+  both_visible: "两个身份均可见", unstable: "与首次读回不一致", unverified: "未核实",
+};
+
+// Index only explicit edges in this job. A shared quote, route or title is
+// insufficient to attach another case's work. Keep transport and evidence apart.
+function draftTraces(s) {
+  const drafts = s.automation?.discovery?.blueprints || [];
+  const byId = new Map();
+  const entries = drafts.map((draft, index) => {
+    const trace = { draft, index, timeline: [], acted: false, observed: false };
+    if (draft.id) byId.set(draft.id, byId.has(draft.id) ? null : trace);
+    return trace;
+  });
+  const append = (id, title, note, record, acted, observed) => {
+    const t = byId.get(id);
+    if (!t) return;
+    t.timeline.push({title, note, record, observed:!!observed});
+    t.acted ||= !!acted;
+    t.observed ||= !!observed;
+  };
+  for (const [i, item] of (s.automation?.visibility?.cases || []).entries()) {
+    const result = s.visibility_results?.[i];
+    const state = {verified:"匿名可见范围已核实", review:"范围待复核", blocked:"证据不足"};
+    append(item.contract?.draft, "公开范围 · " + (state[result?.state] || "尚未完成"),
+      (result?.events || []).map(x => x.status && "HTTP " + x.status).filter(Boolean).join(" → "),
+      {item, result}, result?.events?.some(x => x.phase === "create" && x.status), result?.state === "verified");
+  }
+  for (const flow of s.scenario_execution?.flows || []) {
+    for (const r of flow.rounds || []) {
+      if (!r.operation) continue;
+      const observed = r.state === "observed" && r.readback;
+      const outcome = observed ? (r.cross_role ? "跨身份读回" : "写入者读回") :
+        r.state === "executing" ? "执行中" : "未核实";
+      append(r.goal, "关联操作 " + r.call + " · " + outcome,
+        [r.selection?.purpose, r.path, r.contrast && "对照访问被拒"].filter(Boolean).join(" · "),
+        {parent:flow.parent_id, round:r}, r.events?.some(e => e.phase === "create" && e.status), observed);
+    }
+  }
+  const pilot = s.pilot || {};
+  const steps = pilot.steps || [];
+  const byCall = new Map(steps.map(r => [r.call, r]));
+  for (const r of steps) {
+    if (r.stop_detail?.required) {
+      const goals = r.goal ? [r.goal] : r.batch || [];
+      for (const goal of goals) {
+        const t = byId.get(goal);
+        if (t && (r.goal || t.timeline.length)) t.stop = {batch:!r.goal, reason:r.stop_detail.required};
+      }
+    }
+    if (!r.goal || r.status === "stop") continue;
+    const kind = r.action?.kind, read = r.record_read, table = r.table_probe, obj = r.object_receipt;
+    const done = r.status === "executed";
+    const action = kind === "switch"
+      ? "切换至" + actorLabel(r.action.actor)
+      : [pilotActions[kind], read?.slot || r.action?.label || r.action?.collection].filter(Boolean).join(" ");
+    const title = ["第 " + r.call + " 步", actorLabel(r.actor), action,
+      r.http && "HTTP " + r.http,
+      !done && ({thinking:"规划中", dispatched:"执行中", blocked:"受阻"}[r.status] || "未完成")];
+    const notes = [r.move?.purpose, r.reason].filter(Boolean);
+    if (done && read) notes.push(read.slot + " · 页面命中 " + read.matches + " 次");
+    if (done && obj) {
+      notes.push(obj.same ? "编号与核对字段均相符" : obj.same_set ? "对照集合编号未变" : "未确认相符");
+    }
+    if (done && table) {
+      notes.push(table.state === "returned" ? "服务端两次返回同一标记" : "服务端记录未核实");
+      if (table.fields === "matched") notes.push("所选字段匹配");
+      const visible = r.after?.counts?.[table.slot];
+      if (Number.isInteger(visible)) notes.push("页面标记 " + visible + " 次");
+    }
+    append(r.goal, title.filter(Boolean).join(" · "), notes.join(" · "), r,
+      done && pilotAttempts.has(kind), done && (Number.isInteger(read?.status) || Number.isInteger(obj?.status) || table?.state === "returned"));
+  }
+  for (const t of pilot.role_contrasts || []) {
+    const source = byCall.get(t.edge?.call);
+    if (!t.edge || !source || source.status !== "executed" || source.goal !== t.edge.goal) continue;
+    append(source.goal, "身份复查 · " + (contrastLabels[t.state] || "未完成"),
+      (t.observations || []).map(o => actorLabel(o.actor) + " HTTP " + o.status + " 命中 " + o.matches).join(" → ") +
+        (t.state === "control_missing" ? "。404 无法单独证明访问被拒。" : ""),
+      t, false, t.observations?.length);
+  }
+  return entries;
+}
+
+function draftStatus(t) {
+  const assigned = t.draft.cases?.length ? "共用依据的用例 " + t.draft.cases.join("、") : "";
+  const status = t.observed ? "有读回记录" : t.acted ? "有业务尝试" : t.timeline.length ? "有过程记录" : "";
+  return [assigned, status].filter(Boolean).join(" · ") || "暂无关联操作";
+}
+
+function draftList(s, discovery) {
+  const traces = draftTraces(s);
+  const linked = traces.filter(t => t.acted || t.observed);
+  const rest = traces.filter(t => !t.acted && !t.observed);
+  return '<details class="drafts"><summary>模型业务草案 · ' + traces.length + ' 条</summary>' +
+    '<p class="muted">其中 ' + linked.length + ' 条有关联业务尝试或读回。分项记录不代表整条用例已通过。</p>' +
+    linked.concat(rest).map(t => item("draft:" + t.index, t.draft.flow.title, draftStatus(t))).join("") +
+    details("规划批次", discovery.draft_batches) + "</details>";
+}
+
+function draftDetail(s, index) {
+  const t = draftTraces(s)[index];
+  if (!t) return;
+  const {draft, timeline} = t, f = draft.flow;
+  const d = s.automation.discovery;
+  const refs = (d.obligations || s.automation.baseline || []).filter(r => draft.refs?.includes(r.id));
+  const text = lines => (lines || []).map(line => "<li>" + esc(line) + "</li>").join("");
+  const latest = timeline.filter(r => r.observed).at(-1);
+  const focus = latest ? '<div class="read-summary"><b>' + esc(latest.title) +
+    '</b><p>' + esc(latest.note) + '</p></div>' : "";
+  const gap = t.stop
+    ? '<p><b>' + (t.stop.batch ? "模型建议（本批次）" : "模型提出的下一步") + '</b>　' + esc(t.stop.reason) + '</p>'
+    : "";
+  const records = timeline.map(r =>
+    "<details><summary>" + esc(r.title) + "</summary>" +
+    (r.note ? "<p>" + esc(r.note) + "</p>" : "") + details("操作原件", r.record) + "</details>").join("");
+  panel(f.title, '<div class="draft-trace"><p class="muted">' + esc(draftStatus(t)) +
+    ' · 仅列本次任务的直接关联记录</p><h3>预期结果</h3><p>' + esc(f.expected) +
+    '</p>' + focus + gap + '<h3>执行记录</h3>' +
+    (records || '<p>暂无直接关联的分项或探索记录。</p>') +
+    '<h3>用例设计</h3><p>' + esc((f.roles || []).join("、")) +
+    '</p><ul>' + text(f.preconditions) + '</ul><ol>' + text(f.steps) +
+    '</ol><h3>反例设计</h3><p>' + esc(f.counterexample) + '</p><h3>验收依据</h3>' +
+    refs.map(r => "<details><summary>" + esc([r.path, r.line].filter(Boolean).join(" · ") || r.id) +
+      "</summary><pre>" + esc(r.text) + "</pre>" + details("来源记录", r) + "</details>").join("") +
+    details("草案原件", draft) + "</div>");
+}
+
 function explorationPanel(s) {
   const j=s.pilot;
   if (!j) return "";
   const steps=j.steps || [], reads=j.readbacks || [];
-  const labels={revisit:"复查已创建对象",catalog:"入口目录",fill:"填写",enter:"确认输入",open:"打开",reload:"刷新",home:"回到首页",reveal:"展开",switch:"切换身份",create:"创建",create_api:"接口创建",read_api:"接口读取",search:"检索"};
+  const labels = pilotActions;
   const status={thinking:"规划中",dispatched:"执行中",executed:"已操作",stop:"已停止",blocked:"受阻"};
   const counts=steps.filter(r=>r.status==="executed").length;
   const rechecks=steps.filter(r=>r.status==="executed" && r.action?.kind==="revisit" && r.object_receipt);
@@ -827,7 +967,7 @@ function explorationPanel(s) {
     for (const id of policy.required || []) if (!covered.has(id)) planned.add(id);
   }
   const pending=[...planned].filter(k=>!touched.has(k));
-  const acted=steps.filter(r=>r.status==="executed" && ["create","create_api","search","enter","read_api"].includes(r.action?.kind));
+  const acted=steps.filter(r=>r.status==="executed" && pilotAttempts.has(r.action?.kind));
   const goals=new Set(acted.map(r=>r.goal));
   const drafts=new Map((s.automation?.discovery?.blueprints || []).map(b=>[b.id,b.flow.title]));
   const reasonLabel={missing_basis:"缺少依据",missing_identity:"身份未准备",missing_data:"缺少业务数据",missing_entry:"未找到可执行入口",environment:"环境异常",external:"依赖外部服务",no_progress:"无新进展",observed:"已记录业务观察"};
@@ -835,7 +975,7 @@ function explorationPanel(s) {
   const missed=[...planned].filter(id=>!goals.has(id)).map(id=>{
     const rows=steps.filter(r=>r.goal===id), blocked=rows.find(r=>r.status==="blocked");
     return {目标:drafts.get(id)||s.automation?.discovery?.obligations?.find(x=>x.id===id)?.text||id,
-      进展:blocked?.reason||(rows.some(r=>r.status==="executed")?"仅导航或准备":"未执行"),
+      进展:blocked?.reason||(rows.some(r=>r.status==="executed")?"仅观察或准备":"未执行"),
       停止原因:stops.find(r=>r.batch.includes(id))?.stop_detail?.observation || groups.find(g=>g.goals?.includes(id))?.stop};
   });
   const tableProbes=steps.filter(r=>r.table_probe);
@@ -852,7 +992,7 @@ function explorationPanel(s) {
       (d.required?'<p>'+esc(d.required)+'</p>':"")+(d.alternatives?.length?details("考虑过的其他操作",d.alternatives):"")).join("")+
     (prerequisites.size?details("待填写的必选项 · "+prerequisites.size,Array.from(prerequisites.values())):"")+
     (rechecks.length?details("同轮对象复查 · "+rechecks.length+" 次",rechecks.map(r=>({身份:r.actor,对象:r.action.collection,编号:r.action.root+" / "+r.action.step,响应:r.http,...(r.action.sample==="control_collection"?{对照集合:r.object_receipt.same_set===true?"编号未变":r.object_receipt.same_set===false?"检测到差异":"未完成",条数:r.object_receipt.count??"未知",匹配:r.object_receipt.matches??"未知"}:{同一对象:r.object_receipt.same?"相符":"未核实"})}))):"")+
-    (missed.length?details("尚无业务尝试 · "+missed.length+" 个目标",missed):"")+
+    (missed.length?details("本轮探索尚无新业务尝试 · "+missed.length+" 个目标",missed):"")+
     (pending.length?'<p>'+esc(pending.length+" 个探索目标尚无页面或接口操作")+'</p>':"")+
     steps.map((r,i)=>'<details><summary>'+esc([i+1,r.actor,labels[r.action?.kind],r.action?.label || r.action?.field || r.action?.actor || r.action?.collection,status[r.status]].filter(Boolean).join(" · "))+
     '</summary><p>'+esc([r.move?.purpose,r.reason,r.http && "HTTP "+r.http,r.action?.source==="inventory" && "路由清单",r.object_receipt?(r.object_receipt.same?"对象与预期字段相符":"未确认同一对象"):r.after?.path].filter(Boolean).join(" · "))+'</p>'+
@@ -861,7 +1001,7 @@ function explorationPanel(s) {
     (r.countercheck?'<p>'+esc("检索对照 · "+r.countercheck.object+" · "+r.countercheck.actor+" · 上次命中 "+(r.countercheck.observed??"—")+" · 待核对"+(r.countercheck.next_query==="absent"?"无匹配条件":"清空后的结果"))+'</p>':"")+
     details("依据、候选操作与前后状态",r)+'</details>').join("")+
     (j.role_contrasts||[]).map(t=>'<details><summary>'+esc(t.edge.slot+" · 身份复查 · "+
-      ({control_missing:"对照身份返回 404",control_forbidden:"对照身份返回 403",both_visible:"两个身份均可见",unstable:"与首次读回不一致",unverified:"未核实"}[t.state]||"进行中"))+
+      (contrastLabels[t.state]||"进行中"))+
       '</summary><p>'+esc(t.observations.map(x=>(x.actor==="reader"?"读取":"对照")+" HTTP "+x.status+" · 命中 "+x.matches).join(" → "))+
       '</p>'+(t.state==="control_missing"?"<p>404 只说明该身份未找到记录，无法单独证明权限规则。</p>":"")+
       details("用例、创建步骤及会话复查记录",t)+'</details>').join("")+
@@ -880,9 +1020,7 @@ function provenance(s) {
     (s.input.scope_confirmed ? "" : "<p>范围未确认，仅报告已执行部分</p>") +
     items.filter(i=>i.required).map(i=>'<details><summary>'+esc((labels[statuses.get(i.id)]||"待执行")+" · "+i.text)+'</summary><pre>'+esc(JSON.stringify(i,null,2))+'</pre></details>').join("")+
     (a?.provenance?.inputs ? details("快照核对 · 已匹配 "+a.provenance.inputs.matched+" / "+a.provenance.inputs.git_entries,a.provenance.inputs) : "")+
-    (d?.draft_status ? '<details><summary>模型业务草案 · '+(d.blueprints||[]).length+' 条</summary>'+
-      (d.blueprints||[]).map(b=>'<details><summary>'+esc(b.flow.title)+' · '+(b.cases.length?'关联 '+esc(b.cases.join('、')):'未绑定操作')+'</summary><p>'+esc(b.flow.roles.join('、'))+'</p><ol>'+b.flow.steps.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ol><p>预期　'+esc(b.flow.expected)+'</p><p>反例　'+esc(b.flow.counterexample)+'</p>'+details('依据与前置条件',{来源:items.filter(i=>b.refs.includes(i.id)),条件:b.flow.preconditions})+'</details>').join("")+
-      details('规划批次',d.draft_batches)+'</details>':"")+
+    (d?.draft_status ? draftList(s, d) : "") +
     (d?.interaction ? details("模型选路与业务操作",d.interaction) : "")+
     (s.live_decisions?.length ? details("执行期模型决策与补充读回",s.live_decisions) : "")+
     (s.business_controls?.length ? details("同字段前后对照",s.business_controls) : "")+
@@ -1401,6 +1539,7 @@ function render(s) {
 function detail(key) {
   const s = current;
   const [name, n] = key.split(":");
+  if (name === "draft") return draftDetail(s, n);
   const checks = tests(s);
   if (name === "check") {
     const c = checks[n];

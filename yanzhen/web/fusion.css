@@ -1213,3 +1213,41 @@ button:focus-visible {
 #refs select {
   width: auto;
 }
+
+.drafts, .draft-trace, #panelTitle {
+  overflow-wrap: anywhere;
+}
+.drafts > p {
+  margin: 0 0 12px;
+}
+.drafts > .item {
+  padding-inline: 0;
+}
+.draft-trace {
+  font-size: 14px;
+  line-height: 1.7;
+}
+.draft-trace h3 {
+  font-size: 14px;
+  margin: 22px 0 6px;
+}
+.draft-trace p {
+  margin: 6px 0 10px;
+}
+.draft-trace > details {
+  border-top: 1px solid var(--line);
+}
+.draft-trace summary {
+  font-weight: 500;
+}
+.draft-trace ul, .draft-trace ol {
+  padding-left: 1.5em;
+}
+.draft-trace .read-summary {
+  border-left: 3px solid var(--p);
+  padding: 10px 14px;
+  background: #f5f7fc;
+}
+.draft-trace .read-summary p {
+  margin-bottom: 0;
+}

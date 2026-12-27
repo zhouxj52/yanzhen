@@ -227,7 +227,7 @@ def missing_catalog(automation):
     if independent_checks(automation):
         return "coverage", "已安排独立分项用例，其他业务流程尚未绑定可执行的验收标准"
     if drafts := discovery.get("blueprints"):
-        return "coverage", f"已设计 {len(drafts)} 条业务草案，暂未绑定可执行的业务操作和独立预期"
+        return "coverage", f"已设计 {len(drafts)} 条业务草案，尚未形成带独立判据的正式用例。分项探索记录单独列出"
     return "basis", "未找到能和运行服务对应的独立验收标准，保留原生检查"
 
 
