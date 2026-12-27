@@ -3245,6 +3245,10 @@ def verify_pilot_inputs(policy, discovery, j):
     """
     check(policy.get("scene_version")==1 and policy.get("decision_version")==2
           and policy.get("request_scope")=="batch", "未知的页面观测或批次授权版本")
+    scoped = "stop_scope" in policy
+    if scoped:
+        check(type(policy["stop_scope"]) is int and policy["stop_scope"] == 1
+              and policy.get("context_version") == 1, "未知的探索停止范围")
     goals={}
     covered=set()
     keys=("title","expected","roles","steps","counterexample","preconditions")
@@ -3295,7 +3299,44 @@ def verify_pilot_inputs(policy, discovery, j):
                     for index,goal in batch.items()}
             mapping_digest=digest([list(batch.values()),refs])
         history=[]
+        parked = {}
+        attempted = {}
+        closed = False
         for r in steps[cursor:cursor+b["decisions"]]:
+            available = [i for i in range(1, len(batch) + 1) if i not in parked]
+            if scoped:
+                check(not closed and (r["status"] != "stop" or "goal" not in r),
+                      "结束后继续派发或将停止计作操作")
+                check(digest(r["progress"].get("parked")) == digest(list(parked.values()))
+                      and digest(r["progress"]["business_attempts"]) == digest(attempted),
+                      "暂停或业务尝试记录与先前操作不符")
+                check(("closure" in r) == (r["status"] == "stop"), "停止作用域缺失或多余")
+                check(all(type(i) is int and i in available for indices in r["progress"]["write_goals"].values()
+                          for i in indices), "写入菜单引用已暂停目标")
+                if "action" in r or r["status"] in ("stop", "executed"):
+                    n = r["move"]["goal"]
+                    check(type(n) is int and (n in available or (n == 0 and r["status"] == "stop")),
+                          "尝试执行或重复关闭已暂停的目标")
+                if r["status"] == "executed":
+                    check(b["goals"][n - 1] == r["goal"], "业务尝试目标不匹配")
+                if r["status"] == "executed" and r["action"]["kind"] in (
+                        "create", "create_api", "search", "enter", "read_api"):
+                    attempted[str(n)] = attempted.get(str(n), 0) + 1
+                if r["status"] == "stop":
+                    move = r["move"]
+                    check(move["choice"] == 0 and not set(r).intersection(
+                          {"action", "authorization", "marker", "after", "refs", "http"})
+                          and digest(r["closure"]) == digest({"scope": "goal" if n else "batch", "number": n}),
+                          "停止范围或操作记录与模型选择不符")
+                    if move["state"] == "observed":
+                        check(all(str(i) in attempted for i in ([n] if n else available)),
+                              "停止所称的业务观察缺失")
+                    if n:
+                        parked[n] = dict(goal=n, call=r["call"], state=move["state"],
+                                         required=move["next_requirement"])
+                    closed = not n or len(parked) == len(batch)
+            else:
+                check("closure" not in r and "parked" not in r["progress"], "旧版批次没有局部停止授权")
             for view in [r.get("before") or {},r.get("after") or {}]:
                 if "view_id" in view:
                     check(policy.get("local_views")==1 and positive_id(view["view_id"])
@@ -3335,7 +3376,7 @@ def verify_pilot_inputs(policy, discovery, j):
                   "模型收到的已创建对象列表不正确")
             prompt=dict(progress=r["progress"],instruction=j["instructions"],goals=batch,
                         now=r["before"],actors=policy["actors"],countercheck=r["countercheck"],
-                        available=dict(goal=list(range(1,len(batch)+1)),choice=list(range(len(r["choices"])+1))),
+                        available=dict(goal=available,choice=list(range(len(r["choices"])+1))),
                         pending_checks=r["pending_checks"],objects=r["memory"],history=history[-10:],
                         choices={str(i):o for i,o in enumerate(r["choices"],1)},
                         earlier_obstacles=r["earlier_obstacles"],**r["context"])
@@ -3347,8 +3388,11 @@ def verify_pilot_inputs(policy, discovery, j):
             else:
                 check("goal_map" not in r,"旧批次不能借用目标映射")
             check(digest(prompt)==r["input_digest"],"规划现场、候选入口或历史记录与实际模型输入不符")
-            history.append({k:r[k] for k in ("actor","action","goal","status","reason","restricted_view","after","http") if k in r})
+            if not scoped or r["status"] != "stop":
+                history.append({k:r[k] for k in ("actor","action","goal","status","reason","restricted_view","after","http") if k in r})
             cursor+=1
+        if scoped:
+            check(closed == (b["stop"] == "model_stop"), "单项目标暂停不得冒充整批结束")
         if b["stop"]=="model_stop":
             check(b["decisions"]>0 and steps[cursor-1]["status"]=="stop","停止依据缺失")
     check(cursor==len(steps),"分组未覆盖所有决策")

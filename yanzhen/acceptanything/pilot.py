@@ -115,7 +115,7 @@ def mandate(discovery, target, *, detailed=False):
     """Bind the goal inventory and actor pool before any exploration."""
     return {
         "version": 2,
-        **({"decision_version":2,"scene_version":1,"request_scope":"batch","handoff_version":1,"local_views":1,"object_reads":1,"control_reads":1,"form_version":1,"record_version":1,"navigation_memory":1,"notice_version":1,"context_version":1} if detailed else {}),
+        **({"decision_version":2,"scene_version":1,"request_scope":"batch","handoff_version":1,"local_views":1,"object_reads":1,"control_reads":1,"form_version":1,"record_version":1,"navigation_memory":1,"notice_version":1,"context_version":1,"stop_scope":1} if detailed else {}),
         **({"session_entry": discovery["session_entry"]} if discovery.get("session_entry") else {}),
         **({"test_identities": discovery["test_identities"]} if detailed and discovery.get("test_identities") else {}),
         **({"reference_data": discovery["reference_data"]} if detailed and discovery.get("reference_data") else {}),
@@ -512,7 +512,7 @@ class Explorer:
         # Old sealed policies must never silently acquire new tools.
         self.reader = None
         self.created_records, self.trail = {}, None
-        for version in ("context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
+        for version in ("stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
             if version not in policy:
                 current.pop(version, None)
         if "record_version" not in policy:
@@ -1022,6 +1022,8 @@ class Explorer:
         history = []
         observed_restricted = set()
         start = len(j["steps"])
+        scoped_stop = self.policy.get("stop_scope") == 1
+        parked = {}
         # Retain one route back to a form the model saw and left. A link must
         # still be offered by a fresh snapshot. We never synthesize a URL.
         forms = {}
@@ -1055,7 +1057,7 @@ class Explorer:
                     eligible[action["path"], action["field"]] = [
                         i
                         for i, goal in enumerate(group, 1)
-                        if goal["refs"]
+                        if i not in parked and goal["refs"]
                         and operation_key(goal["id"], self.actor, action)
                         not in self.attempted
                     ]
@@ -1138,6 +1140,11 @@ class Explorer:
             else:
                 forms.pop(here, None)
             feedback = progress(group, j["steps"][start:])
+            active_goals = [i for i in range(1, len(group) + 1) if i not in parked]
+            if scoped_stop:
+                # Never renumber a draft mid-batch. Give the model the cause of
+                # each pause even when its step has fallen out of recent history.
+                feedback["parked"] = list(parked.values())
             feedback.update(
                 related_choices=self.directory.related(public),
                 business_choices=[
@@ -1175,7 +1182,7 @@ class Explorer:
                 "actors": self.policy["actors"],
                 "countercheck": countercheck(j["steps"], self.actor, public),
                 "available": {
-                    "goal": list(range(1, len(group) + 1)),
+                    "goal": active_goals,
                     "choice": list(range(len(public) + 1)),
                 },
                 "recent_client_resets": j.get("client_resets", [])[-3:],
@@ -1314,6 +1321,14 @@ class Explorer:
                         "不得当成读回或执行成功。可从当前页面另选可行入口，不要尝试放行请求。"
                     )
                     prompt["goals"],prompt["history"],mapping_digest = planning_context.references(group,history[-10:])
+                if scoped_stop:
+                    prompt["instruction"] += (
+                        "available.goal 为本轮仍可选择的目标，progress.parked 记录已暂停的单项目标。"
+                        "choice=0 且 goal>0 只停止该目标，说明它还缺什么，再评估其他目标。"
+                        "仅当其余目标均无可执行路径，或都已有实际业务观察，才用 choice=0、goal=0 结束整批。"
+                        "说明剩余不同目标的共同限制或已经取得的证据。不要把个别目标的阻碍当作全局条件，"
+                        "也不要为逐项报停而重复调用。非零 choice 必须绑定 available.goal 内的目标。"
+                    )
                 j.setdefault("instructions",prompt["instruction"])
             row = {
                 "actor": self.actor,
@@ -1352,11 +1367,26 @@ class Explorer:
                     require(all(safe(t) and self.tool.redact(t)==t for t in (answer.evidence,answer.next_requirement)),
                             "决策证据含敏感内容")
                 row["move"] = answer.model_dump()
+                if scoped_stop:
+                    require(not answer.goal or answer.goal in active_goals, "该目标已暂停或不在当前范围")
+                    if not answer.goal and answer.state == "observed":
+                        require(all(str(i) in feedback["business_attempts"] for i in active_goals),
+                                "尚有目标缺少业务尝试，不能以已观察结束整批")
                 if detailed:
                     reason=stopped(answer,row)
                     if reason:row["stop_detail"]=reason
                 if not answer.choice:
                     row.update(status="stop")
+                    if scoped_stop:
+                        number = answer.goal
+                        row["closure"] = {"scope": "goal" if number else "batch", "number": number}
+                        if number:
+                            parked[number] = dict(goal=number, call=row["call"],
+                                                  state=answer.state, required=answer.next_requirement)
+                            if len(parked) < len(group):
+                                # Preserve the page, write locks and request budget.
+                                # Feedback already holds this non-action separately.
+                                continue
                     return "model_stop"
                 require(
                     1 <= answer.goal <= len(group) and 1 <= answer.choice <= len(menu),

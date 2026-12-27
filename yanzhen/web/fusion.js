@@ -894,6 +894,18 @@ const contrastLabels = {
 
 // Index only explicit edges in this job. A shared quote, route or title is
 // insufficient to attach another case's work. Keep transport and evidence apart.
+function stoppedGoal(r) {
+  if (r.closure?.scope === "batch") return null;
+  if (r.closure?.scope === "goal") {
+    const n = r.closure.number;
+    if (Number.isSafeInteger(n) && n > 0 && n === r.move?.goal && r.move?.choice === 0) {
+      return r.batch?.[n - 1] || null;
+    }
+    return null;
+  }
+  return r.goal || (r.batch?.length === 1 ? r.batch[0] : null);
+}
+
 function draftTraces(s) {
   const drafts = s.automation?.discovery?.blueprints || [];
   const byId = new Map();
@@ -972,9 +984,15 @@ function draftTraces(s) {
     if (r.stop_detail?.required) {
       // A batch can span unrelated drafts. Only a single, explicit owner
       // can inherit the stop reason. The full batch stays in the pilot log.
-      const goal = r.goal || (r.batch?.length === 1 ? r.batch[0] : null);
+      const goal = stoppedGoal(r);
       const target = goal && byId.get(goal);
-      if (target) target.stop = r.stop_detail.required;
+      if (target) {
+        target.stop = r.stop_detail.required;
+        if (r.closure?.scope === "goal") {
+          append(goal, "单项目标暂停", r.stop_detail.observation,
+            {call:r.call, scope:r.closure, detail:r.stop_detail}, false, false);
+        }
+      }
     }
     if (!r.goal || r.status === "stop") continue;
     const kind = r.action?.kind, read = r.record_read, table = r.table_probe, obj = r.object_receipt;
@@ -1120,7 +1138,7 @@ function explorationPanel(s) {
     const rows=steps.filter(r=>r.goal===id), blocked=rows.find(r=>r.status==="blocked");
     return {目标:drafts.get(id)||s.automation?.discovery?.obligations?.find(x=>x.id===id)?.text||id,
       进展:blocked?.reason||(rows.some(r=>r.status==="executed")?"仅观察或准备":"未执行"),
-      停止原因:stops.find(r=>r.goal===id||(!r.goal&&r.batch?.length===1&&r.batch[0]===id))?.stop_detail?.observation,
+      停止原因:stops.find(r=>stoppedGoal(r)===id)?.stop_detail?.observation,
       所在批次状态:groups.find(g=>g.goals?.includes(id))?.stop};
   });
   const tableProbes=steps.filter(r=>r.table_probe);
@@ -1133,8 +1151,13 @@ function explorationPanel(s) {
       ...(r.table_probe.fields?{字段核对:({matched:"同一行两次匹配",difference:"返回字段有差异",unstable:"两次读取不一致",unverified:"未核实"})[r.table_probe.fields],比较字段:r.submitted_fields.fields.map(v=>v.field), ...(r.submitted_fields.clock?{提交时长分钟:r.submitted_fields.clock.minutes}:{})}:{}),
       响应:r.table_probe.observations.map(o=>({状态:o.status,匹配:o.cells?.matches,空白对照:o.cells?.absent,摘要:o.response_sha256}))}))):"")+
     '<p class="muted">探索结果仅供复核，不计入验收通过。</p>'+
-    stops.map(({stop_detail:d})=>'<p><b>'+esc(reasonLabel[d.category]||d.category)+'</b>　'+esc(d.observation)+'</p>'+
-      (d.required?'<p>'+esc(d.required)+'</p>':"")+(d.alternatives?.length?details("考虑过的其他操作",d.alternatives):"")).join("")+
+    stops.map(r=>{
+      const d=r.stop_detail, id=stoppedGoal(r);
+      const owner=drafts.get(id) || (r.closure?.scope==="batch" ? "本批剩余目标" :
+        id && r.closure?.scope==="goal" ? "目标 "+r.closure.number : "");
+      return '<p><b>'+esc([owner,reasonLabel[d.category]||d.category].filter(Boolean).join(" · "))+'</b>　'+esc(d.observation)+'</p>'+
+      (d.required?'<p>'+esc(d.required)+'</p>':"")+(d.alternatives?.length?details("考虑过的其他操作",d.alternatives):"");
+    }).join("")+
     (prerequisites.size?details("待填写的必选项 · "+prerequisites.size,Array.from(prerequisites.values())):"")+
     (rechecks.length?details("同轮对象复查 · "+rechecks.length+" 次",rechecks.map(r=>({身份:r.actor,对象:r.action.collection,编号:r.action.root+" / "+r.action.step,响应:r.http,...(r.action.sample==="control_collection"?{对照集合:r.object_receipt.same_set===true?"编号未变":r.object_receipt.same_set===false?"检测到差异":"未完成",条数:r.object_receipt.count??"未知",匹配:r.object_receipt.matches??"未知"}:{同一对象:r.object_receipt.same?"相符":"未核实"})}))):"")+
     (missed.length?details("本轮探索尚无新业务尝试 · "+missed.length+" 个目标",missed):"")+

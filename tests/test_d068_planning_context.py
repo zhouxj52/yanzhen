@@ -163,7 +163,7 @@ def test_only_visible_exact_managed_navigation_is_a_hint(change):
     assert not context.blocked_view(row, after, [d])
 
 
-async def browser():
+async def browser(script=None, *, legacy=False):
     writes = []
 
     async def route(request):
@@ -195,6 +195,16 @@ async def browser():
 
         async def complete(self, task, data, schema):
             self.calls.append(data)
+            if script is not None:
+                goal, action = script[len(self.calls)-1]
+                number = next((int(i) for i, option in data["choices"].items()
+                               if option["kind"] == action), 0)
+                return schema(
+                    goal=goal, choice=number, purpose="查看可用入口", state=(
+                        "continue" if number else "observed" if action == "observed" else "missing_data"),
+                    evidence="当前没有符合条件的项目", alternatives=[],
+                    next_requirement="两组独立且可对照的记录",
+                )
             visit = len(self.calls) <= 4
             choice = (
                 next(
@@ -218,7 +228,14 @@ async def browser():
         name="测试页面", base_url=origin + "/", environment="test", authorized=True
     )
     discovery = {}
+    if script is not None:
+        discovery["obligations"] = [
+            {"id": str(i), "text": "读取记录 " + str(i), "required": True}
+            for i in range(1, 4)
+        ]
     policy = pilot.mandate(discovery, target, detailed=True)
+    if legacy:
+        policy.pop("stop_scope")
     trace = Trace()
     j = dict(parent=digest(policy), steps=[], batches=[])
     agent = pilot.Explorer(target, discovery, policy, trace, lambda: None, lambda: None)
@@ -277,3 +294,54 @@ def test_repeated_page_or_failed_action_still_stops():
     assert context.stalled(known, 2, "b", row, visited) == 3
     assert context.stalled({"b"}, 2, "b", row, set()) == 3
     assert context.stalled([], 2, "a", dict(status="blocked"), visited) == 3
+
+
+def test_local_stop_keeps_independent_goal_and_all_original_bindings():
+    j, d, policy, writes, inputs = asyncio.run(browser([(1, ""), (3, "open"), (3, ""), (0, "")]))
+    assert not writes
+    assert [row["status"] for row in j["steps"]] == ["stop", "blocked", "stop", "stop"]
+    assert j["steps"][1]["goal"] == "3" and j["steps"][1]["restricted_view"]["document"] == 200
+    assert [row["available"]["goal"] for row in inputs] == [[1, 2, 3], [2, 3], [2, 3], [2]]
+    assert inputs[1]["history"] == [] and inputs[3]["history"][0]["goal"] == 3
+    assert [x["goal"] for x in inputs[3]["progress"]["parked"]] == [1, 3]
+    assert j["steps"][-1]["closure"] == {"number": 0, "scope": "batch"}
+    assert j["batches"][0]["business_attempts"] == j["batches"][0]["operations"] == 0
+    verify = REVIEW["verify_pilot_inputs"]
+    verify(policy, d, j)
+    for mutate in (
+        lambda rows: rows[0]["closure"].update(scope="batch"),
+        lambda rows: rows[0]["closure"].update(number=True),
+        lambda rows: rows[1]["move"].update(goal=1),
+        lambda rows: rows[0].update(action={"kind": "open"}),
+        lambda rows: rows[1]["progress"].update(parked=[]),
+        lambda rows: rows[1]["progress"].update(business_attempts={"1": 1}),
+        lambda rows: rows[-1]["move"].update(state="observed"),
+        lambda rows: rows[-1].pop("closure"),
+    ):
+        bad = deepcopy(j)
+        mutate(bad["steps"])
+        with pytest.raises(ValueError):
+            verify(policy, d, bad)
+    cut = deepcopy(j)
+    cut["steps"] = cut["steps"][:1]
+    cut["batches"][0]["decisions"] = 1
+    with pytest.raises(ValueError):
+        verify(policy, d, cut)
+
+
+def test_duplicate_pause_cannot_restart_or_advance_a_write():
+    j, d, policy, writes, inputs = asyncio.run(browser([(2, ""), (2, "open"), (0, "observed"), (0, "")]))
+    assert not writes and len(inputs) == 4
+    assert [row["status"] for row in j["steps"]] == ["stop", "blocked", "blocked", "stop"]
+    assert not any("action" in row or "authorization" in row for row in j["steps"])
+    REVIEW["verify_pilot_inputs"](policy, d, j)
+
+
+def test_per_goal_stop_exhausts_without_an_extra_call_and_old_plan_stays_unchanged():
+    script = [(2, ""), (3, ""), (1, "")]
+    for old in (True, False):
+        j, d, policy, writes, inputs = asyncio.run(browser(script, legacy=old))
+        assert not writes and len(inputs) == (1 if old else 3)
+        assert j["batches"][0]["stop"] == "model_stop"
+        assert all(("closure" in step) != old for step in j["steps"])
+        REVIEW["verify_pilot_inputs"](policy, d, j)
