@@ -107,7 +107,7 @@ def git(args, *, cwd=None, provider=None, timeout=90):
             time.sleep(0.5 * (2**attempt))
 
 
-def _git(args, *, cwd=None, provider=None, timeout=90):
+def _git(args, *, cwd=None, provider=None, timeout=90, binary=False, object_ids=None):
     # Disable system/user URL rewriting, helpers, hooks, LFS smudge and prompts.
     # Fixed askpass reads only the matching server-side token, never URL input.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -155,55 +155,77 @@ def _git(args, *, cwd=None, provider=None, timeout=90):
             ask.chmod(0o700)
             env.update(GIT_ASKPASS=str(ask), ACCEPTANCE_TRANSPORT_TOKEN=token)
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            process = subprocess.Popen(
-                command + list(args),
-                cwd=cwd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=out,
-                stderr=err,
-                start_new_session=True,
-            )
-            deadline = time.monotonic() + timeout
-            try:
-                while process.poll() is None:
-                    require(
-                        time.monotonic() < deadline,
-                        "远程仓库操作超时，请检查网络或凭据",
-                    )
-                    time.sleep(0.05)
-                out.seek(0)
-                data = out.read()
-                if process.returncode and args[0] in {"ls-remote", "fetch"}:
-                    err.seek(0)
-                    lower = err.read(8192).lower()
-                    if any(
-                        key in lower
-                        for key in (
-                            b"connection reset",
-                            b"ssl_error_syscall",
-                            b"early eof",
-                            b"failed to connect",
-                            b"could not resolve host",
-                            b"timed out",
-                            b"error: 502",
-                            b"error: 503",
-                            b"error: 504",
-                            b"unexpected disconnect",
-                            b"stream was not closed cleanly",
-                        )
-                    ):
-                        raise TransportInterrupted("Git 传输中断，未取得完整源码")
-                # Do not reflect upstream diagnostic bodies, which may contain secrets.
+            if object_ids is not None:
                 require(
-                    process.returncode == 0,
-                    "Git操作失败：仓库/分支/提交不存在，或网络、权限不可用；未执行验收",
+                    args == ["cat-file", "--batch"]
+                    and all(re.fullmatch(rb"[0-9a-f]{40}", k) for k in object_ids),
+                    "Git 对象请求不合法",
                 )
-                return data.decode("utf-8", errors="strict").strip()
-            finally:
-                if process.poll() is None:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
+                incoming = tempfile.TemporaryFile()
+                try:
+                    for key in object_ids:
+                        incoming.write(key + b"\n")
+                    incoming.seek(0)
+                    return _process(
+                        command, args, cwd, env, incoming, out, err, timeout, binary
+                    )
+                finally:
+                    incoming.close()
+            return _process(
+                command, args, cwd, env, subprocess.DEVNULL, out, err, timeout, binary
+            )
+
+
+def _process(command, args, cwd, env, incoming, out, err, timeout, binary):
+    process = subprocess.Popen(
+        command + list(args),
+        cwd=cwd,
+        env=env,
+        stdin=incoming,
+        stdout=out,
+        stderr=err,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + timeout
+    try:
+        while process.poll() is None:
+            require(
+                time.monotonic() < deadline,
+                "远程仓库操作超时，请检查网络或凭据",
+            )
+            time.sleep(0.05)
+        out.seek(0)
+        data = out.read()
+        if process.returncode and args[0] in {"ls-remote", "fetch"}:
+            err.seek(0)
+            lower = err.read(8192).lower()
+            if any(
+                key in lower
+                for key in (
+                    b"connection reset",
+                    b"ssl_error_syscall",
+                    b"early eof",
+                    b"failed to connect",
+                    b"could not resolve host",
+                    b"timed out",
+                    b"error: 502",
+                    b"error: 503",
+                    b"error: 504",
+                    b"unexpected disconnect",
+                    b"stream was not closed cleanly",
+                )
+            ):
+                raise TransportInterrupted("Git 传输中断，未取得完整源码")
+        # Do not reflect upstream diagnostic bodies, which may contain secrets.
+        require(
+            process.returncode == 0,
+            "Git操作失败：仓库/分支/提交不存在，或网络、权限不可用；未执行验收",
+        )
+        return data if binary else data.decode("utf-8", errors="strict").strip()
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
 
 
 def refs(url, *, anonymous=False):
@@ -225,7 +247,7 @@ def refs(url, *, anonymous=False):
     return dict(**target, default_branch=default, branches=branches, truncated=False)
 
 
-def checkout(directory, url, kind, ref, *, anonymous=False):
+def checkout(directory, url, kind, ref, *, anonymous=False, revision=None):
     target = address(url)
     ref = reference(kind, ref)
     transfer_seconds = transfer_timeout()
@@ -293,10 +315,40 @@ def checkout(directory, url, kind, ref, *, anonymous=False):
         from .restoration import inventory
 
         inputs = inventory(root, tree, files, anonymous)
+        if anonymous and revision is not None:
+            try:
+                # git show -s also traverses all subtrees of a shallow commit.
+                # Batch just the directory objects, without any file payload.
+                dirs = _git(["ls-tree", "-rdz", commit], cwd=root, binary=True)
+                tree_ids = sorted(
+                    {
+                        row.split(b"\t", 1)[0][12:]
+                        for row in dirs.split(b"\0")
+                        if row.startswith(b"040000 tree ")
+                    }
+                )
+                revision.extend(
+                    (
+                        _git(["cat-file", "commit", commit], cwd=root, binary=True),
+                        _git(
+                            ["cat-file", "tree", commit + "^{tree}"],
+                            cwd=root,
+                            binary=True,
+                        ),
+                        _git(
+                            ["cat-file", "--batch"],
+                            cwd=root,
+                            object_ids=tree_ids,
+                            binary=True,
+                        ),
+                    )
+                )
+            except (ValueError, OSError):
+                pass  # Optional version metadata must not prevent intake.
         return files, dict(
             inputs=inputs,
             anonymous=anonymous,
-            committed_at=int(git(["show","-s","--format=%ct",commit],cwd=root)),
+            committed_at=int(git(["show", "-s", "--format=%ct", commit], cwd=root)),
             repository=target["url"],
             provider=target["provider"],
             commit=commit,

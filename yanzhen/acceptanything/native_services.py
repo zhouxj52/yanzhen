@@ -95,3 +95,45 @@ def copy_assets(origin, rows, dest):
                 f.write(data)
             copied.append(artifact)
     return copied
+
+
+def collect_static(app, settings, common, bindings):
+    """Prepare framework assets on disposable storage for native tests only."""
+    import ast
+    import hashlib
+    import re
+
+    from ..verifyagent.source_runner import docker
+
+    if not (
+        (app / "manage.py").is_file()
+        and re.fullmatch(r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*", settings)
+        and [v for k, v in bindings.items() if k.endswith("STATIC_ROOT")] == ["/tmp/acceptance-static_root"]
+        and any(p.is_dir() for p in app.glob("*/static"))
+    ):
+        return
+    file = app.joinpath(*settings.split(".")).with_suffix(".py")
+    if not file.is_file() or not file.resolve().is_relative_to(app.resolve()):
+        return
+    try:
+        root = ast.parse(file.read_bytes())
+    except (SyntaxError, RecursionError, ValueError):
+        return
+    installed = [n.value for n in root.body if isinstance(n, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id=="INSTALLED_APPS" for t in n.targets)]
+    if not any(isinstance(v, (ast.Tuple, ast.List)) and any(isinstance(e,ast.Constant)
+               and e.value=="django.contrib.staticfiles" for e in v.elts) for v in installed):
+        return
+    cmd = ["python", "-P", "-m", "django", "collectstatic", "--noinput", "--verbosity", "0",
+           "--settings", settings]
+    try:
+        proc = docker("exec", "-e", "PYTHONPATH=.:/tmp/project:/tmp/project/src",
+                      *common[1:], *cmd, check=False, capture=True, timeout=180)
+        ready = docker("exec", *common[1:], "test", "-d", "/tmp/acceptance-static_root",
+                       check=False)
+        return dict(command=cmd, exit_code=proc.returncode, record=dict(
+            scope="native-only", destination="temporary", observed_directory=ready.returncode==0,
+            stdout_sha256=hashlib.sha256(proc.stdout).hexdigest(),
+            settings_sha256=hashlib.sha256(file.read_bytes()).hexdigest()))
+    except ValueError:
+        return dict(command=cmd,exit_code=None,record=dict(scope="native-only",status="blocked"))

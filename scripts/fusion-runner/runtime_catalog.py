@@ -15,6 +15,13 @@ def scalar(value):
         return value
 
 
+def resource(model):
+    info = getattr(model, "_meta", None)
+    label = getattr(info, "label_lower", None)
+    if isinstance(label, str) and re.fullmatch(r"[a-zA-Z_]\w*\.[a-zA-Z_]\w*", label):
+        return label
+
+
 def fields(serializer):
     output = {}
     for key, field in serializer.fields.items():
@@ -23,6 +30,10 @@ def fields(serializer):
         spec = dict(kind=type(field).__name__, required=bool(field.required))
         if spec["kind"] in ("CharField", "SlugField"):
             spec.update(minimum=field.min_length, maximum=field.max_length)
+        if spec["kind"] == "PrimaryKeyRelatedField":
+            related = resource(getattr(getattr(field, "queryset", None), "model", None))
+            if related:
+                spec.update(relation=related)
         if spec["kind"] == "ChoiceField":
             spec.update(choices=[v for v in field.choices if scalar(v) is not None])
         output[key] = spec
@@ -49,11 +60,17 @@ def describe(pattern):
                 discriminator=serializer.resource_type_field_name,
                 value=key,
                 fields=fields(serializer.model_serializer_mapping[model]),
+                entity=resource(model),
             )
             for key, model in variants.items()
             if isinstance(key, str) and ENUM.fullmatch(key)
         ]
-    return [dict(fields=fields(serializer))]
+    return [
+        dict(
+            fields=fields(serializer),
+            entity=resource(getattr(getattr(serializer, "Meta", None), "model", None)),
+        )
+    ]
 
 
 def collect(patterns):

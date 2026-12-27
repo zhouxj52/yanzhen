@@ -130,16 +130,21 @@ def collect(root, build, prefix, dest):
 
 
 # Paths are derived from declared Django application modules, not from URLs
-# observed in a browser. Only font binaries are delivered from the snapshot.
-FONTS = {
+# observed in a browser. Deliver only typed binary assets, never scripts or arbitrary uploads.
+BINARIES = {
     ".woff": (b"wOFF",),
     ".woff2": (b"wOF2",),
     ".ttf": (b"\x00\x01\x00\x00", b"true"),
     ".otf": (b"OTTO",),
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".gif": (b"GIF87a", b"GIF89a"),
+    ".jpg": (b"\xff\xd8\xff",),
+    ".jpeg": (b"\xff\xd8\xff",),
+    ".ico": (b"\x00\x00\x01\x00",),
 }
 
 
-def font_assets(root, project, settings, prefix, dest, reserved):
+def app_assets(root, project, settings, prefix, dest, reserved):
     if not project or not project.resolve().is_relative_to(root.resolve()):
         return []
     try:
@@ -155,7 +160,8 @@ def font_assets(root, project, settings, prefix, dest, reserved):
     names = {
         n.value
         for v in nodes
-        for n in ast.walk(v)
+        if isinstance(v, (ast.List, ast.Tuple))
+        for n in v.elts
         if isinstance(n, ast.Constant) and isinstance(n.value, str)
     }
     if "django.contrib.staticfiles" not in names:
@@ -175,7 +181,7 @@ def font_assets(root, project, settings, prefix, dest, reserved):
             continue
         for path in sub.rglob("*"):
             if (
-                path.suffix.lower() not in FONTS
+                path.suffix.lower() not in BINARIES
                 or not path.is_file()
                 or path.is_symlink()
             ):
@@ -197,7 +203,7 @@ def font_assets(root, project, settings, prefix, dest, reserved):
             continue
         path, app = next(iter(choices.items()))
         raw = path.read_bytes()
-        if not raw.startswith(FONTS[path.suffix.lower()]):
+        if not raw.startswith(BINARIES[path.suffix.lower()]):
             continue
         target = dest / url[1:]
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -220,7 +226,6 @@ def font_assets(root, project, settings, prefix, dest, reserved):
 
 
 def stage(sb, settings, project=None):
-    dest = Path(tempfile.mkdtemp(dir=sb.root.parent, prefix="web-"))
     prefix = static_prefix(settings)
     builds = [
         b
@@ -230,10 +235,11 @@ def stage(sb, settings, project=None):
     if not builds:
         return
     sb.delivery_root = None
+    dest = Path(tempfile.mkdtemp(dir=sb.root.parent, prefix="web-"))
     try:
         files = [item for b in builds for item in collect(sb.root, b, prefix, dest)]
         files.extend(
-            font_assets(
+            app_assets(
                 sb.root, project, settings, prefix, dest, {x["url"] for x in files}
             )
         )

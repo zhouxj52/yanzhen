@@ -19,7 +19,12 @@ def docker(*args, timeout=25, capture=False, check=True):
             ["docker", *args], timeout=timeout, check=False, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE if capture else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired:
+        # Do not expose env values or the test command in exception chains.
+        raise ValueError("Docker 执行器操作超时 " + args[0]) from subprocess.TimeoutExpired(
+            ["docker", args[0]], timeout
+        )
+    except OSError as exc:
         raise ValueError("Docker 执行器不可用或已超时") from exc
     if check and result.returncode:
         raise ValueError("隔离环境操作失败：" + args[0])
@@ -119,14 +124,16 @@ def workspace(source, image, *, compile_tools=False, pytest_events=None, go_comp
         # An idle runner expires on its own, including after an abrupt host exit.
         if long_tests and (pytest_events or go_compile):
             lifetime = ["/bin/sh", image, "-c",
-                'last=0; idle=0; while test "$idle" -lt 900; do sleep 15; '
+                'last=0; migrated=0; idle=0; while test "$idle" -lt 900; do sleep 15; '
                 'n=$(test -f /tmp/yz-progress && test ! -L /tmp/yz-progress && head -c 20 /tmp/yz-progress); '
-                'if test "$n" -gt "$last" 2>/dev/null; then idle=0; last=$n; else idle=$((idle+15)); fi; done']
+                 'if test "$n" -gt "$last" 2>/dev/null; then idle=0; last=$n; else idle=$((idle+15)); fi; '
+                'm=$(test -f /tmp/yz-migrations && test ! -L /tmp/yz-migrations && head -c 20 /tmp/yz-migrations); '
+                'if test "$m" -gt "$migrated" 2>/dev/null; then idle=0; migrated=$m; fi; done' ]
         else:
             lifetime = ["/bin/sleep", image, "820" if long_tests else "650" if (go_compile or large_build) else "300" if compile_tools else "150"]
         docker("run", "--rm", "-d", "--name", name, network, *limits, *extras,
                "--mount", f"type=bind,source={source.resolve()},target=/source,readonly",
-               "--entrypoint", *lifetime)
+               "--entrypoint", *lifetime, timeout=150)
         # A bind mount backed by a VM or remote volume can need substantially
         # longer than Docker metadata commands even before collection starts.
         docker("exec", name, "cp", "-R", "/source", "/tmp/project", timeout=180 if compile_tools else 75)

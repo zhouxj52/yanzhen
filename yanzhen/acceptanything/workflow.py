@@ -595,6 +595,8 @@ class Job:
                 from . import role_transfer
                 try:
                     await role_transfer.plan(self, progress)
+                    from .scenario import prepare as prepare_continuation
+                    prepare_continuation(self)
                 except Exception as exc:
                     self.gap("transfer", type(exc).__name__, kind="planning")
                 from .collections_api import plan as plan_collections
@@ -1000,10 +1002,11 @@ class Job:
                             f"另保留 {suite['assertions']} 条断言结果",
                             kind="execution",
                         )
+                    from .native import preparation_succeeded
                     prereqs = [
                         item
                         for item in report.get("preparation", [])
-                        if item.get("exit_code")
+                        if not preparation_succeeded(item)
                     ]
                     if prereqs:
                         self.gap(
@@ -1048,6 +1051,8 @@ class Job:
                     if hasattr(exc.__cause__, "completed_tests"):
                         item.update(completed_before_timeout=exc.__cause__.completed_tests,
                                     elapsed_s=exc.__cause__.elapsed)
+                        if getattr(exc.__cause__, "partial",None):
+                            item["partial_events"]=exc.__cause__.partial
                         message = (f"运行 {item['elapsed_s']} 秒，收到 {item['completed_before_timeout']} 条完成事件，"
                                    f"连续 {item['timeout_s']} 秒无进展，缺少完整自测报告")
                     self.gap(
@@ -1160,6 +1165,13 @@ class Job:
                     await visibility.run(self,lambda:save(self.state))
                 except Exception as exc:
                     self.gap("visibility",type(exc).__name__,kind="execution")
+            if (self.auto and not asyncio.current_task().cancelling()
+                and self.state.get("plan",{}).get("automation",{}).get("continuation")):
+                from . import continuation
+                try:
+                    await continuation.run(self,lambda:save(self.state))
+                except Exception as exc:
+                    self.gap("continuation", type(exc).__name__, kind="execution")
             # Keep exploratory writes out of frozen checks and their original readbacks.
             if (
                 self.auto

@@ -37,7 +37,7 @@ def switches(source):
         name = ast.unparse(stmt.targets[0])
         call = stmt.value
         if (
-            not FEATURE.fullmatch(name)
+            not (FEATURE.fullmatch(name) or name == "DEBUG")
             or not isinstance(call, ast.Call)
             or not call.args
         ):
@@ -59,7 +59,7 @@ def switches(source):
             yield var.value
 
 
-def jobs(project, variable, storage):
+def jobs(project, variable, storage, *, site=False):
     directory = project / ".github/workflows"
     for file in sorted(directory.glob("*.y*ml")):
         if (
@@ -109,6 +109,20 @@ def jobs(project, variable, storage):
                     for k, v in storage.items()
                 ):
                     continue
+                if site:
+                    value = str(variables[variable])
+                    m = re.fullmatch(
+                        r"http://(?:localhost|127[.]0[.]0[.]1)(?::([0-9]{1,5}))?", value
+                    )
+                    yield dict(
+                        path=file.relative_to(project).as_posix(),
+                        job=name,
+                        sha256=hashlib.sha256(raw).hexdigest(),
+                        origin=value
+                        if m and (not m[1] or 1 <= int(m[1]) <= 65535)
+                        else None,
+                    )
+                    continue
                 yield dict(
                     path=file.relative_to(project).as_posix(),
                     sha256=hashlib.sha256(raw).hexdigest(),
@@ -138,3 +152,20 @@ def features(root, app, module, storage):
                 )
             )
     return profiles
+
+
+def loopback_site(root, variable, storage):
+    """Use a literal CI test origin only. No variables, paths or remote hostnames."""
+    if not re.fullmatch(r"(?:[A-Z0-9]+_)*SITE_URL", variable):
+        return
+    items = list(jobs(root, variable, storage, site=True))
+    sites = {x.get("origin") for x in items}
+    if len(sites) != 1 or None in sites:
+        return
+    return dict(
+        variable=variable,
+        value=sites.pop(),
+        source=items,
+        scope="native-only",
+        parity="unverified",
+    )

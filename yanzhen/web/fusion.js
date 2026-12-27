@@ -655,6 +655,32 @@ function recoveryPanel(s) {
         '</details>'+details("冻结用例与逐步回执",{decision,contract:item.contract,result})+'</div>';
     }).join(""));
   }
+  const follow=s.scenario_execution;
+  if(follow?.flows?.length){
+    const actors={creator:"创建者",participant:"参与者",stop:"停止探索"};
+    const phases={before:"写入前",create:"写入",writer_read:"写入者读回",writer_repeat:"写入者复读",
+      peer_read:"另一身份读回",peer_repeat:"另一身份复读",control_read:"对照读取",control_repeat:"对照复读",
+      control_session:"对照会话",control_session_repeat:"对照会话复查",sibling_before:"对照样本初始",sibling_after:"对照样本复查",sibling_repeat:"对照样本复读"};
+    const paired={difference:"对照出现差异",unchanged_ids:"对照集合编号未变化",incomplete:"对照未完成"};
+    const drafts=new Map((s.automation?.discovery?.blueprints||[]).map(v=>[v.id,v]));
+    html+=card("关联业务操作",follow.flows.map(f=>{
+      const title=f.parent_id!=null?"父对象 #"+f.parent_id:"父对象尚未核实";
+      return '<div class="basis"><b>'+esc(title)+'</b>'+
+        (f.rounds||[]).map(row=>{
+          const action=row.selection, draft=drafts.get(row.goal), op=row.operation;
+          const summary=[actors[action?.actor],action?.purpose||row.error||"等待决策",
+            op?.sample==="control"&&"对照样本",row.object_id!=null&&"对象 #"+row.object_id,
+            row.cross_role?"两种身份均已复读":row.readback?"写入者已复读":op?"尚未核实":null,
+            row.contrast&&"对照访问被拒",paired[row.paired]].filter(Boolean);
+          return '<details><summary>'+esc(summary.join(" · "))+'</summary>'+
+            [draft?.flow?.title,draft?.flow?.expected,action?.evidence,action?.next_requirement].filter(Boolean)
+              .map(v=>'<p>'+esc(v)+'</p>').join("")+
+            (row.events||[]).map(ev=>'<p>'+esc([phases[ev.phase]||ev.phase,ev.actor,ev.method,ev.path,
+              ev.status?"HTTP "+ev.status:ev.state==="unknown"?"结果未知":"待核实"].filter(Boolean).join(" · "))+'</p>').join("")+
+            details("操作依据与回执",{draft,row})+'</details>';
+        }).join("")+(!f.rounds?.length?'<p>'+esc(f.error||"未取得可执行动作")+'</p>':"")+'</div>';
+    }).join("")+'<p class="muted">操作记录仅说明观测到的状态，不计入通过用例。</p>');
+  }
   const lookup=s.automation?.lookup, trial=s.lookup_result;
   if(lookup?.contract){
     const selected=lookup.selection, option=lookup.options[selected.choice-1];
@@ -1007,7 +1033,7 @@ function evidence(s, checks) {
           ? item(
               "model",
               "模型调用记录",
-              ((s.model.actual_model_requests || 0)+(s.environment_model?.actual_model_requests||0)+(s.adaptive?.usage?.actual_model_requests||0)+(s.pilot?.usage?.actual_model_requests||0)+(s.live_decisions||[]).reduce((n,r)=>n+(r.usage?.actual_model_requests||0),0)) + " 次请求",
+              ((s.model.actual_model_requests || 0)+(s.environment_model?.actual_model_requests||0)+(s.adaptive?.usage?.actual_model_requests||0)+(s.pilot?.usage?.actual_model_requests||0)+(s.scenario_execution?.usage?.actual_model_requests||0)+(s.live_decisions||[]).reduce((n,r)=>n+(r.usage?.actual_model_requests||0),0)) + " 次请求",
             )
           : "") +
         item("workflow", "openJiuwen 工作流", s.workflow_id) +
@@ -1417,7 +1443,7 @@ function detail(key) {
   }
   const [caption, obj] = {
     network: ["网络请求", s.network],
-    model: ["模型调用记录", { usage: s.model, outputs: s.design_review, navigation:s.adaptive, feedback:s.live_decisions, exploration:s.pilot }],
+    model: ["模型调用记录", { usage: s.model, outputs: s.design_review, navigation:s.adaptive, feedback:s.live_decisions, exploration:s.pilot, continuation:s.scenario_execution }],
     gate: ["验收结果", s.result],
     workflow: [
       "工作流记录",

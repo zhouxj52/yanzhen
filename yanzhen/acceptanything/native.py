@@ -54,6 +54,14 @@ def python_manifest(raw):
     return ("\n".join(dict.fromkeys(packages)) + "\n").encode()
 
 
+def preparation_succeeded(item):
+    """A timed-out prerequisite is unknown, even when its return code is null."""
+    return (
+        type(item.get("exit_code")) is int and item["exit_code"] == 0
+        and (item.get("record") or {}).get("observed_directory", True) is True
+    )
+
+
 def prepared(stack, manifest, default):
     if manifest:
         tag = "yz-deps:" + stack + "-" + hashlib.sha256(manifest).hexdigest()[:12]
@@ -63,6 +71,7 @@ def prepared(stack, manifest, default):
 
 
 def intake(location, kind, ref, directory, anonymous=False):
+    revision = []
     if location == "@sample":
         files = {
             "sample/holdout.py": (
@@ -80,7 +89,7 @@ def intake(location, kind, ref, directory, anonymous=False):
         source_kind = "sample"
     elif location.startswith("https://"):
         files, provenance = checkout(
-            directory, location, kind, ref, **({"anonymous": True} if anonymous else {})
+            directory, location, kind, ref, **({"anonymous": True, "revision": revision} if anonymous else {})
         )
         source_kind = "git"
     else:
@@ -98,6 +107,12 @@ def intake(location, kind, ref, directory, anonymous=False):
     )
     node = any(f.endswith((".test.js", ".test.cjs", ".test.mjs")) for f in files)
     runners = {}
+    if revision:
+        from .revision import capture
+        try:
+            result["revision"]=capture(result, provenance, *revision)
+        except (OSError, ValueError):
+            result["revision_unavailable"]=True
     py_image = os.getenv("YZ_PYTEST_IMAGE", "yanzhen-python-runner:1")
     node_image = os.getenv("YZ_NODE_IMAGE", "node:22-alpine")
     result["workdirs"] = {}
@@ -407,7 +422,8 @@ def execute(project, runner, external=(), assets=None):
             from .restoration import compile_catalogs
 
             try:
-                compile_catalogs(source, catalogs)
+                compile_catalogs(source, catalogs,
+                                 django_app=source/project.get("workdirs", {}).get(task, ".") if django else None)
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 catalogs.append(dict(stack="gettext", status="blocked"))
         static = []
@@ -419,6 +435,10 @@ def execute(project, runner, external=(), assets=None):
                 folder = (source / directory).resolve()
                 require(folder.is_relative_to(source.resolve()), "临时数据目录越界")
                 folder.mkdir(parents=True, exist_ok=True)
+        revision_info = None
+        if runner in {"pytest", "django-test"} and project.get("revision"):
+            from .revision import restore
+            revision_info = restore(project,source)
         from .assets import angular_bundle, member_build
 
         subdir = project.get("workdirs", {}).get(task, ".")
@@ -514,6 +534,8 @@ def execute(project, runner, external=(), assets=None):
                 storage = django_storage(source / subdir, project["django_settings"])
                 from .native_features import features
                 feature_env = features(source, source / subdir, project["django_settings"], storage or {})
+                if flags:
+                    feature_env = [f for f in feature_env if f["variable"] != flags["variable"]]
                 if feature_env:
                     common = ("exec", *(part for row in feature_env
                                        for part in ("-e", row["variable"] + "=" + row["value"])), *common[1:])
@@ -529,12 +551,18 @@ def execute(project, runner, external=(), assets=None):
                     )
                 elif db:
                     common=("exec","-e","DATABASE_URL="+db["url"],*common[1:])
+            secret_file = site_profile = None
             if django:
-                from .django_recovery import site_variable, temporary_paths
+                from .django_recovery import autonomous_secret_file, site_variable, temporary_paths
+                from .native_features import loopback_site
+                if not direct:
+                    secret_file=autonomous_secret_file(source/subdir,project["django_settings"])
 
                 writable = temporary_paths(source / subdir, project["django_settings"])
                 if site := site_variable(source / subdir, project["django_settings"]):
-                    writable[site] = "http://127.0.0.1:8000"
+                    if not direct:
+                        site_profile=loopback_site(source,site,storage or {})
+                    writable[site] = site_profile["value"] if site_profile else "http://127.0.0.1:8000"
                 common = ("exec", *(arg for name, value in writable.items()
                                      for arg in ("-e", name + "=" + value)), *common[1:])
             if flags:
@@ -675,9 +703,22 @@ def execute(project, runner, external=(), assets=None):
                 )
                 for c in catalogs
             ]
+            if revision_info:
+                preparation.append(dict(command=["git","revision"],exit_code=0,record=revision_info))
+            if site_profile:
+                preparation.append(dict(command=["ci","origin"],exit_code=0,record=site_profile))
+            if secret_file:
+                preparation.append(dict(command=["django","file-default"],exit_code=0,
+                                        record=dict(scope="native-only",variable=secret_file,
+                                                    supplied_by="application")))
             if django:
                 for profile in feature_env:
                     preparation.append(dict(command=["ci","feature"],exit_code=0,record=profile))
+            if django and not direct and any(k.endswith("STATIC_ROOT") for k in writable):
+                from .native_services import collect_static
+                collected = collect_static(source / subdir, project["django_settings"], common, writable)
+                if collected:
+                    preparation.append(collected)
             if static:
                 from ..verifyagent.schema import digest
                 preparation.append(dict(command=["static","restore"],exit_code=0,record=dict(count=len(static),manifest=digest(static))))
@@ -817,7 +858,7 @@ def execute(project, runner, external=(), assets=None):
                         *(
                             value
                             for k, v in project.get("django_bindings", {}).items()
-                            if v in {"hosts", "secret"}
+                            if k != secret_file and v in {"hosts", "secret"}
                             and re.fullmatch(
                                 r"[A-Z][A-Z0-9_]*(SECRET_KEY|ALLOWED_HOSTS)", k
                             )
@@ -1041,6 +1082,8 @@ def execute(project, runner, external=(), assets=None):
     )
     # Native reports are project-controlled. Keep counts, identities and a fingerprint,
     # never stdout, stack traces or user-controlled test data in the public archive.
+    if getattr(proc, "observations", None):
+        report["progress_events"] = proc.observations
     tests = report["tests"]
     redactor = Redactor()
     excluded = []
@@ -1091,7 +1134,7 @@ def execute(project, runner, external=(), assets=None):
             bool(tests)
             and report.get("complete", True)
             and report.get("node_exit_consistent", True)
-            and not any(p["exit_code"] for p in preparation)
+            and all(preparation_succeeded(p) for p in preparation)
             and proc.returncode == int(bool(failed))
             and all(t["status"] in ("passed", "failed") for t in tests)
         ),

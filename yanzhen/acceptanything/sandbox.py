@@ -22,6 +22,7 @@ from ..verifyagent.projects import MANAGED_ORIGINS
 from ..verifyagent.source_flow import copy_snapshot
 from ..verifyagent.source_runner import docker
 from .formats import require
+from . import launch as acquisition
 from .native import python_manifest
 from .restoration import entry, npm_entry, poetry
 
@@ -666,6 +667,33 @@ def services_env(s, services, dbpass):
     return result
 
 
+def startup_status(services, name, info):
+    """A missing engine reply is not evidence that an application exited."""
+    ident = services[name]
+    for attempt in range(3):
+        try:
+            value = call(
+                "inspect", "--format",
+                "{{if .State.Running}}yes{{else}}{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}{{end}}",
+                ident, check=False, timeout=7,
+            )
+        except ValueError:
+            value = ""
+        if value == "yes":
+            return
+        record = dict(service=name, attempt=attempt+1, state="unknown")
+        info.setdefault("startup_probes", []).append(record)
+        status = re.fullmatch(r"(exited|dead|removing|paused|created|restarting) (\d+) (true|false)", value)
+        if status:
+            record.update(state=status[1], exit_code=int(status[2]), oom=status[3]=="true")
+            if status[1] in ("exited","dead","removing"):
+                reason = "内存不足" if record["oom"] else f"退出码 {record['exit_code']}"
+                raise ValueError(f"应用启动进程已退出，{reason}")
+        if attempt < 2:
+            time.sleep(0.25 * (attempt+1))
+    raise ValueError("容器状态未能确认，未授予运行授权")
+
+
 class StartupProgress:
     """Credit actual stage transitions and increasing compiler units only.
 
@@ -700,6 +728,7 @@ class Sandbox:
         self.root = Path(self.temp.name) / "source"
         self.root.mkdir(mode=0o755)
         self.services = {}
+        self.pending_launches = []
         self.networks = []
         self.origin = None
         self.secret = secrets.token_hex(18)
@@ -723,16 +752,17 @@ class Sandbox:
         for _ in range(8):
             net = self.prefix + ("-internal" if internal else "-gateway")
             subnet = f"10.{100 + secrets.randbelow(145)}.{secrets.randbelow(255)}.0/24"
-            ident = call(
-                "network",
-                "create",
+            args = [
                 "--label",
                 "yz.job=" + self.prefix,
                 "--subnet",
                 subnet,
                 *(["--internal"] if internal else []),
                 net,
-                check=False,
+            ]
+            ident, _ = acquisition.acquire(
+                self, "network", net, [str(bool(internal)).lower(), subnet],
+                args, call, allow_failure=True,
             )
             if ident:
                 self.networks.append(ident)
@@ -808,8 +838,14 @@ class Sandbox:
             options += ["--env", k + "=" + str(v)]
         if entry:
             options += ["--entrypoint", entry]
-        ident = call("run", "-d", *options, *extras, image, *args)
+        full_name = self.prefix + "-" + name
+        ident, nonce = acquisition.acquire(
+            self, "container", full_name, image, [*options, *extras, image, *args], call,
+        )
+        # Track the resource before start. If Docker times out or returns an
+        # error it must still be reclaimed during reset/close.
         self.services[name] = ident
+        acquisition.launch(self, ident, nonce, full_name, image, call)
         self.info["services"].append(
             dict(name=name, image=image, container=ident, source_readonly=source)
         )
@@ -1756,17 +1792,7 @@ class Sandbox:
             def accept(response, *, partial=False):
                 for component in (self.primary, None if partial else self.ui):
                     if component:
-                        require(
-                            call(
-                                "inspect",
-                                "--format",
-                                "{{if .State.Running}}yes{{end}}",
-                                self.services[component[0]],
-                                check=False,
-                            )
-                            == "yes",
-                            "应用启动进程已退出",
-                        )
+                        startup_status(self.services,component[0],self.info)
                 self.info["ready"] = dict(
                     probe=response.request.url.path,
                     status=response.status_code,
@@ -1880,14 +1906,8 @@ class Sandbox:
                 except httpx.HTTPError as exc:
                     code = type(exc).__name__
                     history[code] = history.get(code, 0) + 1
-                if self.primary and not call(
-                    "inspect",
-                    "--format",
-                    "{{if .State.Running}}yes{{end}}",
-                    self.services[self.primary[0]],
-                    check=False,
-                ):
-                    raise ValueError("应用启动进程已退出")
+                if self.primary:
+                    startup_status(self.services,self.primary[0],self.info)
                 time.sleep(0.4)
         raise ValueError("临时网关或上游未就绪")
 
@@ -1989,6 +2009,7 @@ class Sandbox:
                     errors.append(name)
             except ValueError:
                 errors.append(name)
+        errors.extend(acquisition.reconcile(self, call))
         for net in reversed(self.networks):
             try:
                 if not call("network", "rm", net, check=False):

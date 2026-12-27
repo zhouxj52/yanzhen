@@ -196,6 +196,9 @@ def reset(sb):
             "临时服务释放失败",
         )
         del sb.services[name]
+    from .launch import reconcile
+
+    require(not reconcile(sb, call), "临时资源仍有未确认的创建请求")
     while len(sb.networks) > 1:
         require(call("network", "rm", sb.networks[-1], check=False), "网关网络未释放")
         sb.networks.pop()

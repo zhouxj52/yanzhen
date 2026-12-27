@@ -380,3 +380,74 @@ def site_environment(sb, app, module, mounts):
         "IFS= read -r site < /run/yz-site/settings; "
         f'export {key}="$site"; '
     )
+
+
+def autonomous_secret_file(app, module):
+    """A project can supply its own test-only random secret on private ephemeral storage.
+
+    Return only the variable whose normal file-based default is statically
+    identified. The running service still uses its isolated identity settings.
+    """
+    body = _tree(_read(app, _settings(app, module)))
+    val = _assigned(body).get("SECRET_KEY")
+    if not (
+        isinstance(val, ast.Call)
+        and not val.args
+        and not val.keywords
+        and isinstance(val.func, ast.Attribute)
+        and isinstance(val.func.value, ast.Name)
+    ):
+        return
+    for alias, path in _modules(app, module, body):
+        if alias != val.func.value.id:
+            continue
+        for node in _tree(_read(app, path)):
+            if not isinstance(node, ast.FunctionDef) or node.name != val.func.attr:
+                continue
+            names = list(ast.walk(node))
+            if not any(
+                isinstance(n, ast.ImportFrom)
+                and n.module == "django.core.management.utils"
+                and any(
+                    x.name == "get_random_secret_key" and not x.asname for x in n.names
+                )
+                for n in names
+            ):
+                continue
+            functions = [n for n in names if isinstance(n, ast.Call)]
+            generated = {
+                n.targets[0].id
+                for n in names
+                if isinstance(n, ast.Assign)
+                and len(n.targets) == 1
+                and isinstance(n.targets[0], ast.Name)
+                and isinstance(n.value, ast.Call)
+                and ast.unparse(n.value.func) == "get_random_secret_key"
+            }
+            writes = {
+                c.func.value.id
+                for c in functions
+                if isinstance(c.func, ast.Attribute)
+                and isinstance(c.func.value, ast.Name)
+                and c.func.attr == "write_text"
+                and c.args
+                and isinstance(c.args[0], ast.Name)
+                and c.args[0].id in generated
+            }
+            reads = {
+                c.func.value.id
+                for c in functions
+                if isinstance(c.func, ast.Attribute)
+                and isinstance(c.func.value, ast.Name)
+                and c.func.attr == "read_text"
+            }
+            keys = {
+                _literal(c.args[0])
+                for c in functions
+                if c.args
+                and ast.unparse(c.func)
+                in ("get_setting", "os.getenv", "os.environ.get", "env", "env.str")
+                and re.fullmatch(r"[A-Z0-9_]+_SECRET_KEY", _literal(c.args[0]))
+            }
+            if len(keys) == 1 and writes & reads:
+                return keys.pop()

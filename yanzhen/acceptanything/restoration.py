@@ -563,7 +563,7 @@ def node_suites(scripts):
     return suites, partial
 
 
-def compile_catalogs(root, record):
+def compile_catalogs(root, record, *, django_app=None):
     """Build declared gettext resources in a disposable snapshot, offline."""
     import base64
     import json
@@ -572,17 +572,22 @@ def compile_catalogs(root, record):
 
     from .sandbox import call, local
 
-    if not (root / "pyproject.toml").is_file():
-        return
-    text = (root / "pyproject.toml").read_text(errors="replace")
-    if not re.search(r"""["'](?:\*|[\w./*-]+)\.mo["']""", text):
-        return
+    project = root / "pyproject.toml"
+    django = django_app and django_app.resolve().is_relative_to(root.resolve()) and (django_app / "manage.py").is_file()
+    if not django:
+        if not project.is_file():
+            return
+        text = project.read_text(errors="replace")
+        if not re.search(r"""["'](?:\*|[\w./*-]+)\.mo["']""", text):
+            return
     inputs = [
         p
         for p in sorted(root.rglob("LC_MESSAGES/*.po"))
-        if not p.with_suffix(".mo").exists()
+        if not p.with_suffix(".mo").exists() and not p.is_symlink()
+        and p.is_file() and p.resolve().is_relative_to(root.resolve())
     ]
-    if not inputs:
+    if not inputs or django and not any(p.name in {"django.po", "djangojs.po"}
+                                      and p.is_relative_to(django_app) for p in inputs):
         return
     from ..settings import ROOT
 
@@ -625,7 +630,7 @@ for path in sorted(root.rglob('LC_MESSAGES/*.po')):
         "-I",
         "-c",
         code,
-        timeout=60,
+        timeout=240,
     )
     outputs = dict(json.loads(v) for v in raw.splitlines())
     require(

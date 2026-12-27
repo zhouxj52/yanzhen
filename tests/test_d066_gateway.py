@@ -31,7 +31,7 @@ def gateway(tmp_path, monkeypatch):
 
         def command(*args, **kwargs):
             if args[0] == "inspect":
-                return "yes" if alive else ""
+                return "yes" if alive else "exited 1 false"
             if args[0] == "port":
                 return BASE.removeprefix("http://")
             return ""

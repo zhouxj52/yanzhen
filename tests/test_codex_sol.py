@@ -322,3 +322,74 @@ def test_reviewer_refuses_duplicate_dispatch_or_unknown_early_turn():
     meta.update(early_turn_id="another", early_notifications=1)
     with pytest.raises(ValueError):
         audit(state)
+
+
+def test_only_a_confirmed_quota_refusal_pauses_new_requests(monkeypatch):
+    from yanzhen.verifyagent.codex_quota import Circuit
+
+    circuit = Circuit()
+    monkeypatch.setattr(sol, "circuit", circuit)
+    worker = sol.Exchange(None, {})
+    worker.thread, worker.turn = "a", "b"
+    notice = dict(
+        threadId="a",
+        turnId="b",
+        error=dict(codexErrorInfo="usageLimitExceeded"),
+        willRetry=True,
+    )
+    worker.observe("error", notice)
+    circuit.admit({}, sol.TransportError)
+    with pytest.raises(sol.TransportError):
+        worker.observe(
+            "turn/completed",
+            dict(
+                threadId="a",
+                turn={"id": "b", "status": "failed", "error": notice["error"]},
+            ),
+        )
+    record = {}
+    with pytest.raises(sol.TransportError):
+        circuit.admit(record, sol.TransportError)
+    assert record["outcome"] == "not_sent" and not record["request_sent"]
+    assert record["quota"]["status"] == "cooldown"
+    assert worker.entry["outcome"] == "rejected"
+    assert worker.entry["turn_status"] == "failed"
+
+
+def test_quota_refresh_checks_authenticated_budget_and_blocks_concurrent_retries(
+    monkeypatch,
+):
+    from yanzhen.verifyagent import codex_quota
+    from types import SimpleNamespace
+
+    now = [103.0]
+    monkeypatch.setattr(
+        codex_quota,
+        "time",
+        SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0]),
+    )
+    clock = codex_quota.Circuit()
+    clock.reject()
+    now[0] += 61
+    logs = []
+
+    async def rpc(task, params):
+        assert (task, params) == ("account/rateLimits/read", {})
+        with pytest.raises(sol.TransportError):
+            clock.admit({}, sol.TransportError)
+        logs.append(task)
+        return {"rateLimits": {"primary": {"usedPercent": 100, "resetsAt": 250}}}
+
+    record = {}
+    with pytest.raises(sol.TransportError):
+        asyncio.run(clock.check(record, rpc, sol.TransportError))
+    assert record["quota"]["resets_at"] == 250
+    now[0] = 249.0
+    with pytest.raises(sol.TransportError):
+        asyncio.run(clock.check({}, rpc, sol.TransportError))
+    now[0] = 251.0
+    clear = {}
+    asyncio.run(clock.check(clear, rpc, sol.TransportError))
+    assert clear["quota"]["status"] == "rechecked"
+    asyncio.run(clock.check({}, rpc, sol.TransportError))
+    assert len(logs) == 2

@@ -2298,9 +2298,9 @@ def verify_delivery(env):
             base=(x["module"].rstrip("/")+"/" if x["module"]!="." else "")+app.split(".apps.")[0].replace(".","/")+"/static/"
             check(re.fullmatch(r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*",app) and ".." not in src.split("/") and
                   not src.startswith("/") and src.startswith(base) and src not in material and x["entry"] is False
-                  and src.lower().endswith((".ttf",".otf",".woff",".woff2")) and
+                  and src.lower().endswith((".ttf",".otf",".woff",".woff2",".png",".jpg",".jpeg",".gif",".ico")) and
                   type(x["size"]) is int and x["size"]>0 and re.fullmatch(r"[0-9a-f]{64}",x["sha256"]),
-                  "字体文件未绑定到声明的应用")
+                  "静态文件未绑定到声明的应用")
             material[src]=x
             url=prefix+src[len(base):]
         else:
@@ -2560,6 +2560,100 @@ def verify_features(d):
     check(not items, "未记录的场景")
 
 
+def prior_business(s, p):
+    contracts = {digest(v["contract"]):v["contract"]
+        for v in p.get("automation",{}).get("transfers",{}).get("cases",[])}
+    expected=[]
+    children=(s.get("scenario_execution")or {}).get("flows",[])
+    for r in s.get("transfer_results",[]):
+        if r["state"] not in ("observed","verified"):
+            continue
+        c=contracts[r["contract"]]
+        steps=[]
+        for flow in children:
+            if flow["contract"]!=r["contract"]:
+                continue
+            for x in flow["rounds"]:
+                if x["state"]=="observed":
+                    steps.append(dict(goal=x["goal"],collection=x["operation"]["collection"],
+                        sample=x["operation"]["sample"],actor=x["selection"]["actor"],
+                        cross_role=x["cross_role"],contrast=x["contrast"],paired=x["paired"]))
+        expected.append(dict(collection=c["path"],writer=c["writer"],reader=c["reader"],
+            control=c["control"],membership=(c.get("role")or{}).get("name"),actions=steps))
+    return expected
+
+
+def verify_pilot_inputs(policy, discovery, j):
+    """Reconstruct the exact sanitized planning request for each decision.
+    A matching call id alone cannot validate later edits to a site's state.
+    """
+    check(policy.get("scene_version")==1 and policy.get("decision_version")==2
+          and policy.get("request_scope")=="batch", "未知的页面观测或批次授权版本")
+    goals={}
+    covered=set()
+    keys=("title","expected","roles","steps","counterexample","preconditions")
+    for item in discovery.get("blueprints",[]):
+        check(item["id"] not in goals and item["id"] in policy["drafts"], "重复或未批准的探索用例")
+        covered.update(item["refs"])
+        goals[item["id"]]={"id":item["id"],"refs":item["refs"],**{k:item["flow"][k] for k in keys}}
+    obligations={o["id"]:o["text"] for o in discovery.get("obligations",[])}
+    for key in policy["required"]:
+        if key not in covered:
+            check(key not in goals,"必验目标冲突")
+            goals[key]=dict(id=key,refs=[key],title=obligations[key])
+    if not covered and not policy["required"]:
+        goals["explore"]=dict(id="explore",refs=[],title="无独立业务草案，仅探索可观察行为，不推断验收标准")
+    check([key for b in j["batches"] for key in b["goals"]]==list(goals),
+          "已批准的目标未逐批记录或重复")
+    cursor=0
+    steps=j["steps"]
+    for index,b in enumerate(j["batches"]):
+        budget=b.get("browser_requests")
+        if budget:
+            check(type(budget["initial"]) is int and budget["initial"]==300
+                  and type(budget["remaining"]) is int and budget["remaining"]<=budget["initial"]
+                  and (b["stop"]!="requests_exhausted" or budget["remaining"]<0),
+                  "请求预算与分组状态不符")
+        else:
+            check(b["stop"]=="interrupted" and b["decisions"]==0, "缺少分组请求额度")
+        check(b["goals"] and type(b["decisions"]) is int and b["decisions"]>=0,
+              "空批次或步骤数量异常")
+        if index and budget:
+            check(any(x["after"]==cursor and x["reason"]=="batch_boundary"
+                      for x in j["client_resets"]), "分组前未隔离浏览器客户端")
+        batch={str(i):goals[key] for i,key in enumerate(b["goals"],1)}
+        history=[]
+        for r in steps[cursor:cursor+b["decisions"]]:
+            raw=r["before"].get("scene")
+            if raw is not None:
+                counters={"dialogs","controls","forms","alerts","required","invalid","busy","additional_headings"}
+                check(set(raw)==counters|{"headings","empty"} and type(raw["empty"]) is bool
+                      and all(type(raw[k]) is int and raw[k]>=0 for k in counters)
+                      and len(raw["headings"])<=8 and all(isinstance(t,str) and len(t)<=64 for t in raw["headings"]),
+                      "页面控件记录无效")
+            check("earlier_obstacles" in r and not set(r["context"])-{"evidence","recent_client_resets"},
+                  "决策上下文存在未声明字段或缺失")
+            evidence=r["context"]["evidence"]
+            check(evidence.get("prior_business")== (j.get("handoff") or None)
+                  and not set(evidence)-{"writes","contrasts","readbacks","prior_business"},
+                  "模型继承的业务操作与已复核记录不符")
+            check(evidence["writes"]==[x["action"]["slot"] for x in steps[:cursor]
+                  if x["status"]=="executed" and x["action"]["kind"] in ("create","create_api")],
+                  "模型收到的已创建对象列表不正确")
+            prompt=dict(progress=r["progress"],instruction=j["instructions"],goals=batch,
+                        now=r["before"],actors=policy["actors"],countercheck=r["countercheck"],
+                        available=dict(goal=list(range(1,len(batch)+1)),choice=list(range(len(r["choices"])+1))),
+                        pending_checks=r["pending_checks"],objects=r["memory"],history=history[-10:],
+                        choices={str(i):o for i,o in enumerate(r["choices"],1)},
+                        earlier_obstacles=r["earlier_obstacles"],**r["context"])
+            check(digest(prompt)==r["input_digest"],"规划现场、候选入口或历史记录与实际模型输入不符")
+            history.append({k:r[k] for k in ("actor","action","goal","status","reason","after","http") if k in r})
+            cursor+=1
+        if b["stop"]=="model_stop":
+            check(b["decisions"]>0 and steps[cursor-1]["status"]=="stop","停止依据缺失")
+    check(cursor==len(steps),"分组未覆盖所有决策")
+
+
 def verify_pilot(s, p):
     policy = p.get("pilot")
     j = s.get("pilot")
@@ -2606,6 +2700,13 @@ def verify_pilot(s, p):
         refs[item] = [item]
     if not refs:
         refs["explore"] = []
+    if "scene_version" in policy or "request_scope" in policy or "instructions" in j:
+        if "handoff_version" in policy:
+            check(policy["handoff_version"]==1 and j.get("handoff")==prior_business(s,p),
+                  "业务前置数据与现场证据不一致")
+        else:
+            check("handoff" not in j, "额外环境数据未授权")
+        verify_pilot_inputs(policy,d,j)
     leaves = {r["metadata"]["call_record"]: r for r in j["receipts"]}
     calls = j["usage"]["calls"]
     check(
@@ -3276,6 +3377,13 @@ def verify_recovery_trial(env, row, action):
 def verify_deployment_sources(root,p):
     root=root.resolve(strict=True)
     env=p.get("automation",{}).get("environment") or {}
+    for row in p.get("automation",{}).get("transfers",{}).get("rounds",[]):
+        for opt in row["options"]:
+            for ref in opt["refs"]:
+                target=(root/ref["path"]).resolve(strict=True)
+                check(target.is_relative_to(root) and sha(target.read_bytes())==ref["sha256"] and
+                    numbered(target.read_text(encoding="utf-8-sig",errors="replace").splitlines(),ref["line"])==ref["quote"],
+                    "跨角色验收原文位置或内容不符")
     for row in p.get("automation",{}).get("visibility",{}).get("rounds",[]):
         for ref in row["option"]["refs"]:
             target=(root/ref["path"]).resolve(strict=True)
@@ -4255,10 +4363,535 @@ def verify_visibility(s,p):
         verify_public_view_ledger(result,case["contract"],s["digest"])
 
 
+def continuation_catalog(root, contract, paths):
+    """Offline verifier works without the application, its dependencies or a model."""
+    names = set()
+    details = {}
+    prefix = contract["path"].strip("/")
+    types = r"[A-Za-z_]\w*\.[A-Za-z_]\w*"
+    denied = re.compile(
+        r"(?i)(?:auth|credential|secret|password|token|permission|member|identity|invite|role|account|webhook|attachment|mail|notification|publish|checkout|payment|billing|purchase|transfer|deploy|import|export|upload|external|callback|delete|reset|admin|integration|config|access|backup|command|script|session|plugin|worker|automation|system|service|device|monitor|assign|approve|grant|workflow|sync|notify|send|invoice|dispatch|execute|subscribe|withdraw|refund|shipment|charge|remote|cache|filesystem|url|websocket|(?:^|[._/-])(?:users?|groups?|teams?|staff|login)(?:[._/-]|$))"
+    )
+    for op in root["operations"]:
+        key = op["collection"]
+        check(
+            set(op)
+            == {"collection", "detail", "parents", "entity", "markers", "references"}
+            and key not in names
+            and key in paths
+            and op["detail"] in paths
+            and re.fullmatch(
+                re.escape(prefix) + r"(?:/<int:[a-zA-Z_]\w*>/[a-zA-Z][\w-]*)+/?", key
+            )
+            and re.fullmatch(re.escape(key.rstrip("/")) + r"/<int:\w+>/?", op["detail"])
+            and not denied.search("/" + re.sub(r"<int:\w+>", "1", key))
+            and not denied.search(op["entity"])
+            and re.fullmatch(types, op["entity"]),
+            "子对象目录不属于已验证范围",
+        )
+        parts = key.strip("/").split("/")
+        parents = []
+        for i, part in enumerate(parts):
+            if part.startswith("<int:"):
+                path = "/".join(parts[:i])
+                if path == prefix:
+                    check(
+                        path + "/" + part in {p.rstrip("/") for p in paths},
+                        "缺少根对象声明",
+                    )
+                else:
+                    check(path + "/" + part in details, "未证明嵌套关系")
+                    parents.append(details[path + "/" + part])
+        fields = op["references"]
+        check(
+            op["parents"] == parents
+            and len(set(op["markers"])) == len(op["markers"])
+            and (op["markers"] or len(set(fields.values())) >= 2)
+            and not set(fields).intersection(op["markers"])
+            and len(set(fields.values())) == len(fields)
+            and all(
+                re.fullmatch(
+                    "(?i)name|title|label|subject|description|note|body|code|slug|summary|text|caption|content|guideline",
+                    k,
+                )
+                for k in op["markers"]
+            )
+            and all(
+                re.fullmatch(r"[A-Za-z][a-zA-Z0-9_]*", k)
+                and re.fullmatch(types, v)
+                and v != op["entity"]
+                and not denied.search(v)
+                and not denied.search(k)
+                for k, v in fields.items()
+            ),
+            "子对象字段或父级不一致",
+        )
+        names.add(key)
+        details[op["detail"].rstrip("/")] = key
+    check(bool(names), "子对象能力为空")
+
+
+def scenario_menu(root, history):
+    active = {}
+    controls = {}
+    used = set()
+    for row in history:
+        if "operation" not in row:
+            continue
+        op = row["operation"]
+        k, sample = op["collection"], op["sample"]
+        used.add((k, sample, row["selection"]["actor"]))
+        if row["readback"]:
+            (active if sample == "target" else controls)[k] = row
+        if any(
+            e["method"] == "POST"
+            and e.get("status") not in (400, 401, 403, 404, 405, 422)
+            for e in row["events"]
+        ):
+            used.update((k, sample, z) for z in ("creator", "participant"))
+    available = []
+    for op in root["operations"]:
+        k = op["collection"]
+        refs = {}
+        for field, typ in op["references"].items():
+            options = [p for p, r in active.items() if r["operation"]["entity"] == typ]
+            if len(options) == 1:
+                refs[field] = options[0]
+        if len(refs) != len(op["references"]) or not set(op["parents"]) <= set(active):
+            continue
+        parent = op["parents"][-1] if op["parents"] else None
+        comparator = parent if parent in controls else None
+        for sample in ("target", "control"):
+            dependencies = [active[q] for q in list(refs.values()) + op["parents"]]
+            if sample == "control":
+                if (
+                    k not in active
+                    or not op["markers"]
+                    or not any(
+                        o["parents"] and o["parents"][-1] == k
+                        for o in root["operations"]
+                    )
+                    or any(
+                        k in t["operation"]["parents"] and t.get("readback")
+                        for t in history
+                        if "operation" in t
+                    )
+                ):
+                    continue
+                dependencies.append(active[k])
+            if comparator:
+                dependencies.append(controls[comparator])
+            actors = [
+                a
+                for a in ("creator", "participant")
+                if (k, sample, a) not in used
+                and all(a in r["readers"] for r in dependencies)
+            ]
+            if actors:
+                available.append(
+                    dict(
+                        **op,
+                        actors=actors,
+                        bind=refs,
+                        sample=sample,
+                        comparator=comparator,
+                    )
+                )
+    return active, controls, available
+
+
+def scenario_transaction(c, root_id, actors, active, controls, r, seen_markers):
+    op = r["operation"]
+    writer = r["selection"]["actor"]
+    peer = "creator" if writer == "participant" else "participant"
+    who = dict(creator=c["writer"], participant=c["reader"])
+    a, b, g = who[writer], who[peer], c["control"]
+    marker = r["marker"]
+    check(
+        re.fullmatch("qa[0-9a-f]{16}", marker)
+        and marker not in seen_markers
+        and g == r["control"],
+        "复用临时标记或更换观察身份",
+    )
+    seen_markers.add(marker)
+
+    def render(template, values):
+        check(
+            all(positive_id(v) for v in values)
+            and len(re.findall(r"<int:\w+>", template)) == len(values),
+            "对象未绑定",
+        )
+        it = iter(values)
+        return "/" + re.sub(r"<int:\w+>", lambda _: str(next(it)), template)
+
+    ids = [root_id] + [active[k]["object_id"] for k in op["parents"]]
+    path = render(op["collection"], ids)
+    body = {k: marker for k in op["markers"]}
+    body.update({k: active[v]["object_id"] for k, v in op["bind"].items()})
+    check(
+        path == r["path"] and r["form_sha256"] == digest(body),
+        "子对象输入或提交范围被替换",
+    )
+    comparator = None
+    pattern = [("before", a, path)]
+    if op["comparator"]:
+        target = controls[op["comparator"]]["object_id"]
+        comparator = render(op["collection"], ids[:-1] + [target])
+        check(comparator != path, "对照与目标对象相同")
+        pattern.append(("sibling_before", a, comparator))
+    check(r.get("comparison") == comparator, "对照范围与已创建对象不一致")
+    pattern.append(("create", a, path))
+    oid = r.get("object_id")
+    if oid is not None:
+        detail = render(op["detail"], ids + [oid])
+        pattern.extend([("writer_read", a, detail), ("peer_read", b, detail)])
+        if g != "anonymous":
+            pattern.extend(
+                [
+                    ("guest_session", "anonymous", c["path"]),
+                    ("control_session", g, c["path"]),
+                ]
+            )
+        pattern.append(("control_read", g, detail))
+        if comparator:
+            pattern.append(("sibling_after", a, comparator))
+        pattern.extend(
+            [
+                ("writer_repeat", a, detail),
+                ("peer_repeat", b, detail),
+                ("control_repeat", g, detail),
+            ]
+        )
+        if comparator:
+            pattern.append(("sibling_repeat", a, comparator))
+        if g != "anonymous":
+            pattern.append(("control_session_repeat", g, c["path"]))
+    data = {}
+    events = r["events"]
+    check(
+        r["chain"] == digest(events) and len(events) <= len(pattern),
+        "业务回执数目或摘要异常",
+    )
+    for i, event in enumerate(events):
+        phase, actor, url = pattern[i]
+        writing = phase == "create"
+        check(
+            (event["phase"], event["actor"], event["path"]) == (phase, actor, url)
+            and event["method"] == ("POST" if writing else "GET")
+            and event["subject"]
+            == (None if actor == "anonymous" else actors[actor]["subject"])
+            and event["input_sha256"] == digest(body if writing else None)
+            and event["prior"] == digest(events[:i])
+            and type(event["duration_ms"]) is int
+            and event["duration_ms"] >= 0,
+            "子对象步骤、身份或回执链无效",
+        )
+        if writing:
+            before = data["before"]
+            check(
+                before["status"] == 200
+                and before["hits"] == 0
+                and not before["marker_in_body"]
+                and (
+                    op["sample"] != "control"
+                    or active[op["collection"]]["object_id"] in before["ids"]
+                )
+                and (
+                    not comparator
+                    or data["sibling_before"]["hits"] == 0
+                    and not data["sibling_before"]["marker_in_body"]
+                    and data["sibling_before"]["status"] == 200
+                ),
+                "创建前没有完整基线",
+            )
+        if event["state"] != "observed":
+            check(
+                i == len(events) - 1
+                and event["state"] == ("unknown" if writing else "blocked")
+                and event.get("error"),
+                "中断后仍派发后续操作",
+            )
+            continue
+        data[phase] = event
+        check(
+            type(event["status"]) is int
+            and 100 <= event["status"] <= 599
+            and type(event["size"]) is int
+            and event["size"] >= 0
+            and type(event["marker_in_body"]) is bool
+            and re.fullmatch("[0-9a-f]{64}", event["response_sha256"]),
+            "真实响应信息不完整",
+        )
+        if phase == "before" or phase.startswith("sibling_"):
+            if event["status"] == 200:
+                check_collection(event)
+                check(
+                    event["count"] == len(set(event["ids"])) == len(event["ids"])
+                    and all(positive_id(x) for x in event["ids"])
+                    and type(event["hits"]) is int
+                    and 0 <= event["hits"] <= event["count"],
+                    "集合基线不完整",
+                )
+        elif "session" not in phase:
+            check(
+                type(event["matched"]) is bool
+                and (event["object_id"] is None or positive_id(event["object_id"]))
+                and event["fields_sha256"]
+                == (digest(body) if event["matched"] else None)
+                and (
+                    not event["matched"] or not op["markers"] or event["marker_in_body"]
+                ),
+                "未验证同一实体或字段",
+            )
+    created = data.get("create", {})
+    bound = (
+        created.get("status") in (200, 201)
+        and positive_id(created.get("object_id"))
+        and created["object_id"] not in data["before"]["ids"]
+        and created["matched"]
+    )
+    check(
+        (oid is not None) == bound and (not bound or created["object_id"] == oid),
+        "子对象标识不是本次创建的",
+    )
+
+    def twice(prefix):
+        return all(
+            data.get(k, {}).get("status") == 200
+            and data[k]["matched"]
+            and data[k]["object_id"] == oid
+            for k in [prefix + "_read", prefix + "_repeat"]
+        )
+
+    read = bool(bound and twice("writer"))
+    shared = read and twice("peer")
+    refused = read and all(
+        data.get(k, {}).get("status") in (401, 403)
+        and not data[k]["marker_in_body"]
+        and not data[k]["matched"]
+        for k in ("control_read", "control_repeat")
+    )
+    contrast = refused and (
+        g == "anonymous"
+        or (
+            data.get("guest_session", {}).get("status") in (401, 403)
+            and data.get("control_session", {}).get("status") == 200
+            and data.get("control_session_repeat", {}).get("status") == 200
+        )
+    )
+    paired = "not_prepared"
+    if comparator:
+        rows = [
+            data.get(k, {})
+            for k in ("sibling_before", "sibling_after", "sibling_repeat")
+        ]
+        paired = "incomplete"
+        if read and all(e.get("status") == 200 and e.get("scope") for e in rows):
+            paired = (
+                "unchanged_ids"
+                if all(
+                    sorted(e["ids"]) == sorted(rows[0]["ids"])
+                    and oid not in e["ids"]
+                    and not e["hits"]
+                    and not e["marker_in_body"]
+                    for e in rows
+                )
+                else "difference"
+            )
+    check(
+        r["readback"] is read
+        and r["cross_role"] is shared
+        and r["contrast"] is contrast
+        and r["readers"] == ([writer, peer] if shared else [writer] if read else [])
+        and r["paired"] == paired
+        and r["state"] == ("observed" if read else "unverified")
+        and (len(pattern) == len(events) or r.get("error")),
+        "子对象读回、角色对照或未操作对象结论不一致",
+    )
+
+
+def verify_continuation(s, p):
+    a = p.get("automation", {})
+    plan = a.get("continuation")
+    j = s.get("scenario_execution")
+    if not plan:
+        check(j is None, "未授权的连续业务操作")
+        return
+    check(
+        plan["protocol"] == "dependent-creation/2"
+        and plan["effect"] == "disposable_create_read"
+        and plan["cleanup"] == "dispose-job"
+        and plan["roots"],
+        "不支持的操作授权",
+    )
+    if j is None:
+        check(
+            s.get("status") in ("blocked", "failed", "interrupted")
+            and not any(
+                x["state"] in ("verified", "observed")
+                for x in s.get("transfer_results", [])
+            ),
+            "连续业务操作日志缺失",
+        )
+        return
+    check(
+        plan["protocol"] == j["protocol"]
+        and s["digest"] == j["parent"] == digest(p)
+        and j["chain"] == digest(j["flows"])
+        and s["approval"]["approved"]
+        and s["approval"]["digest"] == j["parent"]
+        and [v["contract"] for v in j["flows"]]
+        == [v["contract"] for v in plan["roots"]]
+        and len({v["contract"] for v in plan["roots"]}) == len(plan["roots"]),
+        "连续业务操作签认范围变更",
+    )
+    actors = a["transfers"]["actors"]
+    contracts = {digest(c["contract"]): c["contract"] for c in a["transfers"]["cases"]}
+    parents = {r["contract"]: r for r in s["transfer_results"]}
+    d = a["discovery"]
+    goals = {v["id"]: v for v in d["blueprints"]}
+    materials = {
+        x["id"]: x["text"]
+        for x in d["obligations"]
+        if x["origin"] != "withheld" and not x.get("conflict")
+    }
+    seen_markers = {r["marker"] for r in parents.values()}
+    calls = j["usage"].get("calls", [])
+    n = 0
+    for root, flow in zip(plan["roots"], j["flows"]):
+        c = contracts[root["contract"]]
+        continuation_catalog(root, c, set(a["environment"]["state"]["paths"]))
+        parent = parents.get(root["contract"])
+        if not parent or parent["state"] not in ("verified", "observed"):
+            check(
+                flow["state"] == "unavailable" and not flow["rounds"],
+                "继承了未确认的父对象",
+            )
+            continue
+        check(
+            flow["parent_id"] == parent["object_id"]
+            and flow["parent_chain"] == parent["chain"],
+            "继承对象与跨角色回执不同",
+        )
+        past = []
+        feedback = []
+        excluded = set()
+        for r in flow["rounds"]:
+            n += 1
+            check(
+                r["call"] == n
+                and r["depends_on"] == digest(past)
+                and not excluded.intersection(r["goals"])
+                and r["goals"]
+                and len(r["goals"]) == len(set(r["goals"])),
+                "继续决策重复或前置记录被替换",
+            )
+            call = numbered(calls, n)
+            tokens = []
+            for g in r["goals"]:
+                x = goals[g]
+                y = x["flow"]
+                check(
+                    x["refs"] and set(x["refs"]) <= set(materials), "子任务没有独立原文"
+                )
+                tokens.append(
+                    dict(
+                        id=g,
+                        refs=x["refs"],
+                        title=y["title"],
+                        expected=y["expected"],
+                        roles=y["roles"],
+                        needs=y["preconditions"],
+                        counterexample=y["counterexample"],
+                    )
+                )
+            active, controls, menu = scenario_menu(root, past)
+            req = dict(
+                instruction=j["instruction"],
+                goals=tokens,
+                passages={k: materials[k] for x in tokens for k in x["refs"]},
+                parent=dict(
+                    collection=c["path"],
+                    form=c["form"],
+                    membership=(c.get("role") or {}).get("name"),
+                ),
+                capabilities=root["operations"],
+                options=menu,
+                observations=feedback,
+            )
+            leaf = call.get("underlying_call") or {}
+            check(
+                menu
+                and call["task"] == "continue_business"
+                and r["input_digest"] == digest(req) == call["input_digest"]
+                and (not leaf or leaf["input_digest"] == r["input_digest"]),
+                "模型收到的依据、操作范围或实际反馈不一致",
+            )
+            if "selection" in r:
+                v = r["selection"]
+                model_choice(calls, j["receipts"], "continue_business", n, v)
+            else:
+                v = {}
+            if r["state"] in ("stopped", "unavailable"):
+                check(
+                    not r["events"]
+                    and "operation" not in r
+                    and (
+                        r.get("error")
+                        and r["state"] == "unavailable"
+                        or r["state"] == "stopped"
+                        and v["goal"] == v["operation"] == 0
+                        and v["actor"] == "stop"
+                    ),
+                    "停止或失效后仍继续执行",
+                )
+                excluded.update(r["goals"])
+            else:
+                o = numbered(menu, v["operation"])
+                check(
+                    r["operation"] == o
+                    and v["actor"] in o["actors"]
+                    and numbered(tokens, v["goal"])["id"] == r["goal"],
+                    "模型选择没有绑定到对应目标",
+                )
+                scenario_transaction(
+                    c, flow["parent_id"], actors, active, controls, r, seen_markers
+                )
+                feedback.append(
+                    dict(
+                        goal=r["goal"],
+                        action=o["collection"],
+                        sample=o["sample"],
+                        paired=r["paired"],
+                        actor=v["actor"],
+                        statuses={e["phase"]: e.get("status") for e in r["events"]},
+                        readback=r["readback"],
+                        cross_role=r["cross_role"],
+                        contrast=r["contrast"],
+                        failure=r.get("error"),
+                    )
+                )
+            past.append(r)
+        check(
+            flow["state"]
+            == ("observed" if any(v.get("readback") for v in past) else "unverified"),
+            "连续操作结果并非实际读回",
+        )
+    check(
+        n == len(calls)
+        and sum(
+            bool((t.get("underlying_call") or {}).get("call_record")) for t in calls
+        )
+        == len(j["receipts"]),
+        "连续决策回执未对齐",
+    )
+
+
 def verify_inventory(s, p):
     verify_visibility(s,p)
     verify_delivery(p.get("automation",{}).get("environment") or {})
     verify_transfers(s,p)
+    verify_continuation(s,p)
     verify_publication(s,p)
     verify_lookup(s,p)
     verify_recovery(s,p)
@@ -4629,6 +5262,7 @@ def verify_native_only(s, p, f):
                 not report.get("complete")
                 or all(
                     type(t.get("exit_code")) is int and t["exit_code"] == 0
+                    and (t.get("record") or {}).get("observed_directory",True) is True
                     for t in report["preparation"]
                 ),
                 "前置准备失败不能计入完整结果",
@@ -5208,6 +5842,10 @@ def review(path, source=None):
         references.extend({"basis":item["refs"]} for item in row["options"])
     for index,item in enumerate(s.get("transfer_results",[]),1):
         scoped_observations["transfer_"+str(index)]=item["state"]
+    for ix,flow in enumerate((s.get("scenario_execution") or {}).get("flows",[]),1):
+        for n,step in enumerate(flow["rounds"],1):
+            if "operation" in step:
+                scoped_observations[f"continuation_{ix}_{n}"]=step["state"]
     for key in ("publication", "command","lookup"):
         option = (p.get("automation") or {}).get(key)
         if option and option.get("contract"):

@@ -18,6 +18,7 @@ import time
 import tomllib
 
 from .schema import digest
+from .codex_quota import circuit
 
 MODEL = "gpt-6.2-sol"
 PROVIDER = "codex_sol"
@@ -172,6 +173,7 @@ class Exchange:
             obj["id"] = self.number
         raw = json.dumps(obj, ensure_ascii=False, allow_nan=False).encode() + b"\n"
         if method == "turn/start":
+            circuit.admit(self.entry, TransportError)
             # Once bytes may have left the process, a lost acknowledgement is unknown.
             self.entry.update(request_sent=True, outcome="unknown")
         self.proc.stdin.write(raw)
@@ -343,6 +345,17 @@ class Exchange:
         if method == "turn/completed":
             status = p["turn"]["status"]
             self.entry["turn_status"] = status
+            issue = p["turn"].get("error")
+            reason = issue.get("codexErrorInfo") if isinstance(issue, dict) else None
+            if status == "failed" and (
+                reason == "usageLimitExceeded"
+                or (
+                    not reason
+                    and self.entry.get("provider_error") == "usageLimitExceeded"
+                )
+            ):
+                self.entry["provider_error"] = "usageLimitExceeded"
+                circuit.reject()
             if status in ("completed", "failed", "interrupted"):
                 self.entry["outcome"] = "rejected"
                 self.entry["terminal_source"] = "turn/completed"
@@ -371,6 +384,7 @@ class Exchange:
             (account.get("account") or {}).get("type") == "chatgpt",
             "请先在本机登录 Codex",
         )
+        await circuit.check(self.entry, self.rpc, TransportError)
         # Avoid exposing the host user's skill catalogue to repository prompts.
         listed = await self.rpc("skills/list", dict(cwds=[folder]))
         disabled = [
@@ -457,6 +471,7 @@ async def generate(instructions, task, data, schema, entry):
             "APPDATA",
         }
     }
+    circuit.admit(entry, TransportError)
     # The transport may recreate a lost handshake; never restart a dispatched turn.
     async with asyncio.timeout(245):
         for attempt in range(3):

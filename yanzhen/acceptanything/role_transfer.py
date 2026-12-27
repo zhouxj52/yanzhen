@@ -110,7 +110,11 @@ def membership(fields):
         and len(fields) == 1
         and set(fields[0].get("fields", {})) == {"user", "role"}
         and all(
-            v == {"kind": "PrimaryKeyRelatedField", "required": True}
+            v.get("kind") == "PrimaryKeyRelatedField"
+            and v.get("required") is True
+            and set(v) <= {"kind", "required", "relation"}
+            and ("relation" not in v or isinstance(v["relation"], str)
+                 and re.fullmatch(r"[a-zA-Z_]\w*\.[a-zA-Z_]\w*", v["relation"]))
             for v in fields[0]["fields"].values()
         )
     )
