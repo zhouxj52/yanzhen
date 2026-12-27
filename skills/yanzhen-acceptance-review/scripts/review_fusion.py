@@ -2668,6 +2668,9 @@ def prior_business(s, p):
         expected.append(dict(collection=c["path"],writer=c["writer"],reader=c["reader"],
             control=c["control"],membership=(c.get("role")or{}).get("name"),actions=steps,
             **({"root":root_indices[r["contract"]]} if witness else {})))
+    if trial := s.get("broadcast_result"):
+        expected.append(dict(channel="rtmp",viewer="anonymous",goal=trial["basis"],
+            steps=[e["step"] for e in trial["events"]],state=trial["verdict"],scope="single_viewer_ordered_frames"))
     return expected
 
 
@@ -5821,11 +5824,191 @@ def verify_continuation(s, p):
     )
 
 
+def stream_vector(seq):
+    values = {"r":"ff0000","g":"00ff00","b":"0000ff","y":"ffff00"}
+    check(type(seq) is str and sorted(seq)==sorted(values), "双段信号须各含四块标记")
+    return ",".join(
+        f"drawbox=x={320*(i%2)}:y={180*(i//2)}:w=320:h=180:color=0x{values[letter]}:t=fill"
+        for i,letter in enumerate(seq))
+
+
+def stream_digest(colors):
+    first,second=map(stream_vector,colors)
+    return digest(["-hide_banner","-loglevel","error","-nostdin","-re",
+        "-f","lavfi","-i","color=c=black:s=640x360:r=24:d=32,"+first,
+        "-f","lavfi","-i","color=c=black:s=640x360:r=24:d=48,"+second,
+        "-f","lavfi","-i","anullsrc=channel_layout=stereo:sample_rate=48000",
+        "-filter_complex","[0:v][1:v]concat=n=2:v=1:a=0[v]","-map","[v]","-map","2:a",
+        "-c:v","libx264","-threads","1","-pix_fmt","yuv420p","-preset","ultrafast",
+        "-g","48","-c:a","aac","-t","80","-f","flv"])
+
+
+def verify_broadcast(s,p):
+    a=p.get("automation") or {}
+    proposed=a.get("broadcast")
+    r=s.get("broadcast_result")
+    calls=s.get("model",{}).get("calls",[])
+    indices=[i+1 for i,c in enumerate(calls) if c["task"]=="broadcast_journey"]
+    if not proposed:
+        check(not indices and r is None,"直播操作或调用未经绑定")
+        return
+    check(indices==[proposed["call"]] and type(proposed["call"]) is int,"缺少直播用例设计请求")
+    call=calls[indices[0]-1]
+    leaf=call.get("underlying_call") or {}
+    options=proposed["options"]
+    body=dict(options={str(i+1):v for i,v in enumerate(options)},instruction=proposed["instruction"])
+    check(options and digest(body)==proposed["input_digest"]==call["input_digest"]
+          and (not leaf or leaf["input_digest"]==call["input_digest"]), "直播业务设计现场已变化")
+    receipts=s.get("design_review",[])
+    d=a["discovery"]
+    for item in options:
+        refs = [x for x in d.get("obligations",[]) if x["id"]==item["ref"]]
+        check(len(refs)==1 and item["basis"],"缺少独立直播依据")
+        bound=set()
+        for supporting in item["basis"]:
+            point=(supporting["path"],supporting["line"],supporting["end"])
+            check(point not in bound and supporting.get("origin") is None and
+                  supporting["path"] in d["documents"] and type(point[1]) is type(point[2]) is int
+                  and 0<point[1]<=point[2] and re.fullmatch("[a-f0-9]{64}",supporting["sha256"])
+                  and supporting["quote"].strip(),"直播依据来源未登记或重复")
+            bound.add(point)
+        for extra in item["basis"][1:]:
+            check(re.fullmatch(r"(?i)(?:(?:docs?|guide|manual|help|user[-_]guide|product)/)?"
+                               r"(?:readme|user[-_]guide|manual|product[-_]definition|usage|features|overview|getting[-_]started|index|streaming|playback)\.(?:mdx?|rst|txt)",extra["path"])
+                  and extra["line"]==extra["end"]
+                  and re.search(r"(?i)\b(?:player|playback|watch)\b|播放|观看",extra["quote"])
+                  and not re.search(r"(?i)https?://|[<>{}]|(?:not|no) (?:player|playback|watch)|不支持|不能|TODO",extra["quote"]),
+                  "未找到独立的观看业务说明")
+        x,ref=refs[0],item["basis"][0]
+        suite=p["project"]["local_suites"][item["runner"]]
+        check(x["origin"]=="semantic" and not x.get("conflict") and
+              re.search(r"(?i)\brtmps?\b|RTMP推流",x["text"])
+              and re.search(r"(?i)\bbroadcast\w*\b|\bstream\w*\b|直播|推流",x["text"])
+              and not re.search(r"(?i)\b(?:unsupported|deprecated|disabled|not (?:yet )?support\w*|not compatible|doesn.t support)\b|不支持|已弃用",ref["quote"])
+              and ref.get("origin") is None and x["text"] in ref["quote"]
+              and ref["path"]==x["path"] and ref["line"]==x["line"]
+              and ref["end"]==x["line"]+x["text"].count("\n")
+              and re.fullmatch("[a-f0-9]{64}",ref["sha256"])
+              and item["drafts"]==[b["id"]for b in d.get("blueprints",[]) if x["id"]in b["refs"]]
+              and item["snapshot"]==p["project"]["source_sha256"]==suite["snapshot"]
+              and item["input"]==suite["media"]["transport"]=="rtmp"
+              and item["site"]=="/" and item["viewer"]=="anonymous"
+              and item["binding"]==digest(suite),"直播业务依据、用例或输入不符")
+    answer=proposed.get("selection")
+    if not answer:
+        check(proposed["state"]=="unavailable" and "contract" not in proposed and not r,
+              "模型未确认直播操作却执行或给出结论")
+        unavailable_deployment(call, proposed, receipts)
+        return
+    model_choice(calls,receipts,"broadcast_journey",indices[0],answer)
+    check(answer["viewer"]=="anonymous" and type(answer["choice"]) is int and
+          all(re.search(r"[\u3400-\u9fff]",answer[k]) for k in ("title","expectation","counterexample")),
+          "缺少直播观测目标或反例")
+    if not answer["choice"]:
+        check(proposed["state"]=="declined" and "contract" not in proposed and r is None,
+              "模型拒绝后出现未授权直播试验")
+        return
+    chosen=numbered(options,answer["choice"])
+    contract=proposed["contract"]
+    colors=contract["challenge"]
+    fmt=dict(width=640,height=360,fps=24,first_s=32,second_s=48)
+    check(proposed["state"]=="bound" and type(contract["version"]) is int and contract==dict(
+        version=1,goal=digest(chosen),selection=digest(answer),binding=chosen["binding"],
+        steps=["offline","publish","playback","change","stop","offline_again"],challenge=colors,
+        format=fmt,viewer="anonymous",mandate="single_viewer_ordered_frames",basis=chosen["ref"])
+        and all(type(n) is int for n in contract["format"].values()) and len(colors)==2
+        and all(x!=y for x,y in zip(*colors)), "冻结的直播用例或反例与设计不符")
+    expected=stream_digest(colors)
+    if not r:
+        check(any(b["source"]=="broadcast" for b in s["gaps"]),"直播用例缺少执行及中断说明")
+        return
+    ordered=["offline","publish","online","viewer","playback","change","viewer_summary","stop","offline_again"]
+    events=r["events"]
+    sequence=[e["step"] for e in events]
+    items={e["step"]:e["data"] for e in events}
+    check(r["parent"]==s["digest"] and r["contract"]==digest(contract)
+        and r["basis"]==chosen["ref"] and r["call"]==proposed["call"]
+        and r["input_digest"]==proposed["input_digest"] and r["chain"]==digest(events)
+        and sorted(items,key=ordered.index)==sequence and len(items)==len(events)
+        and all(type(e["ms"]) is int and e["ms"]>=0 for e in events)
+        and [e["ms"]for e in events]==sorted(e["ms"]for e in events),"直播时序记录不符")
+    success=r["verdict"]=="verified"
+    if success:
+        check(r["state"]=="observed" and "error" not in r and sequence==ordered,"直播用例缺少必要观测")
+    else:
+        # Optional viewer summary and best-effort cleanup are valid after an interruption.
+        prefix=[v for v in sequence if v not in ("viewer_summary","stop","offline_again")]
+        check(r["state"]=="blocked" and r["verdict"]=="inconclusive" and r.get("error")
+              and prefix==ordered[:len(prefix)]
+              and ("stop" not in items or "publish" in items)
+              and ("offline_again" not in items or "stop" in items)
+              and ("viewer_summary" not in items or "viewer" in items)
+              and any(b["source"]=="broadcast" for b in s["gaps"]),"直播中断处理与保留动作不符")
+    suite=p["project"]["local_suites"][chosen["runner"]]
+    for step in ("offline","online","offline_again"):
+        if step not in items:continue
+        v=items[step]
+        check(v["probe"]==suite["probe"] and v["online"] is (step=="online")
+              and re.fullmatch("[0-9a-f]{64}",v["response"]),"直播的开始或停止状态无法核对")
+    if "offline" in items:
+        host=items["offline"]["service"]
+        check(any(x["container"]==host and x["image"]==suite["image"] and x.get("port")==suite["port"]
+                  and x["name"]==a["environment"]["ready"]["application"]
+                  for x in a["environment"]["services"]), "观测没有指向已核验服务")
+    if "publish" in items:
+        process=items["publish"]
+        check(process["service"]==host and process["ident"]!=host and
+              re.fullmatch("[0-9a-f]{64}",process["ident"]) and process["image"]==suite["image"]
+              and process["tool"]=="ffmpeg" and process["command_digest"]==expected
+              and process["isolated"] is process["synthetic"] is True,"播出实例或测试源与计划不符")
+    if "online" in items:
+        check(all(items["online"]["response"]!=items[k]["response"] for k in ("offline","offline_again") if k in items),
+            "在线状态回执没有变化")
+    if "stop" in items:
+        check(items["stop"]["ident"]==process["ident"] and items["stop"]["removed"] is True, "测试输入缺少回收回执")
+    if "viewer" in items:
+        v=items["viewer"]
+        check(v["browser"] and v["role"]=="anonymous" and v["path"]=="/" and v["status"]==200,
+              "没有独立观看端")
+    if "viewer_summary" in items:
+        stats=items["viewer_summary"]
+        check(all(type(stats[k]) is int and stats[k]>=0 for k in ("matched","resources","probes"))
+              and stats["matched"]==sum(x in items for x in ("playback","change"))
+              and stats["probes"]>=stats["matched"]*2 and (not stats["matched"] or stats["resources"]),
+              "观看端观测统计不符")
+    previous=-1
+    previous_ms=-1
+    palette={"r":[255,0,0],"g":[0,255,0],"b":[0,0,255],"y":[255,255,0]}
+    for index,step in enumerate(("playback","change")):
+        if step not in items:continue
+        data=items[step]
+        check(type(data["index"]) is int and data["index"]==index and len(data["frames"])==2,
+              "每段测试图都需要两次可复核观测")
+        for n,frame in enumerate(data["frames"]):
+            check(frame["playing"] is True and all(positive_id(frame[key]) for key in ("width","height"))
+                  and type(frame["time_ms"]) is int and frame["time_ms"]>previous
+                  and (not n or frame["time_ms"]-previous>=450)
+                  and type(frame["elapsed_ms"]) is int and frame["elapsed_ms"]>previous_ms
+                  and re.fullmatch("[0-9a-f]{64}",frame["frame"]) and len(frame["samples"])==16
+                  and re.fullmatch("[0-9a-f]{64}",frame["media"]["resource"])
+                  and frame["media"]["status"] in (200,206), "缺少连续解码、浏览器取样或媒体传输证据")
+            previous,previous_ms=frame["time_ms"],frame["elapsed_ms"]
+            for pixel,rgb in enumerate(frame["samples"]):
+                target=palette[colors[index][2*(pixel//8)+(pixel%4)//2]]
+                check(type(rgb) is list and len(rgb)==3 and
+                      all(type(x) is int and 0<=x<=255 and abs(x-base)<=80 for x,base in zip(rgb,target)),
+                      "播放器色块与计划信号不一致")
+    if success:
+        check(items["playback"]["frames"][-1]["frame"]!=items["change"]["frames"][0]["frame"],
+              "两次信号来自同一截图")
+
+
 def verify_inventory(s, p):
     verify_time_install(p)
     verify_visibility(s,p)
     verify_delivery(p.get("automation",{}).get("environment") or {})
     verify_transfers(s,p)
+    verify_broadcast(s,p)
     verify_continuation(s,p)
     verify_publication(s,p)
     verify_lookup(s,p)
@@ -6729,7 +6912,7 @@ def review_interruption(m, s):
           "中断方案、原审批或阶段记录不一致")
     pending = []
     for key in ("automation", "pilot", "transfer_results", "scenario_execution", "visibility_results",
-                "publication_result", "command_result", "lookup_result", "live_decisions", "adaptive"):
+                "publication_result", "command_result", "lookup_result", "broadcast_result", "live_decisions", "adaptive"):
         stack = [("/" + key, s.get(key))]
         while stack:
             current, item = stack.pop()
@@ -6810,7 +6993,7 @@ def review(path, source=None):
         verify_deployment_sources(source,p)
     scoped_observations = {
         k: r["verdict"]
-        for k in ("command", "publication","lookup")
+        for k in ("command", "publication","lookup","broadcast")
         if (r := s.get(k + "_result"))
     }
     if (s.get("publication_result") or {}).get("article"):
@@ -6827,7 +7010,7 @@ def review(path, source=None):
         for n,step in enumerate(flow["rounds"],1):
             if "operation" in step:
                 scoped_observations[f"continuation_{ix}_{n}"]=step["state"]
-    for key in ("publication", "command","lookup"):
+    for key in ("publication", "command","lookup","broadcast"):
         option = (p.get("automation") or {}).get(key)
         if option and option.get("contract"):
             ref = option["options"][option["selection"]["choice"] - 1]["basis"]

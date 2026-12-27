@@ -713,6 +713,26 @@ function recoveryPanel(s) {
         }).join("")+(!f.rounds?.length?'<p>'+esc(f.error||"未取得可执行动作")+'</p>':"")+'</div>';
     }).join("")+'<p class="muted">操作记录仅说明观测到的状态，不计入通过用例。</p>');
   }
+  const broadcast=s.automation?.broadcast;
+  if (broadcast) {
+    const design=broadcast.selection||{}, contract=broadcast.contract, test=s.broadcast_result;
+    const selected=broadcast.options?.[design.choice-1];
+    const labels={offline:"初始离线",publish:"推送合成信号",online:"状态转为在线",viewer:"独立浏览器",playback:"第一段画面",change:"切换后画面",viewer_summary:"画面复核",stop:"回收信号源",offline_again:"恢复离线"};
+    const state=test?.verdict==="verified"?"两段画面已核实":test?.verdict==="inconclusive"?"证据不足":
+      test?"正在验证":contract?"已设计":design.choice===0?"未选择":"设计未完成";
+    const lines=(test?.events||[]).map(e=>{
+      const ev=e.data||{};
+      const samples=ev.frames?.map(f=>((f.time_ms/1000).toFixed(1)+" 秒 · "+f.samples.length+" 个采样点")).join("，");
+      return '<p>'+esc([labels[e.step]||e.step,samples,ev.role==="anonymous"?"无登录会话":null,
+        ev.matched!=null?ev.matched+"/2 段 · "+ev.resources+" 个媒体响应":null,(e.ms/1000).toFixed(1)+" 秒"].filter(Boolean).join(" · "))+'</p>';
+    });
+    html+=card("直播推流与观看",'<div class="basis"><b>'+esc(design.title||"独立播放验证")+' · '+esc(state)+'</b><p>'+
+      esc(design.expectation||"未取得可复核的用例")+'</p>'+lines.join("")+
+      '<details><summary>依据与反例</summary><p>'+esc(design.counterexample||"未选择")+'</p>'+
+      (selected?.basis||[]).map(ref=>'<p>'+esc(ref.path+" · "+ref.line+"　"+ref.quote)+'</p>').join("")+
+      '</details><p class="muted">仅核对本次信号与浏览器播放。权限、多端兼容和负载需单独验证。</p>'+
+      details("冻结用例与执行记录",{contract,result:test})+'</div>');
+  }
   const lookup=s.automation?.lookup, trial=s.lookup_result;
   if(lookup?.contract){
     const selected=lookup.selection, option=lookup.options[selected.choice-1];

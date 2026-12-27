@@ -524,4 +524,7 @@ def handoff(s, *, witnessed=False):
                     **(dict(step=number,controls=comparison_samples(row)) if witnessed else {}),
                 )
             )
+    if (trial := s.get("broadcast_result")) and trial.get("chain") == digest(trial.get("events")):
+        from .stream_trial import summary
+        summaries.append(summary(trial))
     return summaries

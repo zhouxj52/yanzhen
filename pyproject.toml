@@ -18,13 +18,14 @@ dependencies = [
   "gherkin-official==43.1.2",
   "pydantic==2.14.1",
   "playwright==1.64.0",
+  "pillow==13.0.0",
   "packaging>=24",
   "PyYAML>=6.0",
   "mcp>=1.0,<2",
 ]
 
 [project.optional-dependencies]
-test = ["pytest==9.1.1", "pillow==13.0.0"]
+test = ["pytest==9.1.1"]
 openjiuwen = ["openjiuwen==0.1.19.post2", "filelock==3.32.7"]
 swarm = ["jiuwenswarm==0.2.3"]
 

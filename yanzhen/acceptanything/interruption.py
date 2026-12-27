@@ -42,6 +42,7 @@ def unresolved(state):
         "visibility_results",
         "publication_result",
         "command_result",
+        "broadcast_result",
         "lookup_result",
         "live_decisions",
         "adaptive",
