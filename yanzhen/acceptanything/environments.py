@@ -24,8 +24,9 @@ def django_root(root):
 
 
 def imported_extras(root, tables):
-    """Only project-declared development packages with a matching static import."""
+    """Only explicitly declared fixture providers and statically imported extras."""
     import ast
+    from .python_layout import FIXTURE_PROVIDERS, IMPORT_ALIASES
 
     candidates = {}
     for table in tables:
@@ -39,9 +40,10 @@ def imported_extras(root, tables):
                     continue
                 if not req.url and not req.extras:
                     candidates.setdefault(canonicalize_name(req.name), set()).add(line)
-    if not candidates:
+    if not candidates and not (root / "uv.lock").is_file():
         return []
-    used = set()
+    test_imports = set()
+    used = set(FIXTURE_PROVIDERS)
     for file in root.rglob("*.py"):
         if file.is_symlink() or any(
             p in {"vendor", "node_modules", "examples", "docs", "build", "dist"}
@@ -62,10 +64,18 @@ def imported_extras(root, tables):
             for module in names:
                 top = module.split(".")[0]
                 if not (root / top).exists() and not (root / (top + ".py")).exists():
-                    used.add(canonicalize_name(top))
-    return sorted(
-        next(iter(v)) for k, v in candidates.items() if k in used and len(v) == 1
-    )
+                    key = canonicalize_name(top)
+                    used.add(key)
+                    if (set(file.relative_to(root).parts[:-1]) & {"test", "tests"}
+                            or file.name.startswith("test_") or file.name.endswith("_test.py")
+                            or file.name == "conftest.py"):
+                        test_imports.add(key)
+                    if key in IMPORT_ALIASES and key not in candidates:
+                        used.add(IMPORT_ALIASES[key])
+    # Ambiguity in optional pins must not expand into an unbounded install.
+    from .python_layout import locked_test_imports
+    direct = [next(iter(v)) for k, v in candidates.items() if k in used and len(v) == 1]
+    return sorted(direct + locked_test_imports(root, set(candidates), test_imports))
 
 
 def django_deps(root, *, runtime=False, version=None):

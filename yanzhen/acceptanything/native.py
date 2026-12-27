@@ -16,7 +16,6 @@ from ..verifyagent.source_runner import docker, workspace
 from ..verifyagent.security import Redactor
 from .formats import junit, require, xml_data
 from .remote import checkout
-from .restoration import js_test
 
 
 # Type-level failures, excluding module resolution and toolchain configuration.
@@ -105,6 +104,8 @@ def intake(location, kind, ref, directory, anonymous=False):
         and (Path(f).name.startswith("test_") or f.endswith("_test.py"))
         for f in files
     )
+    from .restoration import js_unit, node_imports
+    explicit_node = node_imports(files)
     node = any(f.endswith((".test.js", ".test.cjs", ".test.mjs")) for f in files)
     runners = {}
     if revision:
@@ -160,7 +161,7 @@ def intake(location, kind, ref, directory, anonymous=False):
             )
         ):
             try:
-                spec = js_test(package["scripts"].get("test"))
+                spec = js_unit(package["scripts"])
             except ValueError:
                 spec = None
             if spec:
@@ -173,8 +174,9 @@ def intake(location, kind, ref, directory, anonymous=False):
     root_test = None
     if "package.json" in files:
         try:
-            root_test = json.loads(files["package.json"]).get("scripts", {}).get("test")
-            declared = js_test(root_test)
+            scripts = json.loads(files["package.json"]).get("scripts", {})
+            root_test = scripts.get("test")
+            declared = js_unit(scripts)
         except (AttributeError, ValueError, TypeError):
             declared = None
         if declared:
@@ -218,6 +220,12 @@ def intake(location, kind, ref, directory, anonymous=False):
         runners["pytest"] = (
             "yanzhen-python-web-runner:1" if source_kind == "sample" else py_image
         )
+    if explicit_node and not result.get("node_suites") and not root_test:
+        covered = [Path(result["workdirs"][k]) for k in result.get("nested_tests", {})]
+        outside = [f for f in explicit_node if not any(Path(f).is_relative_to(d) for d in covered)]
+        if outside:
+            result["node_entries"] = outside
+            node = True
     if node:
         runners["node"] = os.getenv("YZ_NODE_IMAGE", "node:22-alpine")
     result["runners"] = {}
@@ -256,11 +264,10 @@ def fixture_plugins(root, *, snapshot=None):
     try:
         meta = tomllib.loads(manifest.read_text()) if manifest.is_file() else {}
         project = meta.get("project", {})
-        groups = [
-            project.get("dependencies", []),
-            *project.get("optional-dependencies", {}).values(),
-            *meta.get("dependency-groups", {}).values(),
-        ]
+        from .python_layout import FIXTURE_PROVIDERS
+        groups = [project.get("dependencies", [])]
+        for table in (project.get("optional-dependencies",{}),meta.get("dependency-groups",{})):
+            groups.extend(table.get(group,[]) for group in ("test","tests","testing","e2e","dev","development"))
         requested = {
             m[1].lower().replace("_", "-")
             for group in groups
@@ -282,15 +289,7 @@ def fixture_plugins(root, *, snapshot=None):
             )
         except (OSError, ValueError):
             pass
-    providers = {
-        "pytest-env": "pytest_env.plugin",
-        "pytest-mock": "pytest_mock",
-        "pytest-httpx": "pytest_httpx",
-        "pytest-asyncio": "pytest_asyncio.plugin",
-        "time-machine": "time_machine",
-        "faker": "faker.contrib.pytest.plugin",
-    }
-    return [p for name, p in providers.items() if name in requested]
+    return [p for name, p in FIXTURE_PROVIDERS.items() if name in requested]
 
 
 def django_pytest(source, subdir, default):
@@ -387,13 +386,16 @@ def build_issue(raw, code, resources):
     return diagnostic(raw)
 
 
-def execute(project, runner, external=(), assets=None):
+def execute(project, runner, external=(), assets=None, wheel_material=None):
     image = project["runners"][runner]
     task = runner
     nested = project.get("nested_tests", {}).get(task)
     if nested:
         runner = nested["tool"]
         project = {**project, "js_arguments": nested["args"]}
+    module = project.get("go_modules", {}).get(task)
+    if module is not None:
+        runner = "go-test"
     node_suite = project.get("node_suites", {}).get(runner)
     php = runner.startswith("phpunit-")
     django = runner == "django-test"
@@ -417,17 +419,27 @@ def execute(project, runner, external=(), assets=None):
         ):
             (source / name).chmod(0o755)
         source.chmod(0o755)
+        mixed = runner == "wheel" and bool(project.get("wheel_toolchain"))
+        metadata_step = None
+        if django and wheel_material:
+            from .python_node import materialize
+            metadata_step = materialize(source, project, wheel_material)
         catalogs = []
         if runner in {"wheel", "pytest", "django-test"}:
             from .restoration import compile_catalogs
 
             try:
-                compile_catalogs(source, catalogs,
-                                 django_app=source/project.get("workdirs", {}).get(task, ".") if django else None)
+                application = None
+                if django or project.get("django_settings"):
+                    application = source / project.get("workdirs", {}).get("django-test", ".")
+                compile_catalogs(source, catalogs, django_app=application)
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 catalogs.append(dict(stack="gettext", status="blocked"))
         static = []
         embedded = None
+        if module is not None:
+            from .module_suites import verify
+            verify(source, task, module, project["workdirs"][task], image)
         if runner == "go-test" and assets:
             from .assets import restore_embed
             embedded = restore_embed(*assets, source)
@@ -494,13 +506,13 @@ def execute(project, runner, external=(), assets=None):
             or isinstance(node_suite, dict)
             or bool(nested and nested.get("workspace"))
             or runner.startswith("npm-build"),
-            large_build=angular or distributed or bool(mount or delivery) or parallel_bundle or local_modules,
+            large_build=mixed or angular or distributed or bool(mount or delivery) or parallel_bundle or local_modules,
             watch_build=runner.startswith("npm-build"),
             **({"build_cache": mount} if mount else {}),
             node_compile=runner.startswith("npm-build")
             or nested is not None
             or node_suite is not None,
-            compile_tools=node_suite is not None
+            compile_tools=mixed or node_suite is not None
             or runner.startswith("npm-build")
             or php
             or django
@@ -511,7 +523,11 @@ def execute(project, runner, external=(), assets=None):
             if runner == "pytest"
             else None,
         ) as container:
-            base = "/tmp/project" if subdir == "." else "/tmp/project/" + subdir
+            cwd = subdir
+            if django and not direct:
+                from .python_layout import django_test_root
+                cwd = django_test_root(source, source / subdir).relative_to(source).as_posix()
+            base = "/tmp/project" if cwd == "." else "/tmp/project/" + cwd
             common = (
                 "exec",
                 "-e",
@@ -592,12 +608,18 @@ def execute(project, runner, external=(), assets=None):
             if flags:
                 common=("exec","-e",flags["variable"]+"="+flags["value"],*common[1:])
             if runner == "go-test":
+                if trial:
+                    common = ("exec", *trial["client"], *common[1:])
                 common = ("exec", "-e", "GOMEMLIMIT=1400MiB", *common[1:])
                 command = ["go", "test", "-p=1", "-json", "-mod=readonly", "./..."]
                 from .native_progress import go_execute
                 result = go_execute(container, common, command, image)
                 if embedded:
                     result["embedded"] = embedded
+                if module is not None:
+                    result.update(module=module, workdir=subdir)
+                if trial:
+                    result.update(preparation=[dict(command=["local","service"],exit_code=0,record=trial["facts"])])
                 return result
             builds = {
                 "wheel": (
@@ -618,7 +640,14 @@ def execute(project, runner, external=(), assets=None):
             name = "npm-build" if runner.startswith("npm-build") else runner
             if name in builds:
                 command = builds[name]
-                prerequisites = []
+                prerequisites = [
+                    dict(command=["gettext", "compile"], exit_code=int(c.get("status") == "blocked"), record=c)
+                    for c in catalogs
+                ]
+                if mixed:
+                    seed = docker(*common, "cp", "-R", "/opt/npm-seed", "/tmp/yz-npm", timeout=150, check=False)
+                    prerequisites.append(dict(command=["npm", "offline-cache"], exit_code=seed.returncode,
+                                              manifest=project["wheel_toolchain"]))
                 if name == "npm-build":
                     from .pnpm import prepare_members
                     from .assets import build_command, mount_modules, build_env
@@ -657,7 +686,7 @@ def execute(project, runner, external=(), assets=None):
                     '"$@" 2>&1' if watch else '"$@" >/tmp/build.out 2>&1',
                     "build",
                     *command,
-                    timeout=600 if watch else 90,
+                    timeout=600 if watch or mixed else 90,
                     **({"progress": watch, "capture": True} if watch else {}),
                     check=False,
                 )
@@ -696,11 +725,19 @@ def execute(project, runner, external=(), assets=None):
                     and proc.returncode == 0
                     and not resources.get("oom_kill_delta", 0)
                 )
+                produced = {}
+                if ok and wheel_material is not None and name == "wheel":
+                    from .python_node import capture
+                    try:
+                        produced["distribution"] = capture(container, source, project, wheel_material)
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+                        produced["distribution_gap"] = type(exc).__name__
                 return dict(
                     format="build",
+                    **produced,
                     preparation=prerequisites,
                     shared_dependencies=angular,
-                    scratch="anonymous_volume" if angular or distributed or mount or delivery or parallel_bundle else "tmpfs",
+                    scratch="anonymous_volume" if mixed or angular or distributed or mount or delivery or parallel_bundle else "tmpfs",
                     **({"delivery":delivery} if delivery else {}),
                     **({"worker_budget":build_cache.worker_budget()} if mount or delivery or parallel_bundle else {}),
                     **({"build_cache": web_assets} if web_assets else {}),
@@ -742,6 +779,8 @@ def execute(project, runner, external=(), assets=None):
                 )
                 for c in catalogs
             ]
+            if metadata_step:
+                preparation.append(metadata_step)
             if trial:
                 preparation.append(dict(command=["local","service"],exit_code=0,record=trial))
             if revision_info:
@@ -1019,14 +1058,26 @@ def execute(project, runner, external=(), assets=None):
                         "--test-reporter=junit",
                     )
                 else:
+                    entries = project.get("node_entries", []) if task == "node" else []
+                    if task == "node" and not entries and not node_suite:
+                        # A generic file suffix is not a runner contract. Other frameworks
+                        # may use identical names; never hand a whole monorepo to Node.
+                        raise ValueError("无法从文件名确认 Node 测试入口，需要 node:test 引用或测试命令")
+                    require(all(isinstance(f, str) and not Path(f).is_absolute() and ".." not in Path(f).parts
+                                and (source / f).is_file() and not (source / f).is_symlink()
+                                and (source / f).resolve().is_relative_to(source.resolve()) for f in entries),
+                            "测试文件未绑定快照")
                     command = (
                         "node",
                         "--test",
                         "--test-reporter=junit",
                         "--test-reporter-destination=/tmp/result.xml",
-                        *(node_suite or []),
+                        *(node_suite or ["./" + f for f in entries]),
                     )
+            from .runtime_observation import SuiteInterrupted, memory_events, compare
+
             run_suite = docker
+            suite_before = memory_events(container) if django or php_profile or isinstance(node_suite, dict) else None
             if django or pest_events:
                 from functools import partial
                 from .native_progress import execute as supervised
@@ -1112,6 +1163,11 @@ def execute(project, runner, external=(), assets=None):
                     timeout=720 if django else 545 if php_profile or trial else 275 if php or runner == "vitest" else 90,
                     check=False,
                 )
+            if proc.returncode in {137, -9}:
+                from .native_progress import completed
+
+                evidence = compare(suite_before, memory_events(container))
+                raise SuiteInterrupted(proc.returncode, evidence, completed(container))
             xml = docker(
                 "exec",
                 container,
@@ -1169,6 +1225,7 @@ def execute(project, runner, external=(), assets=None):
         if item["status"] == "failed" and item["detail"] in {
             "FileNotFoundError",
             "ModuleNotFoundError",
+            "importlib.metadata.PackageNotFoundError",
             "ImportError",
         }:
             item.update(status="error", raw_status="failed")
@@ -1184,7 +1241,7 @@ def execute(project, runner, external=(), assets=None):
     report["excluded"] = excluded
     failed = sum(t["status"] == "failed" for t in tests)
     report.update(
-        workdir=subdir,
+        workdir=cwd,
         complete=(
             bool(tests)
             and report.get("complete", True)
@@ -1302,6 +1359,10 @@ def go_report(raw, code, command, image):
                 (
                     r"(?i)executable file not found|command not found|cannot find package",
                     "缺少工具或依赖",
+                ),
+                (
+                    r"\b[A-Z][A-Z0-9_]{2,99} (?:is not set|must be set|is required|not configured)\b",
+                    "缺少测试环境变量",
                 ),
                 (
                     r"(?i)no space left on device|cannot allocate memory|failed to create new OS thread",

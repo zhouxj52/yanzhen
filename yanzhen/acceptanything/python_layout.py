@@ -12,6 +12,156 @@ from packaging.utils import canonicalize_name
 from .formats import require
 
 
+# Keep distribution names and importable fixture providers together. A dev
+# dependency often supplies a fixture without an import in the test sources.
+FIXTURE_PROVIDERS = {
+    "pytest-env": "pytest_env.plugin",
+    "pytest-mock": "pytest_mock",
+    "pytest-httpx": "pytest_httpx",
+    "pytest-asyncio": "pytest_asyncio.plugin",
+    "time-machine": "time_machine",
+    "faker": "faker.contrib.pytest.plugin",
+}
+IMPORT_ALIASES = {
+    "factory": "factory-boy",
+    "pil": "pillow",
+    "yaml": "pyyaml",
+    "dateutil": "python-dateutil",
+    "bs4": "beautifulsoup4",
+    "django-filters": "django-filter",
+    "rest-framework": "djangorestframework",
+}
+
+
+def locked_test_imports(root, declared, used):
+    """Resolve imports from the declared dev/test closure only, never by guessing PyPI names."""
+    import sys
+    from packaging.version import Version
+
+    lock = root / "uv.lock"
+    if not used or not lock.is_file() or lock.is_symlink():
+        return []
+    try:
+        rows = tomllib.loads(lock.read_text())["package"]
+        spec = tomllib.loads((root / "pyproject.toml").read_text())
+        project = spec["project"]
+        key = canonicalize_name(project["name"], validate=True)
+        packages = {}
+        for row in rows:
+            packages.setdefault(
+                canonicalize_name(row["name"], validate=True), []
+            ).append(row)
+        if len(packages.get(key, [])) != 1:
+            return []
+        main = packages[key][0]
+        if main["source"] not in ({"editable": "."}, {"virtual": "."}):
+            return []
+        todo = []
+        for spec_table, lock_table in (
+            (project.get("optional-dependencies", {}), "optional-dependencies"),
+            (spec.get("dependency-groups", {}), "dev-dependencies"),
+        ):
+            for group in ("dev", "development", "test", "tests", "testing"):
+                roots = set()
+                for raw in spec_table.get(group, []):
+                    if isinstance(raw, str):
+                        req = Requirement(raw)
+                        if not req.url and not req.marker:
+                            roots.add(canonicalize_name(req.name))
+                for edge in main.get(lock_table, {}).get(group, []):
+                    if canonicalize_name(edge["name"]) in roots:
+                        todo.append(edge)
+        seen, selected = set(), []
+        while todo:
+            edge = todo.pop()
+            if edge.get("marker") or edge.get("source"):
+                continue
+            name = canonicalize_name(edge["name"])
+            if name in seen or len(packages.get(name, [])) != 1:
+                continue
+            row = packages[name][0]
+            if (
+                row["source"].get("registry", "").rstrip("/")
+                != "https://pypi.org/simple"
+            ):
+                continue
+            if (
+                row.get("resolution-markers")
+                or edge.get("version", row["version"]) != row["version"]
+            ):
+                continue
+            seen.add(name)
+            todo.extend(row.get("dependencies", ()))
+            module = name.replace("-", "_")
+            if (
+                name in used
+                and name not in declared
+                and row.get("wheels")
+                and module not in sys.stdlib_module_names
+                and not any(
+                    (folder / module).exists() or (folder / (module + ".py")).exists()
+                    for folder in (
+                        root,
+                        root / "src",
+                        root / "tests",
+                        root / "src/tests",
+                    )
+                )
+            ):
+                selected.append(name + "==" + str(Version(row["version"])))
+        return sorted(selected)
+    except (KeyError, OSError, ValueError, TypeError, AttributeError, RecursionError):
+        # The normal lock verifier still checks all required distributions.
+        return []
+
+
+def django_test_root(source: Path, app: Path) -> Path:
+    """Honor a parent pytest root only when all its testpaths are inside this app."""
+    parent = owner(source, app)
+    if parent == app:
+        return app
+    current = app
+    while current != parent:
+        if any(
+            (current / f).exists()
+            for f in (
+                "tox.ini",
+                "pytest.ini",
+                ".pytest.ini",
+                "pyproject.toml",
+                "setup.cfg",
+                "pytest.toml",
+            )
+        ):
+            return app
+        current = current.parent
+    config = parent / "pyproject.toml"
+    if config.is_symlink() or not config.is_file():
+        return app
+    try:
+        tool = tomllib.loads(config.read_text())["tool"]["pytest"]
+        paths = tool.get("ini_options", tool)["testpaths"]
+        if isinstance(paths, str):
+            paths = paths.split()
+        if not isinstance(paths, list) or not paths:
+            return app
+        for raw in paths:
+            if not isinstance(raw, str) or not re.fullmatch(r"[\w./-]+", raw):
+                return app
+            path = parent / raw
+            if (
+                Path(raw).is_absolute()
+                or ".." in Path(raw).parts
+                or not path.is_relative_to(app)
+                or path.resolve() != parent.resolve() / raw
+                or not path.is_dir()
+            ):
+                return app
+        return parent
+    except (KeyError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
+        return app
+
+
 def owner(root: Path, entry: Path | None) -> Path:
     """Only ancestors of the actual entry may supply application dependencies."""
     folder = entry or root

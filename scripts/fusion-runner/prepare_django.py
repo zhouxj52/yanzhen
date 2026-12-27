@@ -1,5 +1,6 @@
 """Django fixture provider. Only run inside an ephemeral, offline database instance."""
 
+import inspect
 import json
 import os
 import re
@@ -57,9 +58,55 @@ def create_user(role):
         "is_active": True,
     }
     values = {k: v for k, v in args.items() if k in attrs}
-    user = model(**values)
-    user.set_unusable_password()
-    user.save()
+    # Respect custom managers (verification defaults, org relations, custom
+    # admin flag). A framework username or a role label does not prove access.
+    username = model.USERNAME_FIELD
+    signature = {"email", "username", "name", "first_name", "last_name", "display_name"}
+    factory = "create_superuser" if role == "admin" else "create_user"
+    create = getattr(model._default_manager, factory, None)
+    required = set(getattr(model, "REQUIRED_FIELDS", ())) | {username}
+    if callable(create) and username in ("email", "username") and required <= signature:
+        params = inspect.signature(create)
+        accepts_kwargs = any(
+            k.kind == k.VAR_KEYWORD for k in params.parameters.values()
+        )
+        fields_in = {k: values.get(k, unique) for k in required}
+        for key in signature:
+            if key not in attrs:
+                continue
+            arg = params.parameters.get(key)
+            if (arg and arg.default is arg.empty) or (
+                key == "email" and (arg or accepts_kwargs)
+            ):
+                fields_in[key] = values.get(key, unique)
+        if role == "staff" and "is_staff" in attrs:
+            if not (accepts_kwargs or "is_staff" in params.parameters):
+                raise ValueError("staff not supported by manager")
+            fields_in["is_staff"] = True
+        params.bind(password=None, **fields_in)
+        user = create(password=secrets.token_urlsafe(32), **fields_in)
+        if not isinstance(user, model) or not user.pk:
+            raise ValueError("identity not created")
+        user.refresh_from_db()
+        if getattr(user, username) != values[username] or not getattr(
+            user, "is_active", True
+        ):
+            raise ValueError("identity not active")
+        if role != "admin" and getattr(user, "is_superuser", False):
+            raise ValueError("unexpected privilege")
+        if role == "staff" and "is_staff" in attrs and not user.is_staff:
+            raise ValueError("manager did not provision staff")
+        if role not in {"staff", "admin"} and getattr(user, "is_staff", False):
+            raise ValueError("unexpected staff privilege")
+        strategy = factory
+    else:
+        if role == "admin" and callable(create):
+            raise ValueError("required identity data not available")
+        user = model(**values)
+        user.set_unusable_password()
+        user.save()
+        strategy = "model"
+    methods[role] = strategy
     # Initialize reverse one-to-one profiles when the installed schema supports it.
     for rel in model._meta.related_objects:
         if rel.one_to_one and rel.related_model.__name__.lower().endswith("profile"):
@@ -176,8 +223,11 @@ import runpy
 
 samples = sample_data()
 if Path("/declared_data.py").is_file():
-    samples += runpy.run_path("/declared_data.py")["load"](Path("/tmp/project"),call_command,transaction)
+    samples += runpy.run_path("/declared_data.py")["load"](
+        Path("/tmp/project"), call_command, transaction
+    )
 actors = {}
+methods = {}
 issues = []
 for role in ("admin", "staff", "owner", "user"):
     try:
@@ -233,8 +283,11 @@ for name, user in actors.items():
         if client.session.get("_auth_user_id") != str(user.pk):
             raise ValueError()
         sessions[name] = [settings.SESSION_COOKIE_NAME, value]
-        principals[name] = dict(identifier=str(user.pk), staff=bool(getattr(user,"is_staff",False)),
-                                 superuser=bool(getattr(user,"is_superuser",False)))
+        principals[name] = dict(
+            identifier=str(user.pk),
+            staff=bool(getattr(user, "is_staff", False)),
+            superuser=bool(getattr(user, "is_superuser", False)),
+        )
         # Obtain a standard CSRF cookie/token pair from Django in this test process.
         if (
             not settings.CSRF_USE_SESSIONS
@@ -260,7 +313,9 @@ for name, user in actors.items():
 catalog = {}
 if Path("/runtime_catalog.py").is_file() and "rest_framework" in sys.modules:
     try:
-        catalog = runpy.run_path("/runtime_catalog.py")["collect"](get_resolver().url_patterns)
+        catalog = runpy.run_path("/runtime_catalog.py")["collect"](
+            get_resolver().url_patterns
+        )
         json.dumps(catalog)
     except Exception as exc:
         catalog = {}
@@ -269,6 +324,7 @@ if Path("/runtime_catalog.py").is_file() and "rest_framework" in sys.modules:
 data = dict(
     catalog=catalog,
     principals=principals,
+    account_creation={k: methods[k] for k in sessions if k in methods},
     group_roles=group_roles,
     directories=dirs,
     space=space,

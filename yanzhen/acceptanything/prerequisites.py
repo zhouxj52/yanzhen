@@ -244,7 +244,7 @@ async def prepare(sb, model, thread, save):
             save,
         )
         if not option:
-            return
+            break
         choices.remove(option)
         row = history[-1]
         start = time.monotonic()
@@ -277,3 +277,6 @@ async def prepare(sb, model, thread, save):
         if row["state"] in {"blocked", "unconfirmed"}:
             sb.issues.append("基础数据初始化未完成 " + option["command"])
         save()
+    from . import django_samples
+
+    await django_samples.prepare(sb, model, thread, save)

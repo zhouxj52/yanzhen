@@ -1,0 +1,8 @@
+# Only toolchain inputs enter this online stage. Project data is mounted
+# read-only at run time, with the network disabled.
+ARG BASE=node:22-alpine
+FROM $BASE
+RUN sed -i 's|https://cdn.alpinelinux.org/|https://dl-cdn.alpinelinux.org/alpine/|g' /etc/apk/repositories && \
+    apk add --no-cache gettext python3
+USER 65534:65534
+RUN --network=none msgfmt --version && python3 -I -c 'import base64, pathlib, subprocess'

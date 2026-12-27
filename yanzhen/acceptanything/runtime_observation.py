@@ -6,6 +6,24 @@ import subprocess
 from ..verifyagent.source_runner import docker
 
 
+class SuiteInterrupted(ValueError):
+    """Retain process/resource evidence even if the suite never flushed JUnit."""
+
+    def __init__(self, exit_code, resources, completed):
+        self.evidence = dict(
+            exit_code=exit_code, resources=resources, observed_progress=completed
+        )
+        reason = (
+            "容器记录了内存耗尽终止事件"
+            if resources.get("oom_kill_delta")
+            else "缺少完整报告，原因未确认"
+        )
+        count = "" if completed is None else f"，中断前收到 {completed} 条完成事件"
+        super().__init__(
+            f"原生测试被中断（退出码 {exit_code}），{reason}{count}，不计入缺陷"
+        )
+
+
 def memory_events(container):
     try:
         out = docker(

@@ -30,10 +30,32 @@ def npm_options(data):
     return values
 
 
+
+def archive_references(files):
+    """Only explicit, package-relative archive reads in Go tests are fixture declarations."""
+    import posixpath
+    found = {}
+    pattern = re.compile(rb'(?<![\w.])(?:os\.(?:ReadFile|Open)|ioutil\.ReadFile|zip\.OpenReader)'
+                         rb'\(\s*(["\x60])([\w. /-]+\.zip)\1\s*\)')
+    for name, content in files.items():
+        if not name.endswith("_test.go"):
+            continue
+        for line in content.splitlines():
+            if line.lstrip().startswith((b"//", b"/*", b"*")):
+                continue
+            for match in pattern.finditer(line.split(b"//", 1)[0]):
+                rel = match[2].decode("ascii")
+                path = posixpath.normpath(posixpath.join(posixpath.dirname(name), rel))
+                if not path.startswith(("/", "../")):
+                    found.setdefault(path, set()).add(name)
+    return {k: sorted(v) for k, v in found.items()}
+
+
 def inventory(root, raw, files, public):
     from ..verifyagent.projects import SKIP, excluded, relative_name
 
     omitted, restored, modes, seen = [], [], [], set()
+    references = archive_references(files) if public else {}
     normalized = []
     npm = {}
     for row in raw.split("\0"):
@@ -56,7 +78,7 @@ def inventory(root, raw, files, public):
         fixture = (
             public
             and name.endswith((".pem", ".zip"))
-            and folders & {"tests", "test", "testdata", "fixtures", "__tests__"}
+            and (folders & {"tests", "test", "testdata", "fixtures", "__tests__"} or name in references)
             and not folders & SKIP
             and not excluded(name[:-4] + ".txt")
         )
@@ -77,7 +99,17 @@ def inventory(root, raw, files, public):
             options = npm_options(data)
             if options:
                 npm[str(Path(name).parent)] = dict(oid=oid, options=options)
-        if name not in files and not fixture:
+        # A sensitive *filename* is excluded at intake. A same-named package
+        # directory may contain ordinary public source. Restore only source
+        # files in this precise situation, never private or untracked data.
+        module_source = (
+            public and "credentials" in folders and not (folders & SKIP)
+            and not excluded(name)
+            and all(not excluded(part) or part.lower() == "credentials" for part in Path(name).parts[:-1])
+            and Path(name).suffix.lower() in {".go", ".java", ".py", ".ts", ".js", ".rs", ".php", ".cs", ".kt"}
+            and path.is_file() and not path.is_symlink()
+        )
+        if name not in files and not fixture and not module_source:
             omitted.append(
                 dict(path=name, reason="policy" if excluded(name) else "missing")
             )
@@ -109,6 +141,8 @@ def inventory(root, raw, files, public):
                 if name in files:
                     files[name] = canonical
         require(blob == oid, "检出内容与 Git 对象不一致")
+        if name not in files and module_source:
+            files[name] = data
         if name not in files:
             if name.endswith(".zip"):
                 # A test fixture remains opaque. Never extract on the host.
@@ -135,6 +169,8 @@ def inventory(root, raw, files, public):
                 continue
             files[name] = data
             restored.append(dict(path=name, oid=oid))
+            if name in references:
+                restored[-1].update(referenced_by=references[name], sha256=hashlib.sha256(data).hexdigest())
         if mode == "100755":
             modes.append(name)
     require(
@@ -241,6 +277,27 @@ def npm_entry(table, k):
     )
 
 
+
+def node_imports(files):
+    """Select real node:test files, independently from test suites in other packages."""
+    pattern = re.compile(rb"""(?m)^\s*(?:import\s+(?:[^;\n]+\s+from\s+)?|(?:(?:var|let|const)\s+[^;\n=]+\s*=\s*)?require\s*\(\s*)['"]node:test['"]""")
+    return sorted(k for k, raw in files.items()
+                  if re.search(r"(?:^|/)(?:[^/]+\.(?:spec|test)|test(?:-[^/]+)?)\.(?:js|mjs|cjs)$", k)
+                  and not set(Path(k).parts) & {"vendor", "node_modules", "dist", "build"}
+                  and pattern.search(raw))
+
+
+def js_unit(scripts):
+    """A named unit suite may be the only local test when E2E has its own script."""
+    if not isinstance(scripts, dict):
+        return
+    if scripts.get("test"):
+        return js_test(scripts["test"])
+    candidates = [scripts[k] for k in ("test:unit", "unit", "unit:test") if scripts.get(k)]
+    if len(candidates) == 1:
+        return js_test(candidates[0])
+
+
 def js_test(raw):
     if not isinstance(raw, str):
         return None
@@ -254,6 +311,12 @@ def js_test(raw):
         if v in ("--reporter", "-R") and words:
             if not re.fullmatch(r"[\w-]+", words.pop(0)):
                 return None
+        elif v == "--dir" and tool == "vitest" and words:
+            directory = words.pop(0)
+            if (not re.fullmatch(r"(?:\./)?[\w][\w./-]*", directory)
+                    or ".." in Path(directory).parts):
+                return None
+            args.extend([v, directory])
         elif v == "run" and tool == "vitest":
             continue
         elif v in ("--recursive", "--ci", "--runInBand", "--exit") or (
@@ -591,7 +654,10 @@ def compile_catalogs(root, record, *, django_app=None):
         return
     from ..settings import ROOT
 
-    recipe = ROOT / "scripts/fusion-runner/Dockerfile.catalogs"
+    # Django's compilemessages uses GNU msgfmt. Babel alone rejects some
+    # legitimate plural forms. Do not rewrite the source translations.
+    recipe = ROOT / ("scripts/fusion-runner/Dockerfile.msgfmt" if django
+                     else "scripts/fusion-runner/Dockerfile.catalogs")
     tag = "yz-deps:catalog-" + hashlib.sha256(recipe.read_bytes()).hexdigest()[:12]
     image = local(tag)
     if not image:
@@ -614,6 +680,18 @@ for path in sorted(root.rglob('LC_MESSAGES/*.po')):
     write_mo(buf,data)
     print(json.dumps([str(path.relative_to(root)),base64.b64encode(buf.getvalue()).decode()]))
 """
+    if django:
+        code = """
+from pathlib import Path
+import base64,json,subprocess
+root=Path('/data')
+for path in sorted(root.rglob('LC_MESSAGES/*.po')):
+    if path.with_suffix('.mo').exists() or path.is_symlink() or not path.is_file(): continue
+    if not path.resolve().is_relative_to(root): raise ValueError('invalid path')
+    data=subprocess.run(['msgfmt','--check-format','-o','-',str(path)],check=True,
+                        stdout=subprocess.PIPE,timeout=30).stdout
+    print(json.dumps([str(path.relative_to(root)),base64.b64encode(data).decode()]))
+"""
     raw = call(
         "run",
         "--rm",
@@ -626,7 +704,7 @@ for path in sorted(root.rglob('LC_MESSAGES/*.po')):
         "--mount",
         "type=bind,source=" + str(root.resolve()) + ",target=/data,readonly",
         image,
-        "python",
+        "python3" if django else "python",
         "-I",
         "-c",
         code,
@@ -644,6 +722,7 @@ for path in sorted(root.rglob('LC_MESSAGES/*.po')):
     record.append(
         dict(
             stack="gettext",
+            compiler="msgfmt" if django else "babel",
             image=image,
             source="offline",
             manifest=hashlib.sha256(recipe.read_bytes()).hexdigest(),

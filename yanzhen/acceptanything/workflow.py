@@ -494,6 +494,11 @@ class Job:
                     env_progress()
                     await recovery.restore(self.sandbox, env_model, self.thread, env_progress)
                     restored = True
+                    if self.project.get("runners", {}).get("wheel") and self.project.get("django_settings"):
+                        from .python_node import attach
+                        await self.thread(attach, self.sandbox.root, self.project,
+                                          self.sandbox.info["dependencies"])
+                        env_progress()
                     await recovery.onboard(self.sandbox, env_model, env_progress)
                     from . import prerequisites
                     await prerequisites.prepare(self.sandbox, env_model, self.thread, env_progress)
@@ -552,6 +557,15 @@ class Job:
                 self.state.pop("environment_model", None)
                 progress()
             ready = lanes["environment"]["state"] == "ready" and serving()
+            if getattr(self.sandbox, "root", None) and any(self.sandbox.root.rglob("go.mod")):
+                from .module_suites import register
+                try:
+                    if self.host_slot is None:
+                        await self.acquire_host()
+                    await self.thread(register, self.sandbox.root, self.project,
+                                      self.sandbox.info["dependencies"])
+                except (ValueError, OSError, RuntimeError) as exc:
+                    self.gap("go-modules", reason(exc), kind="environment")
             if not ready:
                 self.gap(
                     "environment",
@@ -1042,7 +1056,9 @@ class Job:
             )
 
     async def native(self):
-        for runner in self.project.get("runners", {}):
+        runners = self.project.get("runners", {})
+        transfer = {} if "wheel" in runners and "django-test" in runners else None
+        for runner in sorted(runners, key=lambda name: name != "wheel") if transfer is not None else runners:
             item = dict(id="native-" + runner, state="blocked")
             try:
                 if self.auto and self.host_slot is None:
@@ -1054,6 +1070,10 @@ class Job:
                 if (runner == "go-test" and sandbox and sandbox.info.get("static_builds")
                         and sandbox.info.get("embedded", {}).get("directory")):
                     inputs.append((sandbox.root, sandbox.info))
+                if transfer is not None and runner in {"wheel", "django-test"}:
+                    if len(inputs) == 3:
+                        inputs.append(None)
+                    inputs.append(transfer)
                 report=await self.thread(native.execute,*inputs)
                 item.update(report=report, state="completed", report_ref="native.json")
                 if not report["complete"]:
@@ -1110,7 +1130,12 @@ class Job:
                 from .provider_readiness import ServiceUnavailable
                 from .test_tools import Unavailable
                 from .local_suites import NotReady
-                if isinstance(exc, NotReady):
+                from .runtime_observation import SuiteInterrupted
+                if isinstance(exc, SuiteInterrupted):
+                    item.update(interruption="process_killed", termination=exc.evidence)
+                    self.gap(runner, str(exc), kind="environment" if
+                             exc.evidence["resources"].get("oom_kill_delta") else "execution")
+                elif isinstance(exc, NotReady):
                     item["service_trial"] = exc.facts
                     self.gap(runner, str(exc), kind="environment")
                 elif isinstance(exc, Unavailable):

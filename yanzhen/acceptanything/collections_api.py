@@ -58,6 +58,17 @@ def schema(root, node):
     seen = set()
     while isinstance(node, dict) and "$ref" in node:
         key = node["$ref"]
+        if root.get("swagger") == "2.0":
+            require(
+                isinstance(key, str)
+                and re.fullmatch(r"#/definitions/[\w.-]+", key)
+                and key not in seen
+                and set(node) == {"$ref"},
+                "无法还原 Swagger 内部引用",
+            )
+            seen.add(key)
+            node = root["definitions"][key.split("/")[-1]]
+            continue
         require(
             isinstance(key, str)
             and re.fullmatch(
@@ -165,20 +176,180 @@ def synthetic(spec, method, root):
     return payload
 
 
-def pair(root, url, path):
+def _v2_document(root):
+    """Keep the original paths and resolve only local Swagger schema refs."""
+    require(
+        root.get("swagger") == "2.0"
+        and "openapi" not in root
+        and not root.get("servers")
+        and not root.get("components"),
+        "无法确定唯一的 Swagger 版本",
+    )
+    prefix = root.get("basePath", "/")
+    require(
+        isinstance(prefix, str)
+        and re.fullmatch(r"/[\w/-]*", prefix)
+        and "//" not in prefix,
+        "未知的 Swagger 路径前缀",
+    )
+    return prefix.rstrip("/")
+
+
+def _v2_path(root, ops, method):
+    """Normalize only direct JSON inputs and responses. No external URLs or form uploads."""
+    result = {}
+    require(
+        not any(k in ops for k in ("parameters", "servers", "$ref")),
+        "路径声明依赖未核实参数",
+    )
+    for verb in ("get", method):
+        op = ops[verb]
+        params = op.get("parameters", [])
+        require(
+            isinstance(params, list)
+            and not op.get("requestBody")
+            and not op.get("schemes")
+            and not op.get("servers")
+            and all(
+                isinstance(p, dict)
+                and "$ref" not in p
+                and p.get("in") in ("body", "query", "header")
+                for p in params
+            ),
+            "存在未解析的路径、表单或外部参数",
+        )
+        bodies = [p for p in params if p["in"] == "body"]
+        require(
+            len(bodies) == int(verb != "get")
+            and op.get("produces", root.get("produces")) == ["application/json"],
+            "请求体或响应类型不唯一",
+        )
+        item = {**op, "parameters": [p for p in params if p["in"] != "body"]}
+        if bodies:
+            require(
+                bodies[0].get("required") is True
+                and op.get("consumes", root.get("consumes")) == ["application/json"],
+                "未声明必须的 JSON 正文",
+            )
+            item["requestBody"] = {
+                "content": {"application/json": {"schema": bodies[0]["schema"]}}
+            }
+        item["responses"] = {
+            code: {"content": {"application/json": {"schema": response["schema"]}}}
+            for code, response in op["responses"].items()
+            if re.fullmatch(r"2[0-9]{2}", str(code)) and "$ref" not in response
+        }
+        require(
+            len(item["responses"])
+            == sum(str(k).startswith("2") for k in op["responses"]),
+            "未解析的成功响应引用",
+        )
+        result[verb] = item
+    return result
+
+
+def _creation(op, url):
+    """PUT is only eligible on a static collection explicitly documented for creation."""
+    summary = op.get("summary", "").strip()
+    title = re.fullmatch(
+        r"(?i)creates?\s+(?:(?:an?|the)\s+)?(?:new\s+)?([a-z][a-z0-9_-]*)[.!]?", summary
+    )
+    require(
+        title
+        and not UNSUITABLE.search("/" + title[1])
+        and re.fullmatch(r"[A-Za-z0-9_-]+", url.rstrip("/").rsplit("/", 1)[-1])
+        and not re.search(
+            r"(?i)\b(?:replac(?:e|es|ing)|updat(?:e|es|ing)|upsert|overwrite|existing|modif(?:y|ies)|delet(?:e|es))\b",
+            " ".join(str(op.get(k, "")) for k in ("description", "operationId")),
+        ),
+        "无明确的新建语义或可能修改已有对象",
+    )
+    noun = title[1].lower()
+    resource = url.rstrip("/").rsplit("/", 1)[-1].lower()
+    require(
+        resource
+        in {
+            noun + "s",
+            noun + "es",
+            noun[:-1] + "ies" if noun.endswith("y") else noun + "s",
+        },
+        "创建对象与集合名称不一致",
+    )
+    return summary
+
+
+def write_binding(option, n):
+    value = {"collection_write": n}
+    if "declaration" in option:
+        value.update(creation=option["declaration"])
+    return value
+
+
+def _deduplicate(offers, journal):
+    # Generated JSON/YAML siblings can be two serializations of one contract.
+    # Compare the entire parsed document, including definitions and security metadata.
+    by_route = {}
+    for offer in offers:
+        by_route.setdefault(offer["path"], []).append(offer)
+    unique = []
+    for route, group in by_route.items():
+        if len(group) == 1:
+            unique.append(group[0])
+            continue
+        left, right = group[:2]
+        a, b = Path(left["source"]), Path(right["source"])
+        if (
+            len(group) == 2
+            and left.get("contract") == "swagger-2.0"
+            and a.with_suffix("") == b.with_suffix("")
+            and a.suffix == ".json"
+            and b.suffix in (".yaml", ".yml")
+            and {
+                k: v for k, v in left.items() if k not in ("source", "version", "lines")
+            }
+            == {
+                k: v
+                for k, v in right.items()
+                if k not in ("source", "version", "lines")
+            }
+        ):
+            left["equivalent"] = {k: right[k] for k in ("source", "version", "lines")}
+            unique.append(left)
+            continue
+        journal["skipped"].append(dict(path=route, reason="多个文档声明同一资源"))
+    offers[:] = unique
+
+
+def pair(root, url, path, method="post"):
     require(not path.get("parameters"), "集合存在路径级参数")
-    for method in ["get", "post"]:
-        op = path[method]
+    require(
+        method in ("post", "put") and "$ref" not in path, "不支持的写入方法或路径引用"
+    )
+    for verb in ["get", method]:
+        op = path[verb]
         require(
             not op.get("deprecated")
-            and not any(x.get("required") for x in op.get("parameters", []))
+            and not any(
+                x.get("required") or "$ref" in x for x in op.get("parameters", [])
+            )
             and not op.get("callbacks")
             and not op.get("servers"),
             "必填参数或接口状态未核实",
         )
     require(not path.get("servers"), "路径单独指定服务")
-    request = content(root, path["post"]["requestBody"])
-    post, reply = success(root, path["post"])
+    request = content(root, path[method]["requestBody"])
+    post, reply = success(root, path[method])
+    guarded = method == "put" or root.get("swagger") == "2.0"
+    if guarded:
+        require(
+            post == 201
+            and request.get("type") == "object"
+            and reply.get("type") == "object"
+            and not request.get("readOnly")
+            and "2XX" not in path[method]["responses"],
+            "缺少明确的创建成功回执",
+        )
+        summary = _creation(path[method], url)
     status, listing = success(root, path["get"])
     require(status == 200, "非列表成功状态")
     pointer = "/body"
@@ -231,8 +402,22 @@ def pair(root, url, path):
     preferred = {k: v for k, v in options.items() if k in request.get("required", [])}
     if preferred:
         options = preferred
+    if guarded:
+        # A free-form description is not a substitute for the record's label.
+        options = {
+            k: v
+            for k, v in options.items()
+            if k in ("name", "title", "label", "subject")
+        }
     require(bool(options), "无可追踪的必要字段或依赖关联对象")
-    return dict(path=url, options=options, pointer=pointer, created=post)
+    result = dict(path=url, options=options, pointer=pointer, created=post)
+    if guarded:
+        result.update(
+            write=method.upper(),
+            summary=summary,
+            contract="swagger-2.0" if root.get("swagger") else "openapi-3",
+        )
+    return result
 
 
 def _mapping(node):
@@ -267,6 +452,7 @@ def _literal(node):
 
 def declarations(scope):
     offers = []
+    formats = {}
     journal = scope.report["collections"] = {
         "version": 1,
         "candidates": offers,
@@ -300,6 +486,10 @@ def declarations(scope):
         ):
             continue
         try:
+            require(
+                f.resolve().is_relative_to(scope.root.resolve()), "声明不在当前快照"
+            )
+            formats[rel] = None
             text = f.read_text()
             require(
                 not any(
@@ -310,15 +500,26 @@ def declarations(scope):
             )
             node = yaml.compose(text, Loader=yaml.SafeLoader)
             root = _literal(node)
-            require(re.fullmatch(r"3\.[01]\.\d+", root["openapi"]), "未支持的契约版本")
-            servers = root.get("servers", [{"url": "/"}])
-            prefixes = {urlsplit(v["url"]).path.rstrip("/") for v in servers}
-            require(len(prefixes) == 1, "无法选择唯一的站内接口前缀")
-            prefix = next(iter(prefixes))
+            version2 = "swagger" in root
+            if version2:
+                prefix = _v2_document(root)
+            else:
+                require(
+                    re.fullmatch(r"3\.[01]\.\d+", root["openapi"]), "未支持的契约版本"
+                )
+                servers = root.get("servers", [{"url": "/"}])
+                prefixes = {urlsplit(v["url"]).path.rstrip("/") for v in servers}
+                require(len(prefixes) == 1, "无法选择唯一的站内接口前缀")
+                prefix = next(iter(prefixes))
+            declaration = formats[rel] = digest(root)
             paths = _mapping(_mapping(node)["paths"][1])
             lines = text.splitlines()
             for path, ops in root["paths"].items():
-                if not isinstance(ops, dict) or not {"post", "get"} <= set(ops):
+                if (
+                    not isinstance(ops, dict)
+                    or "get" not in ops
+                    or not ({"post", "put"} & set(ops))
+                ):
                     continue
                 route = prefix + path
                 if (
@@ -336,11 +537,22 @@ def declarations(scope):
                     )
                     continue
                 try:
-                    item = pair(root, route, ops)
-                    pos, methods = paths[path]
-                    refs = sorted(
-                        {pos, *[_mapping(methods)[m][0] for m in ("post", "get")]}
+                    require(
+                        path.startswith("/")
+                        and not path.startswith("//")
+                        and not ("post" in ops and "put" in ops),
+                        "接口写入方式不唯一",
                     )
+                    method = "post" if "post" in ops else "put"
+                    resolved = _v2_path(root, ops, method) if version2 else ops
+                    item = pair(root, route, resolved, method)
+                    pos, methods = paths[path]
+                    mapping = _mapping(methods)
+                    refs = {pos, mapping[method][0], mapping["get"][0]}
+                    if "write" in item:
+                        item.update(declaration=declaration)
+                        refs.add(_mapping(mapping[method][1])["summary"][0])
+                    refs = sorted(refs)
                     require(
                         all(
                             safe(lines[n - 1]) and len(lines[n - 1]) < 1200
@@ -384,14 +596,19 @@ def declarations(scope):
             journal["skipped"].append(
                 dict(source=rel, reason="接口定义不唯一或不能可靠解析")
             )
-    repeated = {
-        x["path"] for x in offers if sum(y["path"] == x["path"] for y in offers) != 1
-    }
-    if repeated:
-        journal["skipped"].extend(
-            dict(path=p, reason="多个文档声明同一资源") for p in sorted(repeated)
-        )
-        offers[:] = [x for x in offers if x["path"] not in repeated]
+    _deduplicate(offers, journal)
+    for option in offers.copy():
+        if "declaration" not in option:
+            continue
+        stem = Path(option["source"]).with_suffix("")
+        siblings = {
+            key: v for key, v in formats.items() if Path(key).with_suffix("") == stem
+        }
+        if set(siblings.values()) != {option["declaration"]}:
+            offers.remove(option)
+            journal["skipped"].append(
+                dict(path=option["path"], reason="同名契约不一致或无法解析")
+            )
     return offers
 
 
@@ -455,11 +672,12 @@ def compile_case(scope, target, design, option, reader_refs, call, source):
             kind="http_request",
             actor=actor,
             url=action_path[1:],
-            method="POST" if create else "GET",
+            method=option.get("write", "POST") if create else "GET",
         )
         if create:
             action.update(
-                json_body=body, value={"collection_write": 1 if writer == reader else 2}
+                json_body=body,
+                value=write_binding(option, 1 if writer == reader else 2),
             )
         steps.append((labels[phase], action))
         at = None if phase == "reader_again" else phase
@@ -495,7 +713,13 @@ def compile_case(scope, target, design, option, reader_refs, call, source):
             checks.append((count(marker), 0 if phase.endswith("_before") else 1, at))
             if phase == "reader_again":
                 checks.append((count(wrong), 0, None))
-    refs = [(option["source"], n, "OpenAPI " + option["path"]) for n in option["lines"]]
+    refs = [
+        (doc["source"], n, option.get("summary", "OpenAPI " + option["path"]))
+        for doc in (
+            [option, option["equivalent"]] if "equivalent" in option else [option]
+        )
+        for n in doc["lines"]
+    ]
     if source:
         require(
             resource_relevance(source, action_path) > 0, "原文未明确涉及该资源的创建"
@@ -556,7 +780,7 @@ async def plan(scope, target, state, model, save):
         return {}
     from ..verifyagent.security import TargetPolicy
     from ..verifyagent.projects import MANAGED_ORIGINS
-    from ..verifyagent.sessions import cookies
+    from ..verifyagent.sessions import cookies, scoped_api_auth
     from ..verifyagent.executor import ToolExecutor
     from ..verifyagent.schema import Run
 
@@ -584,7 +808,13 @@ async def plan(scope, target, state, model, save):
                     readers[actor] = ref
             identities = []
             for actor in target.identities:
-                if not cookies(target, actor):
+                if not (
+                    cookies(target, actor)
+                    or (
+                        option["path"].startswith("/api/")
+                        and scoped_api_auth(target, actor)
+                    )
+                ):
                     continue
                 probe = dict(resource=number, actor=actor)
                 journal["probes"].append(probe)
@@ -653,6 +883,8 @@ async def plan(scope, target, state, model, save):
             )
             menu[k] = dict(
                 path=option["path"],
+                method=option.get("write", "POST"),
+                operation=option.get("summary"),
                 fields=list(option["options"]),
                 actors=x["actors"],
                 reader_refs=x["reader_refs"],

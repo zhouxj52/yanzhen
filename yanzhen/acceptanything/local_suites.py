@@ -350,6 +350,21 @@ async def plan(sb, model, save):
     if len(services) != 1 or not profile.get("listener"):
         return
     history = sb.info.setdefault("recovery", [])
+    from .go_ci import proposals
+    for key in sb.project.get("go_modules", {}):
+        try:
+            candidates = proposals(sb.root, sb.project, key, services[0])
+        except (KeyError, TypeError, ValueError, OSError, UnicodeError, RecursionError):
+            continue
+        if not candidates:
+            continue
+        observed = dict(snapshot=sb.info["snapshot"], service=profile, observed_port=services[0]["port"],
+                        requirement="子模块端到端测试引用回环服务，CI 同一运行步骤已声明服务、探针和测试输入。本轮独立数据库使用合成临时值，不执行仓库脚本。")
+        choice = await recovery.choose(model, history, observed, candidates, save)
+        if choice:
+            sb.project.setdefault("local_suites", {})[key] = choice
+            history[-1].update(state="scheduled", result=digest(choice))
+            save()
     for key in sb.project.get("nested_tests", {}):
         try:
             found = compile_suite(sb.root, sb.project, key, services[0])
@@ -459,6 +474,11 @@ def start(root, project, key):
         yield None
         return
     choice = project["local_suites"][key]
+    if choice.get("mode") == "go-ci":
+        from .go_ci import start as go_start
+        with go_start(root, project, key) as trial:
+            yield trial
+        return
     config = dict(image=choice["image"], entry="go build ./.", port=choice["port"])
     ready = False
     try:

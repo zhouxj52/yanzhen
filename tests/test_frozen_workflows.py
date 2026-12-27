@@ -508,10 +508,50 @@ def test_api_contract_without_unambiguous_source(tmp_path, variant):
     assert not api.declarations(Scope(tmp_path))
 
 
+def legacy_spec():
+    reference={"$ref":"#/definitions/Record"}
+    return {"swagger":"2.0","basePath":"/api","consumes":["application/json"],
+        "produces":["application/json"],"definitions":{"Record":{
+          "type":"object","properties":{"title":{"type":"string","minLength":1}},
+          "required":["title"]}},
+        "paths":{"/entries":{
+            "get":{"responses":{"200":{"schema":{"type":"object","properties":{
+                 "entries":{"type":"array","items":reference}}}}}},
+            "put":{"summary":"Create a new entry","parameters":[{
+                "name":"record","in":"body","required":True,"schema":dict(reference)}],
+                "responses":{"201":{"schema":dict(reference)}}}}}}
+
+
+@pytest.mark.parametrize("change",["replace","upsert","partial","path","ambiguous","mixed",
+                                    "required","extra","schema","unresolved","different","external","state"])
+def test_ambiguous_creation_does_not_generate_a_write(tmp_path,change):
+    spec=legacy_spec()
+    route=spec["paths"]["/entries"]
+    op=route["put"]
+    if change=="replace":op["summary"]="Replace an entry"
+    if change=="upsert":op["description"]="Creates or updates an entry"
+    if change=="partial":op["responses"]["202"]=op["responses"]["201"]
+    if change=="path":spec["paths"]={"/entries/{id}":route}
+    if change=="ambiguous":route["post"]=op
+    if change=="mixed":spec["openapi"]="3.0.2"
+    if change=="required":op["parameters"].append(dict(name="role",required=True,**{"in":"query"}))
+    if change=="extra":op["parameters"].append(op["parameters"][0])
+    if change=="schema":op["parameters"][0]["schema"]["$ref"]="#/definitions/Other"
+    if change=="unresolved":route["get"]["parameters"]=[{"$ref":"#/parameters/team"}]
+    if change=="different":
+        (tmp_path/"swagger.yaml").write_text(json.dumps(spec))
+        op["summary"]="Create an entry"
+    if change=="external":spec["basePath"]="https://invalid.example/api"
+    if change=="state":spec["definitions"]["Record"]["properties"]["tenant_id"]={"type":"integer"}
+    (tmp_path/"swagger.json").write_text(json.dumps(spec,indent=2))
+    assert not api.declarations(Scope(tmp_path))
+
+
 @pytest.mark.parametrize(
     "mode", ["save", "lost", "twice", "partial", "tamper", "wrong_actor"]
 )
-def test_cross_role_collection_trials(tmp_path, mode):
+@pytest.mark.parametrize("variant",["openapi","swagger"])
+def test_cross_role_collection_trials(tmp_path, mode, variant):
     from aiohttp import web
     from yanzhen.acceptanything.forms import permission
 
@@ -519,11 +559,14 @@ def test_cross_role_collection_trials(tmp_path, mode):
         saved = []
         writers = []
         request_log = []
+        method = "PUT" if variant=="swagger" else "POST"
 
         async def handle(req):
             actor = req.cookies.get("actor", "").removeprefix("synthetic-cookie-for-")
+            if variant=="swagger":
+                actor=req.headers.get("Authorization","").removeprefix("Bearer synthetic-header-for-")
             request_log.append(actor)
-            if req.method == "POST":
+            if req.method == method:
                 record = await req.json()
                 writers.append(actor)
                 if mode != "lost":
@@ -537,14 +580,19 @@ def test_cross_role_collection_trials(tmp_path, mode):
 
         app = web.Application()
         app.add_routes(
-            [web.get("/api/entries", handle), web.post("/api/entries", handle)]
+            [web.get("/api/entries", handle), web.route(method,"/api/entries", handle)]
         )
         server = web.AppRunner(app)
         await server.setup()
         site = web.TCPSite(server, "127.0.0.1", 0)
         await site.start()
         base = "http://127.0.0.1:" + str(server.addresses[0][1])
-        (tmp_path / "openapi.json").write_text(json.dumps(api_doc()))
+        if variant=="swagger":
+            import yaml
+            (tmp_path/"swagger.json").write_text(json.dumps(legacy_spec(),indent=2))
+            (tmp_path/"swagger.yaml").write_text(yaml.safe_dump(legacy_spec()))
+        else:
+            (tmp_path / "openapi.json").write_text(json.dumps(api_doc()))
         (tmp_path / "docs").mkdir()
         (tmp_path / "docs/usage.md").write_text("Reviewers may view entries.\n")
         target = Target(
@@ -557,13 +605,17 @@ def test_cross_role_collection_trials(tmp_path, mode):
         MANAGED_ORIGINS.add(base)
         sessions.bind(
             target,
-            {k: {"actor": "synthetic-cookie-for-" + k} for k in target.identities},
+            {k:(sessions.BrowserSession.capture([],"Bearer synthetic-header-for-"+k)
+             if variant=="swagger" else {"actor": "synthetic-cookie-for-" + k}) for k in target.identities},
         )
         ex = None
         try:
             scope = Scope(tmp_path)
             obligations.register(scope, [])
-            option = api.declarations(scope)[0]
+            option, = api.declarations(scope)
+            REVIEW["verify_creation_option"](option,tmp_path)
+            if variant=="swagger":
+                assert option["write"]=="PUT" and option["equivalent"]["source"]=="swagger.yaml"
             refs = {"observer": permission(scope, "Reviewers", option["path"])}
             design = api.Design(
                 resource=1,
@@ -655,12 +707,12 @@ def test_cross_role_collection_trials(tmp_path, mode):
             values = []
             for op in scope.operations:
                 a = Action(**op["action"])
-                if a.method == "POST" and mode == "tamper":
+                if a.method == method and mode == "tamper":
                     ex.run.evidence[-1].provenance["resolved_url"] = base + "/elsewhere"
-                if a.method == "POST" and mode == "wrong_actor":
+                if a.method == method and mode == "wrong_actor":
                     a.actor = "anonymous"
                 result = await ex.act(a, approved=True)
-                if a.method == "POST" and mode in {"tamper", "partial", "wrong_actor"}:
+                if a.method == method and mode in {"tamper", "partial", "wrong_actor"}:
                     assert not result["ok"] and not writers
                     return
                 assert result["ok"], result["error"]

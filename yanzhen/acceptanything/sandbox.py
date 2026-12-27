@@ -975,7 +975,8 @@ class Sandbox:
         from .restoration import compile_catalogs
 
         try:
-            compile_catalogs(self.root, self.info["dependencies"])
+            from .environments import django_root
+            compile_catalogs(self.root, self.info["dependencies"], django_app=django_root(self.root))
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             self.issues.append("翻译目录未编译 " + type(exc).__name__)
         self.net = self.network(True)

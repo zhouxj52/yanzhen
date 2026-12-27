@@ -174,7 +174,7 @@ def endpoints(scope, state):
 async def documented_web(scope, target, state):
     report = scope.report
     report["inventory"] = dict(
-        routes=list(dict.fromkeys(state.get("paths", []))),
+        routes=list(dict.fromkeys([*(path.lstrip("/") for path in state.get("sample_entries",[])), *state.get("paths", [])])),
         observed=[],
         roles=state["roles"],
     )

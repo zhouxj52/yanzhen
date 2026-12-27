@@ -814,17 +814,35 @@ class Explorer:
         if kind in ("create_api", "read_api"):
             spec = self.discovery["collections"]["candidates"][act["resource"] - 1]
             field = act["field"]
-            method = "POST" if kind == "create_api" else "GET"
+            require(1 <= act["resource"] <= len(self.discovery["collections"]["candidates"])
+                    and act["path"] == spec["path"] and field in spec["options"]
+                    and any(x["actor"]==self.actor and x["resource"]==act["resource"] and x.get("observed_collection")
+                            for x in self.discovery["collections"]["probes"]), "未核实当前身份的接口读回")
+            method = spec.get("write","POST") if kind == "create_api" else "GET"
             body = None
-            if method == "POST":
+            if kind == "create_api":
+                require(method in ("POST","PUT") and (method=="POST" or spec.get("declaration")),
+                        "创建动作缺少声明")
                 body = {**spec["options"][field], field: self.markers[slot]}
             tool.allow_mutations = False
             # API writes use a separate client, never open the browser write gate.
             api = ToolExecutor(self.target, tool.run, tool.policy)
             api.bindings = True
             try:
-                api.allow_mutations = method == "POST"
-                response = await api.request(self.actor, method, act["path"], body)
+                proof = {}
+                if body is not None:
+                    # Read the full collection with this actor immediately before submitting.
+                    before = await api.request(self.actor, "GET", act["path"])
+                    require(before["status"] == 200 and count_rows(before,Probe(
+                        id="before", actor=self.actor, source_type="response", pointer=spec["pointer"],
+                        row_count={"field":field,"marker":self.markers[slot]}))==0,
+                        "写入前未核对目标集合")
+                    r["precondition"] = {"status":200,"count":0,"body":digest(before["body"])}
+                    if "declaration" in spec:
+                        proof["creation"]=spec["declaration"]
+                    api.allow_mutations = True
+                r["method"] = method
+                response = await api.request(self.actor, method, act["path"], body, **proof)
             finally:
                 await api.close()
             r.update(http=response["status"], payload_digest=digest(response["body"]))

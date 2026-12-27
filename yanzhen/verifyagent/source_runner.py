@@ -159,7 +159,7 @@ def workspace(source, image, *, compile_tools=False, pytest_events=None, go_comp
         if shared and not loopback:
             raise ValueError("没有关联独立服务")
         if loopback is not None:
-            if (not node_compile or not compile_tools or private_network is not None
+            if (not (node_compile or go_compile and not shared) or not compile_tools or private_network is not None
                     or not re.fullmatch("[a-f0-9]{64}", loopback)
                     or docker("inspect", "--format", "{{.Id}} {{.HostConfig.NetworkMode}} {{.State.Running}} {{.HostConfig.ReadonlyRootfs}}",
                               loopback, capture=True).stdout.decode().strip() != f"{loopback} none true true"):

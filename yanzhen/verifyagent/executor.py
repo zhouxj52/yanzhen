@@ -75,9 +75,18 @@ class ToolExecutor:
             headers[self.target.namespace_header] = self.namespace
         return headers
 
-    async def request(self, actor: str, method: str, url: str, body=None):
+    async def request(self, actor: str, method: str, url: str, body=None, *, creation=None):
         if method not in {"GET", "HEAD"} and not self.allow_mutations:
             raise PolicyError("This write requires explicit action approval")
+        if creation is not None:
+            from .projects import MANAGED_ORIGINS
+            if (not self.bindings or self.policy.base_origin not in MANAGED_ORIGINS
+                    or method not in ("PUT","POST") or not isinstance(creation,str)
+                    or not re.fullmatch("[0-9a-f]{64}", creation)
+                    or not isinstance(body,dict) or not any(
+                        key in ("title","label","name","subject") and isinstance(value,str)
+                        and re.fullmatch("qa-[0-9a-f]{16}",value) for key,value in body.items())):
+                raise PolicyError("创建必须绑定隔离环境中的契约和测试标记")
         if actor not in self.clients:
             from .network import PinnedTransport
             transport = PinnedTransport(urlsplit(self.policy.base_origin).hostname, self.policy.pinned_ip) if self.policy.pinned_ip else None
@@ -89,9 +98,9 @@ class ToolExecutor:
             checked = self.policy.validate(url)
             extra={}
             if getattr(self,"bindings",False):
-                if method=="POST":
+                if method=="POST" or creation is not None:
                     extra.update(api_headers(self.target,actor))
-                if urlsplit(checked).path.startswith("/api/") and method in ("GET","POST"):
+                if urlsplit(checked).path.startswith("/api/") and (method in ("GET","POST") or creation is not None):
                     extra.update(scoped_api_auth(self.target,actor))
             async with self.clients[actor].stream(method, checked, json=body, headers=extra) as response:
                 data = bytearray()
@@ -357,8 +366,14 @@ class ToolExecutor:
     async def _act(self, a: Action):
         from .oracle import same
         if a.kind == "http_request":
+            scope = {}
             if isinstance(a.value,dict) and "collection_write" in a.value:
-                if (not self.bindings or a.method!="POST" or not a.json_body
+                if "creation" in a.value:
+                    if not isinstance(a.value["creation"],str) or not re.fullmatch("[0-9a-f]{64}",a.value["creation"]):
+                        raise ValueError("创建契约指纹不完整")
+                    scope["creation"]=a.value["creation"]
+                if (not self.bindings or a.method not in (("POST","PUT") if scope else ("POST",)) or not a.json_body
+                    or set(a.value) != {"collection_write", *scope}
                     or type(a.value["collection_write"]) is not int
                     or a.value["collection_write"] not in {1,2}):
                     raise ValueError("集合写入必须来自冻结用例")
@@ -382,7 +397,7 @@ class ToolExecutor:
                     not all(e.provenance.get("ok") and type(e.observed_value) is int and e.observed_value==0
                     and e.provenance["row_count"]["marker"]==a.json_body.get(e.provenance["row_count"]["field"]) for e in prior)):
                     raise ValueError("写入前未证实测试记录不存在")
-            result = await self.request(a.actor, a.method, self.resolve(a.url, a.actor), a.json_body)
+            result = await self.request(a.actor, a.method, self.resolve(a.url, a.actor), a.json_body, **scope)
             if self.bindings and a.id != self.response_terminal and not 200 <= result["status"] < 300:
                 self.evidence("http_response", result, a.id)
                 raise ValueError("目录操作未成功，HTTP " + str(result["status"]))

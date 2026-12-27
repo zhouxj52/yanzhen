@@ -1860,11 +1860,72 @@ def count_evidence(source, probe, provenance):
     return cells.count(item["marker"])
 
 
+def verify_creation_option(option, root=None):
+    """Offline verification. Never import a parser or code from the evaluated repository."""
+    guarded=any(k in option for k in ("declaration","write","summary","contract","equivalent"))
+    if not guarded:
+        return
+    path=option["path"]
+    name=path.rstrip("/").split("/")[-1].lower()
+    text=option["summary"]
+    match=re.fullmatch(r"(?i)creates?\s+(?:(?:an?|the)\s+)?(?:new\s+)?([a-z][a-z0-9_-]*)[.!]?",text)
+    noun=match[1].lower() if match else ""
+    forms={noun+"s", noun+"es"}
+    if noun.endswith("y"):forms.add(noun[:-1]+"ies")
+    check(option["contract"] in ("swagger-2.0","openapi-3") and
+          (option["write"]=="PUT" or (option["contract"]=="swagger-2.0" and option["write"]=="POST"))
+          and option["created"]==201 and re.fullmatch("[0-9a-f]{64}",option["declaration"])
+          and re.fullmatch(r"/[A-Za-z0-9_/-]+",path) and "//" not in path and match and name in forms
+          and set(option["options"]) and set(option["options"])<={"name","title","label","subject"}
+          and re.fullmatch(r"/body(?:/[A-Za-z][A-Za-z0-9_]*)?",option["pointer"]),
+          "契约未明确支持仅新建的集合操作")
+    docs=[option]
+    if "equivalent" in option:
+        twin=option["equivalent"]
+        a,b=Path(option["source"]),Path(twin["source"])
+        check(a.suffix==".json" and b.suffix in (".yaml",".yml") and
+              a.with_suffix("")==b.with_suffix("") and option["contract"]=="swagger-2.0",
+              "无法核实配对的接口声明")
+        docs.append(twin)
+    for doc in docs:
+        check(doc["lines"]==sorted(set(doc["lines"])) and doc["lines"] and
+              all(positive_id(x) for x in doc["lines"]),"创建声明缺少行号")
+        verify_attested_paths({doc["source"]:doc["version"]},root)
+        if root is None:continue
+        src=(Path(root)/doc["source"]).read_text(encoding="utf-8-sig")
+        lines=src.splitlines()
+        check(max(doc["lines"])<=len(lines) and
+              any(text in lines[i-1] for i in doc["lines"]),
+              "创建语义与原文不符")
+        if not doc["source"].lower().endswith(".json"):continue
+        data=json.loads(src)
+        check(digest(data)==option["declaration"],"创建契约内容与指纹不符")
+        if option["contract"]=="swagger-2.0":
+            check(data["swagger"]=="2.0","契约版本不符")
+            prefix=data.get("basePath","/").rstrip("/")
+        else:
+            from urllib.parse import urlsplit
+            prefixes={urlsplit(v["url"]).path.rstrip("/") for v in data.get("servers",[{"url":"/"}])}
+            check(len(prefixes)==1 and re.fullmatch(r"3\.[01]\.\d+",data["openapi"]),"接口前缀或契约版本不匹配")
+            prefix=next(iter(prefixes))
+        key=path.removeprefix(prefix)
+        check(key in data["paths"] and prefix+key==path,"契约中未找到创建路径")
+        route=data["paths"][key]
+        method=option["write"].lower()
+        check({"put","post"} & route.keys()=={method} and "get" in route and
+              route[method]["summary"].strip()==text and not route[method].get("deprecated")
+              and {k for k in route[method]["responses"] if k.startswith("2")}=={"201"}
+              and {k for k in route["get"]["responses"] if k.startswith("2")}=={"200"},
+              "方法或状态码与集合契约不一致")
+
+
 def verify_collections(s, p, d):
     cases = {c["id"]: c for c in d["cases"] if c["kind"] == "collection-flow"}
     ledger = d.get("collections", {})
     contracts = {c["id"]: c for c in p["contracts"]}
     options = ledger.get("candidates", [])
+    for option in options:
+        verify_creation_option(option)
     probes = {
         (row["resource"], row["actor"])
         for row in ledger.get("probes", [])
@@ -1948,12 +2009,13 @@ def verify_collections(s, p, d):
             check(
                 all(
                     any(
-                        v["path"] == option["source"]
+                        v["path"] == doc["source"]
                         and v["line"] == n
-                        and v["sha256"] == option["version"]
+                        and v["sha256"] == doc["version"]
                         for v in c["basis"]
                     )
-                    for n in option["lines"]
+                    for doc in ([option,option["equivalent"]] if "equivalent" in option else [option])
+                    for n in doc["lines"]
                 ),
                 "未取得集合契约原文",
             )
@@ -2014,9 +2076,10 @@ def verify_collections(s, p, d):
                     a["actor"] == actor
                     and a["url"] == option["path"][1:]
                     and a["kind"] == "http_request"
-                    and a["method"] == ("POST" if create else "GET")
+                    and a["method"] == (option.get("write","POST") if create else "GET")
                     and (
-                        a["value"] == {"collection_write": len(set(c["actors"]))}
+                        a["value"] == {"collection_write": len(set(c["actors"])), **(
+                            {"creation":option["declaration"]} if "declaration" in option else {})}
                         if create
                         else not a["json_body"]
                     ),
@@ -3691,6 +3754,21 @@ def verify_pilot(s, p):
             )
         if kind == "switch":
             actor = a["actor"]
+        if kind in ("create_api", "read_api") and ("method" in r or any(
+                opt.get("write") for opt in d.get("collections",{}).get("candidates",[]))):
+            ledger=d["collections"]
+            check(positive_id(a["resource"]) and a["resource"]<=len(ledger["candidates"]),"探索集合越界")
+            opt=ledger["candidates"][a["resource"]-1]
+            check(a["path"]==opt["path"] and a["field"] in opt["options"]
+                  and any(t["actor"]==r["actor"] and t["resource"]==a["resource"] and t.get("observed_collection")
+                          for t in ledger["probes"])
+                  and r["method"]==(opt.get("write","POST") if kind=="create_api" else "GET"),
+                  "探索集合与声明或授权不符")
+            if kind=="create_api":
+                pre=r["precondition"]
+                check(pre["status"]==200 and type(pre["count"]) is int and pre["count"]==0
+                      and re.fullmatch("[0-9a-f]{64}",pre["body"]) and r["http"]==opt["created"],
+                      "探索提交缺少初始对照或回执")
         if kind in ("create", "create_api"):
             cursors.clear()
             check(
@@ -4591,6 +4669,117 @@ def verify_reference_binding(p,history):
           "表单没有对应的准备回执或缺少可用选项")
 
 
+def sample_source(root,opt):
+    import ast
+    current=Path(opt["directory"])
+    definition=Path(opt["implementation"])
+    command=opt["command"]
+    check(current.as_posix()==opt["directory"] and not current.is_absolute() and ".." not in current.parts
+          and definition.is_relative_to(current) and definition.parts[-3:]==("management","commands",command+".py")
+          and Path(opt["source"]).suffix.lower() in {".rst",".md",".adoc"}, "样本命令与站点目录不符")
+    files={opt["implementation"]:opt["implementation_sha256"],opt["source"]:opt["source_sha256"],
+           (current/"manage.py").as_posix():opt["entry_sha256"]}
+    if "wrapper" in opt:files[opt["wrapper"]]=opt["wrapper_sha256"]
+    verify_attested_paths(files,root)
+    if root is None:return
+    line=numbered((root/opt["source"]).read_text(errors="replace").splitlines(),opt["line"])
+    text=re.sub(r"^\s*(?:\$\s+)?","",line).strip().strip(chr(96))
+    if "wrapper" in opt:
+        check(opt["wrapper"].casefold() in ("justfile",".justfile") and positive_id(opt["wrapper_line"]),"未知的示例转发入口")
+        rows=(root/opt["wrapper"]).read_text(errors="replace").splitlines()
+        n=opt["wrapper_line"]
+        name=re.fullmatch(r"([\w-]+) \*\w+:\s*",numbered(rows,n))
+        check(name and re.fullmatch(r"just\s+"+re.escape(name[1])+r"\s+"+command,text),"文档没有引用此初始化任务")
+        attrs=[]
+        for row in reversed(rows[:n-1]):
+            if not row.startswith("["):break
+            attrs.append(row)
+        expected=[] if str(current)=="." else [str(current)]
+        dirs=re.findall(r"""\[working-directory\(["']([\w./-]+)["']\)\]""","\n".join(attrs))
+        check(dirs==expected and "[positional-arguments]" in attrs and
+              (n+1>=len(rows) or not rows[n+1].startswith((" ","\t"))),"参数转发或工作目录不符")
+        cmd=numbered(rows,n+1).strip().removeprefix("@")
+        cmd=re.sub(r'^if \[ "\$#" -eq 0 \]; then exec just [\w-]+; fi; ', '',cmd)
+        values=dict(re.findall(r"""(?m)^([a-zA-Z_]\w*)[ \t]*:=[ \t]*["']((?:(?:uv|poetry) run )?python3?)["'][ \t]*$""","\n".join(rows)))
+        actual=re.sub(r"\{\{\s*(\w+)\s*\}\}",lambda m:values.get(m[1],"?"),cmd)
+        check(re.fullmatch(r'(?:(?:uv|poetry) run )?python3? (?:\./)?manage\.py "\$@"',actual),"初始化包装器没有直接传参")
+    else:
+        invocation=re.fullmatch(r"(?:(?:uv|poetry) run )?python3?\s+(?:\./)?([\w./-]*manage\.py)\s+"+command,text)
+        check(invocation and invocation[1] in ("manage.py",(current/"manage.py").as_posix()),"文档没有完整的初始化命令")
+    tree=ast.parse((root/definition).read_bytes())
+    classes=[c for c in tree.body if isinstance(c,ast.ClassDef) and c.name=="Command"]
+    check(len(classes)==1 and len(classes[0].bases)==1 and ast.unparse(classes[0].bases[0]).split(".")[-1]=="BaseCommand"
+          and any(isinstance(t,ast.FunctionDef) and t.name=="handle" for t in classes[0].body),"未找到管理命令")
+    seed=False
+    for call in ast.walk(tree):
+        if not isinstance(call,ast.Call) or getattr(call.func,"attr",getattr(call.func,"id",None))!="add_argument":continue
+        params={k.arg:k.value for k in call.keywords}
+        check(None not in params and call.args and all(isinstance(a,ast.Constant) and isinstance(a.value,str)
+              and a.value.startswith("-") for a in call.args) and ("required" not in params or
+              isinstance(params["required"],ast.Constant) and params["required"].value is False),"样本命令有未知必填参数")
+        if any(a.value=="--seed" for a in call.args) and not params.keys()&{"nargs","choices","action"}:
+            seed|="type" not in params or getattr(params["type"],"id",None) in ("int","str")
+    check(opt["arguments"]==(["--seed","1"] if seed else []),"复现参数与声明不一致")
+
+
+def verify_sample(env,row,opt):
+    name=opt["entity"]
+    check(re.fullmatch("[a-z][a-z0-9]{1,38}",name) and name.rstrip("s") not in
+          {"admin","user","group","permission","token","session","identity","account","email","secret","password","key","staff","payment","database"}
+          and re.fullmatch(r"(?:create|generate|load|seed|populate)_(?:demo|sample|test)_"+name,opt["command"])
+          and opt.get("arguments") in ([],["--seed","1"]) and positive_id(opt["line"]), "样本任务不符合无输入约定")
+    sample_source(None,opt)
+    obs=row["observed"]
+    initial=obs["checks"][opt["command"]]
+    container=initial["container"]
+    network=initial["network"]
+    check(obs["snapshot"]==env["snapshot"] and obs["environment"]==env["environment"]=="isolated"
+          and obs["source_readonly"] is True and obs["account_creation"]==env["state"].get("account_creation",{})
+          and all(re.fullmatch("[a-f0-9]{64}",v) for v in (container,network))
+          and any(x["container"]==container and x["name"]=="application" and x["source_readonly"] is True
+                  for x in env["services"]),"样本任务没有绑定独占隔离实例")
+    def receipt(data,table=True):
+        check(data["container"]==container and data["network"]==network and data["internal"] is True
+              and type(data["exit_code"]) is int and re.fullmatch("[a-f0-9]{64}",data["output_sha256"]),"样本观测实例或网络不一致")
+        if table:
+            check(data["exit_code"]==0 and data["model"]==initial["model"] and re.fullmatch("[a-z0-9_]+\\.[a-z0-9_]+",data["model"])
+                  and data["model"].split(".")[-1] in {name,name.removesuffix("s")} and type(data["count"]) is int
+                  and data["count"]>=0,"观测对象或记录数无效")
+    receipt(initial)
+    state=row["state"]
+    if state=="blocked" and re.fullmatch(r"\w+Error|[A-Za-z]+Exception|[A-Z][a-zA-Z]+",row.get("error","")):
+        check("landing" not in row,"失败的示例任务不应有入口")
+        return
+    first=row["before_table"]
+    receipt(first)
+    if state=="present":
+        check(first["count"]>0 and "result" not in row and "landing" not in row,"重复初始化业务表")
+        return
+    check(first["count"]==0,"只能装入空表")
+    receipt(row["result"],False)
+    after=row["after_table"]
+    receipt(after)
+    old,new=row["before_home"],row["after_home"]
+    for page in (old,new):
+        check(re.fullmatch("[0-9a-f]{64}",page["response_sha256"]) and isinstance(page["paths"],list)
+              and all(re.fullmatch(r"/[\w/-]{1,150}",p,re.ASCII) and "//" not in p for p in page["paths"]),
+              "入口观测格式无效")
+    if state=="blocked":
+        check(row["result"]["exit_code"]!=0 and "landing" not in row,"初始化失败缺少依据")
+        return
+    check(row["result"]["exit_code"]==0,"初始化未正常退出")
+    if state=="unconfirmed":
+        check("landing" not in row,"未确认的示例入口不应可用")
+        return
+    landing=row["landing"]
+    path=landing["path"]
+    check(state=="seeded" and after["count"]==1 and re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_-]{0,22}",after["slug"])
+          and after["slug"] in path.strip("/").split("/") and path in new["paths"] and path not in old["paths"]
+          and old["status"]==new["status"]==landing["status"]==200 and not any(type(v["status"]) is not int for v in (old,new,landing))
+          and old["response_sha256"]!=new["response_sha256"] and after["output_sha256"]!=first["output_sha256"]
+          and re.fullmatch("[0-9a-f]{64}",landing["response_sha256"]),"样本没有新的业务记录和可访问的同源入口")
+
+
 def verify_recovery_trial(env, row, action):
     kind=action["kind"]
     services=env.get("services",[])
@@ -4612,6 +4801,8 @@ def verify_recovery_trial(env, row, action):
         return verify_initial_wizard(env,row,action)
     if kind=="initial_preferences":
         return preference_receipt(env,row,action)
+    if kind=="declared_sample":
+        return verify_sample(env,row,action)
     if kind=="declared_seed":
         check(row["observed"]["snapshot"]==env["snapshot"] and
               re.fullmatch(r"(?:create|seed|populate|initialize|init|load|setup)_(?:default_)?(?:roles|groups|categories|defaults|reference_data|initial_data|currencies|units|languages|countries|lookups|statuses|types)",action["command"])
@@ -4873,6 +5064,75 @@ def verify_supplemental(task,project,key,source):
     verify_jest_suites(dict(format="jest",jest_suites=row["suites"],tests=results,complete=False))
 
 
+
+def verify_go_ci(project, env, task, key, choice, steps, source, seen):
+    port=choice["port"]
+    mod=project["go_modules"][key]
+    check(choice["runner"]==key and choice["kind"]=="local_suite" and choice["mode"]=="go-ci"
+          and choice["protocol"]==1 and choice["transport"]=="none"
+          and choice["service"]=="go" and choice["coverage"]=="go test ./..."
+          and choice["workdir"]==mod["workdir"]==project["workdirs"][key]
+          and choice["suite"]==mod["image"]==project["runners"][key]
+          and choice["image"]==project["runners"]["go-test"] and choice["snapshot"]==project["source_sha256"]
+          and not choice["shared"] and not choice["media"] and type(port) is int and 1024<=port<=65535
+          and choice["arguments"] in ([],["serve"],["server"],["web"])
+          and re.fullmatch("[a-zA-Z0-9_-]+",choice["program"])
+          and re.fullmatch(r"/(?:[\w-]+/)*(?:health|healthz|ping|info|ready|status)",choice["probe"])
+          and any(s.get("image")==choice["image"] and s.get("entry")=="go build ./." and s.get("port")==port
+                  and s.get("source_readonly") is True for s in env.get("services",[])),
+          "独立 Go 服务没有实测入口或绑定到其他模块")
+    files=choice["files"]
+    check(re.fullmatch(r"\.github/workflows/[\w.-]+\.ya?ml",choice["workflow"])
+          and {choice["workflow"],"go.mod",choice["workdir"]+"/go.mod"} <= files.keys()
+          and positive_id(choice["step"]) and re.fullmatch(r"[\w.-]+",choice["job"]),
+          "子模块缺少测试服务声明")
+    verify_attested_paths(files,source)
+    roles=choice["bindings"]
+    check(set(roles)=={"client","server"} and all(re.fullmatch("[A-Z][A-Z0-9_]{1,99}",name)
+              and (v in {"origin","origin-slash","listen","port","memory",":memory:","sqlite","sqlite3","false"}
+                   or re.fullmatch(r"temporary-[1-9]\d*|(?i:info|warn|warning|error)",v)
+                   or (section is roles["server"] and re.search(r"RATELIMIT(?:[A-Z0-9]*LIMIT)?$",name.replace("_",""))
+                       and re.fullmatch("[1-9][0-9]{0,4}",v)))
+              for section in roles.values() for name,v in section.items()),
+          "子模块实例只能使用临时或回环配置")
+    client=set(roles["client"].values())
+    server=set(roles["server"].values())
+    check(client & {"origin","origin-slash"} and server & {"sqlite","sqlite3"} and server & {":memory:","memory"}
+          and all(not v.startswith("temporary-") or v in server for v in client),
+          "子模块服务没有可核对的回环地址或临时存储")
+    if source is not None:
+        text=(Path(source)/choice["workflow"]).read_text()
+        check(re.search(r"(?m)^\s*"+re.escape(choice["job"])+r":\s*$",text)
+              and re.search(r"http://(?:127\.0\.0\.1|localhost):"+str(port)+re.escape(choice["probe"])+r"(?=\s|;|$)",text)
+              and re.search(r"\./"+re.escape(choice["program"])+(" "+choice["arguments"][0] if choice["arguments"] else "")+r"(?=\s)",text)
+              and re.search(r"\bcd\s+(?:\./)?"+re.escape(choice["workdir"])+r"\s*&&",text)
+              and all(re.search(r"(?m)^\s*"+re.escape(k)+r"\s*:",text) for side in roles.values() for k in side),
+              "服务配置与 CI 声明不一致")
+        for name,amount in roles["server"].items():
+            if amount.isdigit():
+                match=re.findall(r"""(?m)^[ \t]*"""+re.escape(name)+r"""[ \t]*:[ \t]*["']?(\d+)["']?[ \t]*(?:#.*)?$""",text)
+                check(match and set(match)=={amount},"测试服务的限流值与 CI 声明不符")
+        imports="\n".join((Path(source)/k).read_text() for k in files if k.endswith(".go"))
+        check(all(re.search(r'\bos\.(?:Getenv|LookupEnv)\("'+re.escape(k)+r'"\)',imports)
+                  for k in roles["client"]), "测试侧缺少环境变量读取声明")
+    if task["state"]=="blocked":
+        proof=task.get("service_trial")
+        check(not steps and not task.get("report") and (proof is None or
+              (proof["binding"]==digest(choice) and proof["snapshot"]==choice["snapshot"] and proof["state"]=="blocked")),
+              "不可用服务不应生成有效测试回执")
+        return
+    check(len(steps)==1 and steps[0]["exit_code"]==0 and task["report"]["format"]=="go-test-json",
+          "独立测试服务的回执缺失")
+    proof=steps[0]["record"]
+    check(proof["state"]=="ready" and proof["network"]=="none" and proof["shared"]==[]
+          and proof["binding"]==digest(choice) and proof["snapshot"]==choice["snapshot"] and proof["protocol"]==1
+          and proof["container"] not in seen and re.fullmatch("[0-9a-f]{64}",proof["container"])
+          and proof["build_exit"]==0 and proof["before"]["path"]==choice["probe"]
+          and re.fullmatch("[0-9a-f]{64}",proof["before"]["response"]),
+          "独立测试前置服务未就绪或被重复使用")
+    seen.add(proof["container"])
+
+
 def verify_local_suites(tasks, p, source):
     project = p.get("project") or {}
     planned = project.get("local_suites") or {}
@@ -4893,6 +5153,9 @@ def verify_local_suites(tasks, p, source):
             check(not steps and "service_trial" not in task, "额外的测试前置实例")
             continue
         choice = planned[key]
+        if choice.get("mode")=="go-ci":
+            verify_go_ci(project,env,task,key,choice,steps,source,seen)
+            continue
         check(choice["kind"]=="local_suite" and choice["runner"]==key
               and type(choice["port"]) is int and 1024<=choice["port"]<=65535
               and type(choice["protocol"]) is int
@@ -4966,7 +5229,159 @@ def verify_local_suites(tasks, p, source):
                       "测试输入与选用的媒体声明不符")
 
 
+
+
+def verify_module_scopes(tasks, project, deps, source):
+    modules = project.get("go_modules", {})
+    index = {}
+    for row in deps:
+        if row.get("stack") != "go-suite":
+            continue
+        name = row["task"]
+        check(name not in index and name == "go-module-" + sha(row["workdir"].encode())[:16],
+              "重复或未绑定的独立模块")
+        index[name] = row
+    for task in tasks:
+        name = task["id"][7:]
+        report = task.get("report") or {}
+        if not name.startswith("go-module-"):
+            check("module" not in report, "测试记录被误标为独立 Go 模块")
+            continue
+        row = index.get(name)
+        check(row and project["workdirs"].get(name) == row["workdir"], "模块目录没有准备记录")
+        if row["state"] == "blocked":
+            check(not project["runners"].get(name) and not report and task["state"] == "blocked",
+                  "未还原的独立模块不能计入结果")
+            continue
+        facts = modules[name]
+        directory = row["workdir"]
+        check(row["state"] == "ready" and row["source"] == "module"
+              and {k:row[k] for k in ("workdir","sources","test_files","tests_sha256","base","image","protocol")} == facts
+              and facts["protocol"] == "go-module/v1" and facts["test_files"] > 0
+              and facts["image"] == project["runners"][name]
+              and re.fullmatch(r"[\w./-]+",directory) and not Path(directory).is_absolute() and ".." not in Path(directory).parts
+              and str(Path(directory)/"go.mod") in facts["sources"]
+              and any(dep.get("image") == row["base"] and dep.get("stack")=="go"
+                      and dep.get("source") in ("cached","built") for dep in deps)
+              and (facts["base"] == facts["image"] or any(
+                   dep.get("image")==facts["image"] and dep.get("stack")=="terminal" for dep in deps)),
+              "Go 模块镜像与准备记录不一致")
+        verify_attested_paths(facts["sources"],source)
+        if report:
+            check(report["format"]=="go-test-json" and report["image"] == facts["image"]
+                  and report.get("module")==facts and report.get("workdir")==directory
+                  and report["command"]==["go","test","-p=1","-json","-mod=readonly","./..."],
+                  "Go 模块报告与冻结计划不一致")
+        if source is not None:
+            test_files=[]
+            root = Path(source)
+            for f in (root/directory).rglob("*_test.go"):
+                rel=f.relative_to(root)
+                if (any(p.startswith((".", "_")) for p in rel.parts)
+                        or {"testdata","node_modules","vendor"} & set(rel.parts) or f.is_symlink() or not f.is_file()):
+                    continue
+                owner=next((p for p in f.parents if p.is_relative_to(root) and (p/"go.mod").is_file()),None)
+                if owner == (root/directory):
+                    test_files.append(rel.as_posix())
+            check(digest(sorted(test_files)) == facts["tests_sha256"] and len(test_files)==facts["test_files"],
+                  "Go 测试目录已变化")
+
+
+def verify_build_transfer(tasks, p, source):
+    """Bind the independent wheel run to actual metadata consumed in a fresh test worker."""
+    project = p.get("project") or {}
+    runners = project.get("runners", {})
+    env = (p.get("automation") or {}).get("environment") or {}
+    images = env.get("dependencies", [])
+    verify_module_scopes(tasks, project, images, source)
+    toolchain = project.get("wheel_toolchain")
+    wheel = None
+    snapshot = project.get("source_sha256")
+    for task in tasks:
+        report = task.get("report") or {}
+        key = task["id"]
+        if task.get("interruption") == "process_killed" or "termination" in task:
+            stop = task["termination"]
+            check(task.get("interruption") == "process_killed" and not report and task["state"] == "blocked"
+                  and stop["exit_code"] in {137, -9}
+                  and (stop["observed_progress"] is None or type(stop["observed_progress"]) is int
+                       and stop["observed_progress"] >= 0), "中断不能生成有效测试结论")
+            verify_resource_events(dict(complete=False, tests=[], resources=stop["resources"]))
+        if not report:
+            continue
+        for step in report.get("preparation", []):
+            if step.get("command") == ["wheel", "metadata"]:
+                check(wheel is not None and key == "native-django-test" and report["image"] == runners["django-test"]
+                      and step["record"] == wheel and step["exit_code"] == 0, "测试使用的包记录与构建不一致")
+            if step.get("command") == ["npm", "offline-cache"]:
+                check(toolchain and key == "native-wheel" and step["manifest"] == toolchain,
+                      "打包器使用的依赖缓存未绑定")
+            if step.get("command") == ["gettext", "compile"] and step.get("exit_code") == 0:
+                catalog = step["record"]
+                check(catalog["stack"] == "gettext" and catalog["source"] == "offline"
+                      and catalog["files"] and all(v["path"].endswith(".po") and re.fullmatch("[0-9a-f]{64}", v["mo"])
+                                                   for v in catalog["files"]), "翻译资源清单不完整")
+                verify_attested_paths({v["path"]: v["po"] for v in catalog["files"]}, source)
+        if "distribution" in report:
+            check(key == "native-wheel" and wheel is None and report["complete"] and report["exit_code"] == 0
+                  and report["format"] == "build" and report["image"] == runners["wheel"]
+                  and report["command"][:5] == ["python", "-P", "-m", "pip", "wheel"],
+                  "包产物没有对应成功的构建")
+            wheel = report["distribution"]
+            check(wheel["protocol"] == "wheel-metadata/v1" and wheel["source_sha256"] == snapshot
+                  and wheel["image"] == report["image"] and re.fullmatch(r"[\w.+!-]+\.whl", wheel["wheel"])
+                  and wheel["path"] == "-".join(wheel["wheel"].split("-")[:2]) + ".dist-info/METADATA"
+                  and all(re.fullmatch("[0-9a-f]{64}", wheel[k]) for k in ("sha256", "metadata_sha256")),
+                  "分发包身份或快照摘要不一致")
+        if key == "native-wheel" and toolchain:
+            check(sum(v.get("command") == ["npm", "offline-cache"] for v in report["preparation"]) == 1
+                  and report["image"] == runners["wheel"] and report["scratch"] == "anonymous_volume",
+                  "混合构建没有关联离线依赖")
+        if key == "native-django-test" and wheel:
+            check(sum(v.get("command") == ["wheel", "metadata"] for v in report["preparation"]) == 1,
+                  "缺少本次构建的包元数据回执")
+        if project.get("node_entries") and key == "native-node":
+            entries = project["node_entries"]
+            check(entries == sorted(set(entries)) and report["command"] ==
+                  ["node", "--test", "--test-reporter=junit", "--test-reporter-destination=/tmp/result.xml",
+                   *("./" + f for f in entries)]
+                  and all(not Path(f).is_absolute() and ".." not in Path(f).parts for f in entries),
+                  "Node 入口未绑定到独立文件")
+            if source is not None:
+                for f in entries:
+                    target=(Path(source)/f).resolve(strict=True)
+                    check(target.is_relative_to(Path(source).resolve()) and b"node:test" in target.read_bytes(),
+                          "Node 测试没有在源码中声明")
+    for item in project.get("provenance", {}).get("inputs", {}).get("fixtures", []):
+        if "referenced_by" not in item:
+            continue
+        check(project["provenance"]["anonymous"] and item["path"].endswith(".zip") and item["referenced_by"]
+              and all(f.endswith("_test.go") and not Path(f).is_absolute() and ".." not in Path(f).parts
+                      for f in item["referenced_by"]) and re.fullmatch("[a-f0-9]{40}", item["oid"]),
+              "测试归档需要公开提交和引用证据")
+        verify_attested_paths({item["path"]: item["sha256"]}, source)
+        if source is not None:
+            raw=(Path(source)/item["path"]).read_bytes()
+            check(hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw,usedforsecurity=False).hexdigest()==item["oid"],
+                  "测试归档与 Git 对象不符")
+    bridges = [r for r in images if r.get("stack") == "python-node" and r.get("status") == "ready"]
+    if not toolchain and not bridges:
+        return
+    check(toolchain and len(bridges) == 1, "混合构建的工具镜像存在歧义")
+    row = bridges[0]
+    detail = {k: row[k] for k in ("protocol", "frontend", "sources", "node_tag")}
+    check(row["protocol"] == "pep517-npm/v1" and row["source"] == "pep517"
+          and row["image"] == runners["wheel"] and row["base"] == runners["django-test"]
+          and re.fullmatch(r"node:(20|22|24|26)-bookworm-slim", row["node_tag"])
+          and all(re.fullmatch("sha256:[0-9a-f]{64}", row[k]) for k in ("base","node","image"))
+          and row["manifest"] == toolchain == digest([row["base"], row["node"], row["recipe"], detail])
+          and {"pyproject.toml", *(str(Path(row["frontend"])/name) for name in ("package.json","package-lock.json"))}
+          <= row["sources"].keys(), "跨语言构建镜像记录不完整")
+    verify_attested_paths(row["sources"], source)
+
+
 def verify_native_context(tasks,p,source):
+    verify_build_transfer(tasks, p, source)
     project=p.get("project") or {}
     verify_local_suites(tasks,p,source)
     for task in tasks:
@@ -5002,6 +5417,8 @@ def verify_native_context(tasks,p,source):
 def verify_deployment_sources(root,p):
     root=root.resolve(strict=True)
     verify_time_install(p,root)
+    for item in p.get("automation",{}).get("discovery",{}).get("collections",{}).get("candidates",[]):
+        verify_creation_option(item,root)
     env=p.get("automation",{}).get("environment") or {}
     for row in p.get("automation",{}).get("transfers",{}).get("rounds",[]):
         for opt in row["options"]:
@@ -5037,6 +5454,8 @@ def verify_deployment_sources(root,p):
         opt=numbered(row["options"],n)
         if opt["kind"]=="reference_group":
             verify_reference_sources(root,opt)
+        if opt["kind"]=="declared_sample":
+            sample_source(root,opt)
         if opt["kind"]=="declared_seed":
             for key in ("source","implementation"):
                 item=(root/opt[key]).resolve(strict=True)
@@ -5057,6 +5476,9 @@ def verify_recovery(s, p):
     env = a.get("environment") or {}
     history = env.get("recovery", [])
     verify_new_members(p, history)
+    prepared=[row["landing"]["path"] for row in history if "landing" in row and row.get("state")=="seeded"
+              and numbered(row["options"],row["selection"]["choice"])["kind"]=="declared_sample"]
+    check(prepared==(env.get("state") or {}).get("sample_entries",[]),"样本入口缺少恢复记录")
     if "discovery" in a:
         verify_reference_binding(p,history)
     advanced=[r for r in history if r.get("state")=="advanced"]
