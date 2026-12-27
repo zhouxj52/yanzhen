@@ -106,10 +106,9 @@ async def predict(prompt, entry, proxy):
                 if line.startswith("event:"):
                     event = line[6:].strip()
                 elif line.startswith("data:") and event in ("complete", "error"):
+                    # Save the distinct server terminal even if its body is unusable.
+                    entry["response_event"] = event
                     value = extract(event, line[5:].strip())
-                    entry.update(
-                        response_sha256=hashlib.sha256(value.encode()).hexdigest(),
-                        response_event=event,
-                    )
+                    entry["response_sha256"] = hashlib.sha256(value.encode()).hexdigest()
                     return value
         raise ValueError("模型响应中断，未确认终态")

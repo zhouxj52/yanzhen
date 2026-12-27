@@ -101,6 +101,8 @@ async def _complete(parent, task, data, schema):
         flow.add_connection(a, b)
     metadata = {'framework': 'openjiuwen', 'sdk_version': SDK_VERSION, 'workflow_id': workflow_id,
                 'model_provider': status['model_provider'], 'nodes': events, 'native_tools': []}
+    if status["model_provider"] in ("opencode_free", "openbmb_free"):
+        metadata["http_protocol"] = 1
     parent.calls[-1]['runtime'] = metadata
     timeout = 210
     if status['model_provider'] == 'codex_sol':

@@ -1029,9 +1029,8 @@ class Job:
             ):
                 from .pilot import mandate
 
-                plan["pilot"] = mandate(self.scope.report, self.target, detailed=(
-                    os.getenv("YZ_OPENJIUWEN_MODEL_PROVIDER")=="codex_sol"
-                ))
+                # The execution policy binds goals and operations regardless of provider.
+                plan["pilot"] = mandate(self.scope.report, self.target, detailed=True)
         self.state.update(plan=plan, digest=digest(plan))
         self.state["design_review"] = []
         for call in self.state.get("model", {}).get("calls", []):

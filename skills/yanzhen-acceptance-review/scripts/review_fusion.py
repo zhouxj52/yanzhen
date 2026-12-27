@@ -406,6 +406,57 @@ def blocked_prefix(actual, intended, traces, result, coverage, decision):
     return True
 
 
+def verify_http_call(c, leaf, records, seen):
+    """Match a public HTTP provider event independently of application success."""
+    runtime = c.get("runtime") or {}
+    provider = leaf.get("provider")
+    model = {"openbmb_free": "MiniCPM5-15B-A2.5B", "opencode_free": "deepseek-v4.1-flash-free"}
+    check(type(runtime.get("http_protocol")) is int and runtime["http_protocol"] == 1
+          and provider in model and type(leaf.get("http_protocol")) is int
+          and leaf["http_protocol"] == 1 and leaf["requested_model"] == model[provider]
+          and runtime.get("model_provider") == provider and runtime["native_tools"] == []
+          and c["provider"] == runtime["framework"] == "openjiuwen" and c["task"] == leaf["task"]
+          and re.fullmatch("[a-f0-9]{32}", leaf["call_id"])
+          and leaf["call_record"] == leaf["call_id"] + ".json", "公开模型身份不符")
+    matches = [r for r in records if r["metadata"] == leaf]
+    check(len(matches) == 1, "模型回执缺失或重复")
+    for key in ("call_id", "request_id", "response_id"):
+        if value := leaf.get(key):
+            check(isinstance(value, str) and (key, value) not in seen, "模型回执标识重复")
+            seen.add((key, value))
+    status = leaf.get("http_status")
+    sent = leaf["request_sent"]
+    outcome = leaf["outcome"]
+    terminal = leaf.get("response_event")
+    check(type(sent) is bool and (status is None or type(status) is int and 100 <= status < 600)
+          and terminal in (None, "complete", "error") and (not terminal or sent and status == 200)
+          and (sent or status is None and not leaf.get("request_id") and not leaf.get("response_id")),
+          "公开模型派发和响应记录不一致")
+    if outcome != "completed":
+        expected = "not_sent" if not sent else (
+            "rejected" if terminal or status in (400,401,402,403,404,405,413,415,422,429) else "unknown")
+        check(leaf["status"] == c["status"] == "error" and expected == outcome
+              and "answer_digest" not in leaf, "错误调用不能计作完成或无故重派")
+        return
+    check(sent and terminal == "complete" and leaf["status"] == "completed"
+          and matches[0].get("source") == "model_candidate"
+          and digest(matches[0]["unvalidated_model_candidate"]) == leaf["answer_digest"]
+          and re.fullmatch("[a-f0-9]{64}", leaf["prompt_sha256"])
+          and re.fullmatch("[a-f0-9]{64}", leaf["response_sha256"]) and leaf.get("request_id"),
+          "公开模型答复缺少有效回执")
+    if provider == "openbmb_free":
+        check(leaf["model"] == model[provider] and leaf["identity_source"] == "space /health"
+              and re.fullmatch("[a-f0-9]{32}", leaf["request_id"]), "模型事件编号或服务身份不符")
+    else:
+        name = leaf["model"].lower()
+        check(leaf.get("response_id") and "deepseek" in name and "flash" in name and "pro" not in name,
+              "上游未确认免费 Flash 身份")
+    if c["status"] == "completed":
+        check(c["usage"] == leaf["usage"] and [(v["node"], v["state"]) for v in runtime["nodes"]] ==
+              [(node, phase) for node in ("request","model_planning","schema_validation","return")
+               for phase in ("started","completed")], "公开模型的工作流节点或用量不符")
+
+
 def verify_sol_calls(s):
     """Reconcile Codex with local dispatch records, never infer success from tokens."""
     seen = set()
@@ -419,6 +470,15 @@ def verify_sol_calls(s):
         for c in usage.get("calls", []):
             leaf = c.get("underlying_call") or {}
             runtime = c.get("runtime") or {}
+            if "http_protocol" in leaf or "http_protocol" in runtime:
+                if not leaf:
+                    check(c.get("status") == "error" and not c.get("request_sent")
+                          and runtime.get("model_provider") in ("opencode_free", "openbmb_free")
+                          and type(runtime["http_protocol"]) is int and runtime["http_protocol"] == 1,
+                          "缺少底层公开模型调用")
+                else:
+                    verify_http_call(c, leaf, records, seen)
+                continue
             if "codex_sol" not in {runtime.get("model_provider"), leaf.get("provider")} and not (
                 leaf.get("profile") == "codex-stdio-text/1" or leaf.get("model") == "gpt-6.2-sol"
             ):
