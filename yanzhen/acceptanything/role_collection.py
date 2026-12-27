@@ -13,7 +13,6 @@ import re
 import secrets
 import time
 from collections import Counter
-from urllib.parse import urlsplit
 
 from pydantic import Field
 
@@ -226,15 +225,14 @@ async def go(job, page, path):
 
 
 async def form_at(page, origin, path):
-    hint = await create_buttons.one(page)
-    require(hint, "未发现唯一新建入口")
-    dest = await create_buttons.follow(page, origin, path, hint[1])
+    from .role_preflight import create_entry
+    dest, hint = await create_entry(page, origin, path)
     await page.wait_for_load_state("networkidle", timeout=9000)
     form = page.locator("form:visible[method=post i]")
     require(await form.count() == 1 and page.url == origin + dest, "新建表单不唯一")
     raw = await form.evaluate(matrix_fixture.DOM)
     result = plain(raw, await form.evaluate(EXTRA), origin, path, dest)
-    return dict(result, **hint[1]), form, raw
+    return dict(result, **hint), form, raw
 
 
 async def discover(browser, job, action, ledger):
@@ -243,21 +241,11 @@ async def discover(browser, job, action, ledger):
     try:
         start = await go(job, page, "/")
         require(start.status == 200, "主入口无法确认")
-        entity = matrix_fixture.RIGHT.fullmatch(action["permission"])[1]
+        from . import role_preflight
         links = await page.locator("a[href]").evaluate_all("els=>els.map(e=>e.href)")
-        paths = sorted(
-            {
-                urlsplit(u).path
-                for u in links
-                if u.startswith(origin + "/")
-                and u == origin + urlsplit(u).path
-                and re.fullmatch(
-                    r"/(?:[A-Za-z_-]+/)*" + re.escape(entity) + "/?", urlsplit(u).path
-                )
-                and not DENY.search(u[len(origin) :])
-                and not RESERVED.search(u[len(origin) :])
-            }
-        )
+        paths = role_preflight.routes(origin, links, action["permission"])
+        pair = components(job.sandbox.info)
+        earlier = pair[0]["observed"].get("surfaces") if pair else None
         ledger["links"] = paths
         for path in paths:
             step = {"entry": path}
@@ -270,6 +258,7 @@ async def discover(browser, job, action, ledger):
                 view = await table.evaluate(MANIFEST)
                 require(view["empty"] and view["heads"], "需要空白数据表")
                 shape, _, _ = await form_at(page, origin, path)
+                require(role_preflight.retained(action, earlier, shape), "准备后新建入口或字段发生变化")
                 step.update(form=shape, table=view)
                 yield dict(
                     collection=path,

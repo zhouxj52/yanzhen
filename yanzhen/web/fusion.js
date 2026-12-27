@@ -619,6 +619,24 @@ function routeSummary(ledgers) {
         ).join("\n")) + '</pre></details>').join("") + '</details>';
   }).join("");
 }
+function identitySurvey(attempt) {
+  const survey = attempt.observed?.surfaces;
+  if (!survey) return "";
+  if (survey.unavailable) return '<p class="muted">未能检查业务入口 · '+esc(survey.unavailable)+'</p>';
+  const options = survey.options || [];
+  const ready = options.filter(o => o.probes?.some(t => t.state === "observed")).length;
+  return '<details><summary>身份准备前的只读检查 · '+ready+' / '+options.length+' 项有空白表单</summary>'+
+    options.map(o => {
+      const probes = (o.probes || []).map(t => {
+        const outcome = t.state === "observed"
+          ? t.entry+" · 可填写 "+t.field : [t.path,t.reason || "未确认入口"].join(" · ");
+        return [outcome,t.denied>0 && (t.denied+" 个请求被拦截")].filter(Boolean).join(" · ");
+      });
+      return '<p><b>'+esc([o.choice===attempt.selection?.choice && "已选",o.permission].filter(Boolean).join(" · "))+
+        '</b>　'+esc(probes.join(" / ") || "首页没有匹配链接")+'</p>';
+    }).join("")+'</details>';
+}
+
 function recoveryPanel(s) {
   const env=s.automation?.environment, attempts=env?.recovery || [];
   const cmd=s.automation?.command, result=s.command_result;
@@ -858,7 +876,7 @@ function recoveryPanel(s) {
         const status=opt?.kind==="release_assets" && t.state==="verified" ? "已切换，同源脚本可用" :
           opt?.kind==="release_assets" && t.trial?.state==="rolled_back" ? "保留原实例" : states[t.state]||t.state;
         return '<details><summary>'+esc([methods[opt?.kind]||"恢复评估",status,t.response?.status && "HTTP "+t.response.status, t.after_collection?.count!=null&&t.before_collection?.count!=null&&("记录 "+t.before_collection.count+" → "+t.after_collection.count),(t.trial?.duration_ms??t.duration_ms)!=null && (((t.trial?.duration_ms??t.duration_ms)/1000).toFixed(1)+" s")].filter(Boolean).join(" · "))+
-          '</summary><p>'+esc(t.selection?.purpose || t.error || "")+'</p>'+details("失败现场、候选配置与回执",t)+'</details>';
+          '</summary><p>'+esc(t.selection?.purpose || t.error || "")+'</p>'+identitySurvey(t)+details("失败现场、候选配置与回执",t)+'</details>';
       }).join("")+'</div>');
   }
   if (cmd) {

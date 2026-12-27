@@ -5056,6 +5056,68 @@ def verify_matrix_members(row,action,claims,audit):
           "成员准备存在遗漏或额外写入")
 
 
+def verify_role_surfaces(row,audit):
+    """Validate preparation observations without counting them as business results."""
+    obs=row["observed"]
+    if "surfaces" not in obs and "preflight" not in audit:
+        return  # Earlier sealed archives did not have an optional capability survey.
+    survey=obs.get("surfaces")
+    check(isinstance(survey,dict) and type(survey.get("version")) is int and survey["version"]==1 and
+          survey["snapshot"]==obs["snapshot"] and audit.get("preflight")==digest(survey),
+          "身份准备前的业务入口与版本不一致")
+    options=survey["options"]
+    failure="unavailable" in survey
+    check(len(options)==len(row["options"])>0 and len({q["permission"]for q in options})==len(options),
+          "候选权限与预探测没有一一对应")
+    if failure:
+        check(set(survey)=={"version","snapshot","options","unavailable"} and survey["unavailable"],
+              "预探测中断时出现了页面结论")
+    else:
+        check(set(survey)=={"version","snapshot","options","home","denied"} and survey["home"]==200
+              and type(survey["denied"]) is int and survey["denied"]>=0,"没有预探测主页面回执")
+    for i,(q,action) in enumerate(zip(options,row["options"]),1):
+        permission=action["permission"]
+        match=re.fullmatch(r"permissions?\[([a-z][a-z0-9_-]{1,64})\.(?:view|read)\]",permission)
+        check(match and action.get("form")=="matrix" and permission in obs["group"]["permissions"]
+              and action["kind"]=="local_member" and q["permission"]==permission and q["choice"]==i
+              and type(q["choice"]) is int and set(q)=={"choice","permission","probes"}
+              and isinstance(q["probes"], list), "业务入口候选没有对应读取权限")
+        check(not re.search("(?i)admin|role|account|user|member|group|security|system|setting|bill|auth|log|secret|"
+              "password|key|permission|credential|session|private|backup|token|export|email|audit|invite|report|integration|"
+              "webhook|import|payment|sso|config|file|history|licen[sc]e",match[1]),"不可用于业务验证的权限")
+        paths=[v["path"] for v in q["probes"]]
+        check(paths==sorted(set(paths)) and (not failure or not paths),"预探测入口重复或无导航依据")
+        for v in q["probes"]:
+            path=v["path"]
+            check(re.fullmatch(r"/(?:[A-Za-z_-]+/)*"+re.escape(match[1])+"/?",path)
+                  and not re.search(r"(?i)delete|remove|logout|reset|install|payment|admin|export|import|upload|invite|token|password|checkout",path)
+                  and type(v["denied"]) is int and v["denied"]>=0,"预探测超出候选资源")
+            if v["state"]=="unavailable":
+                check(v.get("reason") and set(v)<={"path","state","denied","status","reason"},
+                      "无法使用的入口不应具有表单结论")
+            else:
+                check(v["state"]=="observed" and v["status"]==200 and v["empty"] is True
+                      and set(v)=={"path","entry","field","state","denied","status","empty","shape"}
+                      and re.fullmatch("(?i)name|title|label|summary|subject|caption|heading",v["field"])
+                      and re.fullmatch(re.escape(path.rstrip("/"))+r"/(?:create|new|add)/?",v["entry"])
+                      and re.fullmatch("[a-f0-9]{64}",v["shape"]),"预探测缺少可核对的空表单")
+
+
+def verify_prepared_surface(setup,option):
+    form=option["form"]
+    if "via" in form:
+        check(form["via"]=="link" and
+              form["button"]==digest(["link",option["collection"],form["path"],form["label"]]),
+              "新建表单链接与集合不符")
+    survey=setup["observed"].get("surfaces")
+    if survey is None:return
+    entry=numbered(survey["options"],setup["selection"]["choice"])
+    offered=[p for p in entry["probes"] if p["state"]=="observed"]
+    check(entry["permission"]==option["permission"] and (not offered or any(
+          p["shape"]==digest(form) and p["path"]==option["collection"] and p["entry"]==form["path"]
+          and p["field"]==form["field"] for p in offered)),"准备前后业务入口或字段不符")
+
+
 def verify_new_members(p, history):
     """Replay member preparation independently; no credential is part of the report."""
     automation = p.get("automation") or {}
@@ -5089,6 +5151,7 @@ def verify_new_members(p, history):
     outlines = {q["id"]: q for q in d["blueprints"]}
     basis = {q["id"]: q["text"] for q in d["obligations"]}
     check(len(claims) == len(obs["claims"]), "重复身份目标")
+    verify_role_surfaces(row,audit)
     for key, q in claims.items():
         bp = outlines[key]
         check(q["refs"] == bp["refs"] and q["refs"] and q["title"] == bp["flow"]["title"]
@@ -8072,6 +8135,7 @@ def verify_role_collection(s,p):
               and not proposed.get("contract") and out is None,"无候选的检查不能计为执行")
         return
     for q in opts:
+        verify_prepared_surface(setup,q)
         path,form=q["collection"],q["form"]
         step=next(t for t in proposed["observed"] if t["entry"]==path)
         permission=re.fullmatch(r"permissions?\[([a-z][a-z0-9_-]{1,64})\.(?:read|view)\]",q["permission"])

@@ -641,6 +641,15 @@ async def prepare(sb, report, model, save):
                 # A model attempt has its own deadline. Slow responses must not consume
                 # the browser budget for preparing and proving both new identities.
                 timer.reschedule(None)
+                if login:
+                    from . import role_preflight
+                    # Separate read-only contexts have bounded individual waits.
+                    # A missing form is an observation, never an instruction to
+                    # cancel other candidate roles or unrelated checks.
+                    observed["surfaces"] = await role_preflight.observe(
+                        browser, sb, actions, save
+                    )
+                    audit["preflight"] = digest(observed["surfaces"])
                 choice = await recovery.choose(model, history, observed, actions, save)
                 timer.reschedule(asyncio.get_running_loop().time() + 120)
                 row = history[-1]
