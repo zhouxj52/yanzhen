@@ -52,7 +52,7 @@ class ModelClient:
             raise ModelUnavailable("Model call budget exhausted")
         started = time.monotonic()
         entry = {"task":task, "provider":self.provider, "status":"started",'request_sent':False}
-        if task in {"assemble_environment", "restore_environment", "transfer_plan", "visibility_plan", "autonomous_business", "continue_business", "broadcast_journey", "documented_readback", "business_outline", "linked_view_plan", "role_collection_plan"}:
+        if task in {"assemble_environment", "restore_environment", "transfer_plan", "visibility_plan", "autonomous_business", "continue_business", "broadcast_journey", "documented_readback", "business_outline", "linked_view_plan", "role_collection_plan", "interaction"}:
             from .schema import digest
             entry["input_digest"] = digest(data)
         reservation = None

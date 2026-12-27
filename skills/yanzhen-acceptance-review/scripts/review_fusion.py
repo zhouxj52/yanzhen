@@ -967,6 +967,36 @@ def check_filter_trial(p, d, j, row, decision, c, option, acts):
     return [query["edit"]] * 2
 
 
+def verify_navigation_feedback(row,receipt,prior,j,items,calls,previous):
+    if row.get("mode")=="collection":
+        return
+    if j.get("navigation_version")!=3:
+        check("input_digest" not in receipt and "navigation_prompt" not in j,"表单探索协议有变化")
+        return
+    index=receipt["call"]
+    call=numbered(calls,index)
+    report=[]
+    for view in prior+[row]:
+        if view.get("actor")!=row["actor"] or view.get("mode")=="collection":
+            continue
+        forms=sum(o["kind"]!="open" for o in view["options"])
+        bound=previous if view is row else view.get("decisions",[])
+        fact=dict(path=view["path"],status=view.get("status"),forms=forms,
+                  unmatched=sum(x["reason"]=="no_matching_intent" for x in view.get("filtered",[])),
+                  links=len(view["options"])-forms,bound=sum(bool(r.get("case")) for r in bound))
+        if view.get("denied"):fact["denied"]=view["denied"]
+        if view.get("error"):fact["interrupted"]=True
+        if view.get("arrived_from"):fact["from_path"]=view["arrived_from"]
+        report.append(fact)
+    payload=dict(instruction=j["navigation_prompt"],actor=row["actor"],readers=j["actors"],
+                 options={i:v for i,v in enumerate(receipt["options"],1)},
+                 requirements={i:items[k]["text"] for i,k in enumerate(j["sources"],1)},
+                 history=report)
+    proof=call.get("underlying_call")
+    check(call["task"]=="interaction" and digest(payload)==receipt["input_digest"]==call["input_digest"]
+          and (not proof or proof["input_digest"]==receipt["input_digest"]),"实际表单历史、选项或身份与模型所见不同")
+
+
 def verify_interactions(s, p, d):
     j = d.get("interaction")
     cases = {c["id"]: c for c in d["cases"] if c["kind"] == "interactive"}
@@ -980,14 +1010,16 @@ def verify_interactions(s, p, d):
         and set(j["actors"]) == {"anonymous", *p["target"]["identities"]},
         "表单发现记录损坏",
     )
-    for row in j["steps"]:
+    for pos,row in enumerate(j["steps"]):
         check(
             row["parent"] == parent and row["actor"] in j["actors"],
             "表单规划上下文错误",
         )
         parent = digest(row)
         options = list(row["options"])
-        for r in row.get("decisions", []):
+        for turn,r in enumerate(row.get("decisions", [])):
+            verify_navigation_feedback(row,r,j["steps"][:pos],j,items,
+                                       (s.get("model") or {}).get("calls", []),row["decisions"][:turn])
             sources = j["sources"]
             if row.get("mode") == "collection" and r["sources"] != sources:
                 check(
@@ -3117,6 +3149,30 @@ def review_record_history(steps):
     return data
 
 
+def review_view_denial(row,j):
+    record=row["restricted_view"]
+    n=row["call"]
+    choice=row["move"]["choice"]
+    check(type(n) is int and type(choice) is int and n>0
+          and row["actor"]==row["before"]["actor"]==record["actor"]
+          and row["action"]==numbered(row["choices"],choice)
+          and row["move"]["state"]=="continue" and row["status"]=="blocked"
+          and row["action"]["kind"]=="open" and row["action"].get("source")!="created_record"
+          and record["kind"]=="navigation_only" and record["document"]==row["http"]==200
+          and record["path"]==row["action"]["path"]
+          and record["path"] not in ("[private]",row["before"]["path"])
+          and record["denied"] and all(
+              item==dict(actor=row["actor"],reason="background_write",resource=item["resource"])
+              and item["resource"] in ("fetch","xhr") for item in record["denied"])
+          and set(record)=={"actor","path","document","denied","kind","scene"}
+          and record["scene"]["empty"] is False and row.get("reason")
+          and not set(row)&{"after","object_receipt","record_read","marker","api_counts","authorization_success"}
+          and row["authorization"]==digest([j["parent"],row["actor"],row["goal"],row["action"],row["input_digest"],n,
+                                            *([row["notice_recheck"]] if "notice_recheck" in row else [])]),
+          "被拦截的请求只能保留页面线索")
+    check(numbered(row["batch"],row["move"]["goal"])==row["goal"], "页面线索目标不符")
+
+
 def verify_pilot_inputs(policy, discovery, j):
     """Reconstruct the exact sanitized planning request for each decision.
     A matching call id alone cannot validate later edits to a site's state.
@@ -3161,14 +3217,28 @@ def verify_pilot_inputs(policy, discovery, j):
             check(any(x["after"]==cursor and x["reason"]=="batch_boundary"
                       for x in j["client_resets"]), "分组前未隔离浏览器客户端")
         batch={str(i):goals[key] for i,key in enumerate(b["goals"],1)}
+        compressed="context_version" in policy
+        if compressed:
+            check(type(policy["context_version"]) is int and policy["context_version"]==1,
+                  "未知的目标编号方案")
+            refs=list(dict.fromkeys(ref for g in batch.values() for ref in g["refs"]))
+            lookup={key:i for i,key in enumerate(refs,1)}
+            goal_ids={key:i for i,key in enumerate(b["goals"],1)}
+            mapped={index:{**{k:v for k,v in goal.items() if k not in ("refs","id")},
+                           "refs":[lookup[v] for v in goal["refs"]]}
+                    for index,goal in batch.items()}
+            mapping_digest=digest([list(batch.values()),refs])
         history=[]
         for r in steps[cursor:cursor+b["decisions"]]:
             for view in [r.get("before") or {},r.get("after") or {}]:
                 if "view_id" in view:
                     check(policy.get("local_views")==1 and positive_id(view["view_id"])
                           and "#" not in view["path"],"页面状态编号缺少授权或无效")
-            raw=r["before"].get("scene")
-            if raw is not None:
+            if "restricted_view" in r:
+                check(compressed and r["refs"]==goals[r["goal"]]["refs"],"页面线索未授权")
+                review_view_denial(r,j)
+            for raw in [r["before"].get("scene"),r.get("restricted_view",{}).get("scene")]:
+                if raw is None:continue
                 counters={"dialogs","controls","forms","alerts","required","invalid","busy","additional_headings"}
                 if "notice_version" in policy:
                     counters.add("notice_controls")
@@ -3203,8 +3273,15 @@ def verify_pilot_inputs(policy, discovery, j):
                         pending_checks=r["pending_checks"],objects=r["memory"],history=history[-10:],
                         choices={str(i):o for i,o in enumerate(r["choices"],1)},
                         earlier_obstacles=r["earlier_obstacles"],**r["context"])
+            if compressed:
+                check(r["goal_map"]==mapping_digest and r["batch"]==b["goals"], "目标与引用编号有变化")
+                prompt["goals"]=mapped
+                prompt["history"]=[{**item,"goal":goal_ids[item["goal"]]} if "goal" in item else item
+                                   for item in history[-10:]]
+            else:
+                check("goal_map" not in r,"旧批次不能借用目标映射")
             check(digest(prompt)==r["input_digest"],"规划现场、候选入口或历史记录与实际模型输入不符")
-            history.append({k:r[k] for k in ("actor","action","goal","status","reason","after","http") if k in r})
+            history.append({k:r[k] for k in ("actor","action","goal","status","reason","restricted_view","after","http") if k in r})
             cursor+=1
         if b["stop"]=="model_stop":
             check(b["decisions"]>0 and steps[cursor-1]["status"]=="stop","停止依据缺失")

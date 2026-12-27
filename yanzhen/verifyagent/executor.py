@@ -57,6 +57,8 @@ class ToolExecutor:
         self.current_action = "setup"
         self.current_contract = ""
         self.blocks = []
+        # Code only. Never persist attempted URLs, bodies, or headers.
+        self.denial_receipts = []
         self.denied_assets = []
         self.response_tasks = []
         self.bindings = False
@@ -189,6 +191,15 @@ class ToolExecutor:
                     self.denied_assets.append({"type":"image","decision":"blocked","reason":"external_origin"})
                 else:
                     self.blocks.append(self.redact(str(exc)))
+                    reason = "other"
+                    if (self.bindings and self.policy.base_origin in MANAGED_ORIGINS
+                            and request.method=="POST" and request.resource_type in ("fetch","xhr")
+                            and str(exc)=="Browser write has no action approval"):
+                        # Only reached after same-origin validation. The POST
+                        # remains blocked, even if the document itself loaded.
+                        reason = "background_write"
+                    self.denial_receipts.append({"reason":reason, "actor":actor,
+                                                  "resource":request.resource_type})
                 await route.abort("blockedbyclient")
 
         await context.route("**/*", gate)

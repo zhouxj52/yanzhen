@@ -18,6 +18,7 @@ from playwright.async_api import Error as BrowserError
 from pydantic import Field, StrictInt
 
 from .. import store
+from . import planning_context
 from ..verifyagent.executor import ToolExecutor
 from ..verifyagent.planning import ModelClient
 from ..verifyagent.pointers import count_rows
@@ -114,7 +115,7 @@ def mandate(discovery, target, *, detailed=False):
     """Bind the goal inventory and actor pool before any exploration."""
     return {
         "version": 2,
-        **({"decision_version":2,"scene_version":1,"request_scope":"batch","handoff_version":1,"local_views":1,"object_reads":1,"control_reads":1,"form_version":1,"record_version":1,"navigation_memory":1,"notice_version":1} if detailed else {}),
+        **({"decision_version":2,"scene_version":1,"request_scope":"batch","handoff_version":1,"local_views":1,"object_reads":1,"control_reads":1,"form_version":1,"record_version":1,"navigation_memory":1,"notice_version":1,"context_version":1} if detailed else {}),
         **({"session_entry": discovery["session_entry"]} if discovery.get("session_entry") else {}),
         **({"test_identities": discovery["test_identities"]} if detailed and discovery.get("test_identities") else {}),
         **({"reference_data": discovery["reference_data"]} if detailed and discovery.get("reference_data") else {}),
@@ -511,7 +512,7 @@ class Explorer:
         # Old sealed policies must never silently acquire new tools.
         self.reader = None
         self.created_records, self.trail = {}, None
-        for version in ("role_recheck", "notice_version", "field_recheck", "observation_version"):
+        for version in ("context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
             if version not in policy:
                 current.pop(version, None)
         if "record_version" not in policy:
@@ -1019,6 +1020,7 @@ class Explorer:
         stale = 0
         seen = set()
         history = []
+        observed_restricted = set()
         start = len(j["steps"])
         # Retain one route back to a form the model saw and left. A link must
         # still be offered by a fresh snapshot. We never synthesize a URL.
@@ -1305,6 +1307,13 @@ class Explorer:
                             "按目标选择是否需要时长。server_table.fields=matched 仅表示两次返回的同一标记行字段匹配。"
                             "difference 是字段差异，unstable 是两次读回不一致，unverified 为证据不足。"
                         )
+                if self.policy.get("context_version")==1:
+                    prompt["instruction"]+=(
+                        "goals 的键是本批目标编号，refs 是本批原文编号，history.goal 与目标同号。"
+                        "restricted_view 仅说明页面有可见内容，但它发起的未授权后台写请求已被拦截。"
+                        "不得当成读回或执行成功。可从当前页面另选可行入口，不要尝试放行请求。"
+                    )
+                    prompt["goals"],prompt["history"],mapping_digest = planning_context.references(group,history[-10:])
                 j.setdefault("instructions",prompt["instruction"])
             row = {
                 "actor": self.actor,
@@ -1322,6 +1331,8 @@ class Explorer:
             }
             if self.policy.get("scene_version")==1:
                 row["context"] = {key: prompt[key] for key in ("recent_client_resets","evidence")}
+                if self.policy.get("context_version")==1:
+                    row["goal_map"] = mapping_digest
             if detailed:
                 row["earlier_obstacles"]=prompt["earlier_obstacles"]
             j["steps"].append(row)
@@ -1425,10 +1436,16 @@ class Explorer:
                             after = before
                         else:
                             after, _ = await self.ui_snapshot()
-                        require(
-                            len(self.tool.blocks) == block,
-                            "页面请求受限，无法核实完整操作",
-                        )
+                        if len(self.tool.blocks)!=block:
+                            if (self.policy.get("context_version")==1 and
+                                    len(self.tool.denial_receipts)==len(self.tool.blocks)):
+                                glimpse=planning_context.blocked_view(
+                                    row,after,self.tool.denial_receipts[block:]
+                                )
+                                if glimpse:
+                                    row["restricted_view"]=glimpse
+                                    raise ValueError("页面已加载，后台写请求被拦截，仅作入口线索")
+                            raise ValueError("页面请求受限，无法核实完整操作")
                 if act["kind"] in ("create", "create_api"):
                     self.uncertain.discard(act["path"])
                 if act.get("source") == "created_record":
@@ -1511,6 +1528,7 @@ class Explorer:
                         "goal",
                         "status",
                         "reason",
+                        "restricted_view",
                         "after",
                         "http",
                     )
@@ -1534,7 +1552,7 @@ class Explorer:
                 elif row["action"]["kind"] not in ("read_api", "switch"):
                     tried.setdefault(fingerprint, set()).add(digest(row["action"]))
             key = digest([fingerprint, row.get("action")])
-            stale = stale + 1 if key in seen or row["status"] == "blocked" else 0
+            stale = planning_context.stalled(seen, stale, key, row, observed_restricted)
             seen.add(key)
             if stale >= 3:
                 return "no_progress"
