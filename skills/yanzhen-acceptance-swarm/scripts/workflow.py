@@ -138,6 +138,7 @@ def valid_receipt(data):
             "role_recheck",
             "server_table",
             "record_fields",
+            "prior_record",
             "detail_pair",
             "other",
         ):
@@ -149,6 +150,8 @@ def valid_receipt(data):
                 "observed",
                 "returned",
                 "matched",
+                "retained",
+                "incomplete",
                 "control_forbidden",
                 "control_missing",
                 "both_visible",
@@ -222,7 +225,8 @@ async def run(args):
                 prompt(
                     "核对执行终态与复核证据，区分内部一致与独立来源。scoped_observations 是各类局部观测，"
                     "同一业务可对应多项，不能相加作为用例数或作为放行依据。control_missing 表示 404，"
-                    "不证明拒绝访问。returned 表示服务端返回，matched 表示字段吻合，均不证明页面可见。",
+                    "不证明拒绝访问。returned 表示服务端返回，matched 表示字段吻合，均不证明页面可见。"
+                    "prior_record 的 retained 只说明追加样本前后读取的首条记录编号和已提交字段保持一致。",
                     evidence,
                 ),
                 label="执行证据",

@@ -34,6 +34,7 @@ def observations(initial):
         "role_recheck",
         "server_table",
         "record_fields",
+        "prior_record",
         "detail_pair",
     }
     states = {
@@ -41,6 +42,8 @@ def observations(initial):
         "observed",
         "returned",
         "matched",
+        "retained",
+        "incomplete",
         "control_forbidden",
         "control_missing",
         "both_visible",

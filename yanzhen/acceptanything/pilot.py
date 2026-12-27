@@ -1243,7 +1243,8 @@ class Explorer:
                 if self.policy.get("object_reads")==1:
                     prompt["instruction"]+=(
                         "revisit 用当前角色的全新会话只读复查同次任务已创建的对象，root 与 step 是不含原值的凭据编号，step=0 表示父对象。"
-                        "sample=control 表示未操作的对照对象。history 中的 same_object 为真才表示重读身份和字段一致。"
+                        "sample=control 表示未操作的对照对象，second 表示单独创建的第二组样本。"
+                        "initial=retained 表示第二组写入前后首组已提交字段仍一致。history 中的 same_object 为真才表示重读身份和字段一致。"
                         "复查不计入新业务操作，不能单独据此用 observed 停止。只为具体的缺失证据选择复查，不必重复已有的角色对照。"
                         "当候选只有导航或文档时，避免逐个遍历相似入口。找不到关联操作就说明缺少的前提，优先处理其他目标。"
                     )

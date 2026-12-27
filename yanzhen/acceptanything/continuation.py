@@ -23,6 +23,10 @@ RULES = (
     "sample=target 表示新建业务对象。需要对照时，先选同一集合的 sample=control，创建另一条不同的对象。"
     "只有需要在父对象下执行后续动作且反例需要未操作对照时才创建对照，先准备对照再做子操作。"
     "有 comparator 的操作会自动在未操作的父对象下前后读取同一子集合。没有对照时不得声称检查过。"
+    "若用例需要两组不同的实际写入，用 sample=second 新建第二组正例。先完成第一组 target，"
+    "再为第二组创建所需的父对象和被引用对象，均选 second，最后对第二组执行同类操作。"
+    "sample=control 只能作为未操作对照，不能代替第二组。initial=retained 仅说明第二次写入前后"
+    "已复查第一条记录编号和提交字段，没有覆盖全部业务结果。标记可区分样本，不能代替产品指定的语义。"
     "goal 和 operation 分别填 goals、options 对应的从 1 开始的编号。"
     "结合上一步的状态与新观察决定继续、换角色或换路径，不能重试不确定写入。"
     "只有当有依据的任务已完成或无法推进时，actor 选 stop 且两个编号都填 0。"
@@ -147,6 +151,7 @@ def draw(frozen, group, c, history):
                 action=r["operation"]["collection"],
                 sample=r["operation"]["sample"],
                 paired=r["paired"],
+                **({"initial": r["initial"]} if "initial" in r else {}),
                 actor=r["selection"]["actor"],
                 statuses={e["phase"]: e.get("status") for e in r["events"]},
                 readback=r["readback"],
@@ -172,9 +177,32 @@ async def transaction(job, case, parent, history, row, save):
     )
     control = case["control"]
     marker = "qa" + secrets.token_hex(8)
-    path, values, form = sc.materialize(
-        op, parent["object_id"], sc.inventory(history), marker
-    )
+    primary = sc.inventory(history)
+    second = op["sample"] == "second"
+    active = sc.inventory(history, "second") if second else primary
+    path, values, form = sc.materialize(op, parent["object_id"], active, marker)
+    initial = None
+    if second:
+        first = primary[op["collection"]]
+        _, prior_ids, prior_body = sc.materialize(
+            first["operation"], parent["object_id"], primary, first["marker"]
+        )
+        prior_url = sc.fill(op["detail"], [*prior_ids, first["object_id"]])
+        require(
+            first["chain"] == digest(first["events"])
+            and first["form_sha256"] == digest(prior_body)
+            and actor in first["readers"]
+            and (path, form) != (first["path"], prior_body)
+            and marker not in {record.get("marker") for record in history},
+            "两组提交必须可以区分，并锁定同一首条记录",
+        )
+        initial = row["previous"] = dict(
+            call=first["call"],
+            path=prior_url,
+            object_id=first["object_id"],
+            fields_sha256=digest(prior_body),
+            chain=first["chain"],
+        )
     row.update(marker=marker, control=control, form_sha256=digest(form), path=path)
     comparison = None
     if op["comparator"]:
@@ -216,11 +244,13 @@ async def transaction(job, case, parent, history, row, save):
         save()
         started = time.monotonic()
         try:
+            comparing = phase.startswith("previous_")
+            tag = first["marker"] if comparing else marker
             meta, data = await transfer.request(
-                job, who, event["method"], target, body, marker=marker
+                job, who, event["method"], target, body, marker=tag
             )
             event.update(meta)
-            event["marker_in_body"] |= marker in str(data)
+            event["marker_in_body"] |= tag in str(data)
             if (
                 phase in ("before", "sibling_before", "sibling_after", "sibling_repeat")
                 and event["status"] == 200
@@ -241,7 +271,7 @@ async def transaction(job, case, parent, history, row, save):
                 "control_session",
                 "control_session_repeat",
             ):
-                event.update(proof(form, data))
+                event.update(proof(prior_body if comparing else form, data))
             event.update(state="observed")
         except Exception as exc:
             event.update(
@@ -255,16 +285,25 @@ async def transaction(job, case, parent, history, row, save):
 
     before = await step("before", writer, path)
     require(before.get("hits") == 0 and not before["marker_in_body"], "对象基线不可用")
-    if op["sample"] == "control":
+    if op["sample"] == "control" or second and first["path"] == path:
         require(
-            sc.inventory(history)[op["collection"]]["object_id"] in before["ids"],
+            primary[op["collection"]]["object_id"] in before["ids"],
             "同一范围内没有看到目标对象",
         )
+    if second and (control_row := sc.controls(history).get(op["collection"])):
+        if control_row["path"] == path:
+            require(
+                control_row["object_id"] in before["ids"],
+                "未重新观察到同范围的对照样本",
+            )
     if comparison:
         sibling = await step("sibling_before", writer, comparison)
         require(
             sibling.get("hits") == 0 and not sibling["marker_in_body"], "对照基线不完整"
         )
+    if initial:
+        prior = await step("previous_before", writer, prior_url)
+        require(same_initial(initial, prior), "第一次写入的对象或关键字段不一致")
     created = await step("create", writer, path, form)
     uid = created.get("object_id")
     require(
@@ -284,13 +323,46 @@ async def transaction(job, case, parent, history, row, save):
     await step("control_read", control, url)
     if comparison:
         await step("sibling_after", writer, comparison)
+    if initial:
+        await step("previous_after", writer, prior_url)
     await step("writer_repeat", writer, url)
     await step("peer_repeat", peer, url)
     await step("control_repeat", control, url)
     if comparison:
         await step("sibling_repeat", writer, comparison)
+    if initial:
+        await step("previous_repeat", writer, prior_url)
     if control != "anonymous":
         await step("control_session_repeat", control, case["path"])
+
+
+def same_initial(first, event):
+    return (
+        event.get("state") == "observed"
+        and event.get("method") == "GET"
+        and event.get("status") == 200
+        and event.get("matched") is True
+        and event.get("object_id") == first["object_id"]
+        and event.get("path") == first["path"]
+        and event.get("fields_sha256") == first["fields_sha256"]
+    )
+
+
+def initial_state(row):
+    events = [e for e in row["events"] if e["phase"].startswith("previous_")]
+    if (
+        not row["readback"]
+        or not row.get("previous")
+        or [e["phase"] for e in events]
+        != ["previous_before", "previous_after", "previous_repeat"]
+        or any(e.get("state") != "observed" or e.get("status") != 200 for e in events)
+    ):
+        return "incomplete"
+    return (
+        "retained"
+        if all(same_initial(row["previous"], e) for e in events)
+        else "difference"
+    )
 
 
 def comparison_state(row):
@@ -361,7 +433,9 @@ async def run(job, save):
             try:
                 c, parent = verified_root(s, root)
                 require(
-                    root["operations"]
+                    type(root.get("paired_samples")) is int
+                    and root["paired_samples"] == 1
+                    and root["operations"]
                     == sc.operations(
                         c,
                         job.sandbox.info["state"]["paths"],
@@ -415,6 +489,14 @@ async def run(job, save):
                             row["error"] = type(exc).__name__
                         row.update(**observed(row))
                         row.update(paired=comparison_state(row))
+                        if op["sample"] == "second":
+                            row.update(initial=initial_state(row))
+                            if row["initial"] != "retained":
+                                job.gap(
+                                    "continuation",
+                                    "首条记录未能稳定复读 " + op["collection"],
+                                    kind="execution",
+                                )
                         if row["paired"] in ("incomplete", "difference"):
                             job.gap(
                                 "continuation",
@@ -462,18 +544,36 @@ async def run(job, save):
 
 def comparison_samples(row):
     """Expose the observed control collection only when all three samples resolve."""
-    events=[e for e in row["events"] if e.get("phase","").startswith("sibling_")]
-    if comparison_state(row)!="unchanged_ids" or any(
-        e.get("method")!="GET" or e.get("scope",{}).get("partial") is not False
-        or type(e.get("count")) is not int or e["count"]!=len(e["ids"])
-        or not all(sc.rc.ident(k) for k in e["ids"]) or len(set(e["ids"]))!=len(e["ids"])
-        or type(e.get("hits")) is not int or e["hits"]!=0 or e.get("marker_in_body") is not False
-        or e.get("actor")!=events[0]["actor"] for e in events
+    events = [e for e in row["events"] if e.get("phase", "").startswith("sibling_")]
+    if comparison_state(row) != "unchanged_ids" or any(
+        e.get("method") != "GET"
+        or e.get("scope", {}).get("partial") is not False
+        or type(e.get("count")) is not int
+        or e["count"] != len(e["ids"])
+        or not all(sc.rc.ident(k) for k in e["ids"])
+        or len(set(e["ids"])) != len(e["ids"])
+        or type(e.get("hits")) is not int
+        or e["hits"] != 0
+        or e.get("marker_in_body") is not False
+        or e.get("actor") != events[0]["actor"]
+        for e in events
     ):
         return None
-    return dict(actor=events[0]["actor"],reference="control",field="ids",samples=[
-        dict(phase=e["phase"].removeprefix("sibling_"),status=e["status"],count=e["count"],
-             matches=e["hits"],ids_digest=digest(sorted(e["ids"]))) for e in events])
+    return dict(
+        actor=events[0]["actor"],
+        reference="control",
+        field="ids",
+        samples=[
+            dict(
+                phase=e["phase"].removeprefix("sibling_"),
+                status=e["status"],
+                count=e["count"],
+                matches=e["hits"],
+                ids_digest=digest(sorted(e["ids"])),
+            )
+            for e in events
+        ],
+    )
 
 
 def handoff(s, *, witnessed=False):
@@ -483,7 +583,7 @@ def handoff(s, *, witnessed=False):
         f["contract"]: f for f in (s.get("scenario_execution") or {}).get("flows", [])
     }
     summaries = []
-    for index,case in enumerate(roots,1):
+    for index, case in enumerate(roots, 1):
         key = digest(case["contract"])
         try:
             c, parent = verified_root(s, {"contract": key})
@@ -498,12 +598,12 @@ def handoff(s, *, witnessed=False):
             actions=[],
         )
         if witnessed:
-            recap["root"]=index
+            recap["root"] = index
         summaries.append(recap)
         flow = observed_by_contract.get(key)
         if not flow or flow.get("parent_chain") != parent["chain"]:
             continue
-        for number,row in enumerate(flow.get("rounds", []),1):
+        for number, row in enumerate(flow.get("rounds", []), 1):
             if row.get("state") != "observed" or row.get("chain") != digest(
                 row["events"]
             ):
@@ -521,13 +621,28 @@ def handoff(s, *, witnessed=False):
                     cross_role=facts["cross_role"],
                     contrast=facts["contrast"],
                     paired=comparison_state(row),
-                    **(dict(step=number,controls=comparison_samples(row)) if witnessed else {}),
+                    **(
+                        {"initial": initial_state(row)}
+                        if op["sample"] == "second"
+                        else {}
+                    ),
+                    **(
+                        dict(step=number, controls=comparison_samples(row))
+                        if witnessed
+                        else {}
+                    ),
                 )
             )
-    if (trial := s.get("broadcast_result")) and trial.get("chain") == digest(trial.get("events")):
+    if (trial := s.get("broadcast_result")) and trial.get("chain") == digest(
+        trial.get("events")
+    ):
         from .stream_trial import summary
+
         summaries.append(summary(trial))
-    if (pairs := s.get("pairs_result")) and pairs.get("chain")==digest(pairs.get("trials")):
+    if (pairs := s.get("pairs_result")) and pairs.get("chain") == digest(
+        pairs.get("trials")
+    ):
         from .documented_pairs import summary as pair_summary
+
         summaries.append(pair_summary(pairs))
     return summaries

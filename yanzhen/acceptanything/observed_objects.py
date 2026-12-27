@@ -198,7 +198,12 @@ def objects(state):
                         "未复核子对象",
                     )
                     _, ids, form = scenario.materialize(
-                        op, uid, scenario.inventory(past), row["marker"]
+                        op,
+                        uid,
+                        scenario.inventory(
+                            past, "second" if op["sample"] == "second" else "target"
+                        ),
+                        row["marker"],
                     )
                     dest = scenario.fill(op["detail"], [*ids, row["object_id"]])
                     require(

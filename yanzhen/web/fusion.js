@@ -692,6 +692,7 @@ function recoveryPanel(s) {
     const actors={creator:"创建者",participant:"参与者",stop:"停止探索"};
     const phases={before:"写入前",create:"写入",writer_read:"写入者读回",writer_repeat:"写入者复读",
       peer_read:"另一身份读回",peer_repeat:"另一身份复读",control_read:"对照读取",control_repeat:"对照复读",
+      previous_before:"首条记录基线",previous_after:"写入后回查首条",previous_repeat:"复读首条记录",
       control_session:"对照会话",control_session_repeat:"对照会话复查",sibling_before:"对照样本初始",sibling_after:"对照样本复查",sibling_repeat:"对照样本复读"};
     const paired={difference:"对照出现差异",unchanged_ids:"对照集合编号未变化",incomplete:"对照未完成"};
     const drafts=new Map((s.automation?.discovery?.blueprints||[]).map(v=>[v.id,v]));
@@ -701,7 +702,8 @@ function recoveryPanel(s) {
         (f.rounds||[]).map(row=>{
           const action=row.selection, draft=drafts.get(row.goal), op=row.operation;
           const summary=[actors[action?.actor],action?.purpose||row.error||"等待决策",
-            op?.sample==="control"&&"对照样本",row.object_id!=null&&"对象 #"+row.object_id,
+            op?.sample==="control"&&"对照样本",op?.sample==="second"&&"第二组样本",
+            previousLabel[row.initial],row.object_id!=null&&"对象 #"+row.object_id,
             row.cross_role?"两种身份均已复读":row.readback?"写入者已复读":op?"尚未核实":null,
             row.contrast&&"对照访问被拒",paired[row.paired]].filter(Boolean);
           return '<details><summary>'+esc(summary.join(" · "))+'</summary>'+
@@ -811,6 +813,11 @@ const actorLabels = {
 };
 const actorLabel = name => Object.hasOwn(actorLabels, name) ? actorLabels[name] : name;
 const pilotAttempts = new Set(["create", "create_api", "search", "enter", "read_api"]);
+const previousLabel = {
+  retained: "首条记录编号与提交字段未变",
+  difference: "首条记录有差异",
+  incomplete: "首条记录复查不完整",
+};
 const contrastLabels = {
   control_missing: "对照身份返回 404", control_forbidden: "对照身份返回 403",
   both_visible: "两个身份均可见", unstable: "与首次读回不一致", unverified: "未核实",
@@ -847,7 +854,7 @@ function draftTraces(s) {
       const outcome = observed ? (r.cross_role ? "跨身份读回" : "写入者读回") :
         r.state === "executing" ? "执行中" : "未核实";
       append(r.goal, "关联操作 " + r.call + " · " + outcome,
-        [r.selection?.purpose, r.path, r.contrast && "对照访问被拒"].filter(Boolean).join(" · "),
+        [r.selection?.purpose, r.path, previousLabel[r.initial], r.contrast && "对照访问被拒"].filter(Boolean).join(" · "),
         {parent:flow.parent_id, round:r}, r.events?.some(e => e.phase === "create" && e.status), observed);
     }
   }

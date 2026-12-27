@@ -2688,6 +2688,7 @@ def prior_business(s, p):
                         detail=dict(step=position,controls=control)
                     steps.append(dict(**detail,goal=x["goal"],collection=x["operation"]["collection"],
                         sample=x["operation"]["sample"],actor=x["selection"]["actor"],
+                        **({"initial":x["initial"]} if x["operation"]["sample"] == "second" else {}),
                         cross_role=x["cross_role"],contrast=x["contrast"],paired=x["paired"]))
         expected.append(dict(collection=c["path"],writer=c["writer"],reader=c["reader"],
             control=c["control"],membership=(c.get("role")or{}).get("name"),actions=steps,
@@ -5772,6 +5773,7 @@ def continuation_catalog(root, contract, paths):
 
 def scenario_menu(root, history):
     active = {}
+    second = {}
     controls = {}
     used = set()
     for row in history:
@@ -5781,7 +5783,12 @@ def scenario_menu(root, history):
         k, sample = op["collection"], op["sample"]
         used.add((k, sample, row["selection"]["actor"]))
         if row["readback"]:
-            (active if sample == "target" else controls)[k] = row
+            if sample == "target":
+                active[k] = row
+            elif sample == "control":
+                controls[k] = row
+            elif sample == "second" and row.get("initial") == "retained":
+                second[k] = row
         if any(
             e["method"] == "POST"
             and e.get("status") not in (400, 401, 403, 404, 405, 422)
@@ -5836,10 +5843,37 @@ def scenario_menu(root, history):
                         comparator=comparator,
                     )
                 )
+    if root.get("paired_samples") == 1:
+        for op in root["operations"]:
+            k = op["collection"]
+            primary = active.get(k)
+            if not primary or primary["paired"] in ("difference", "incomplete"):
+                continue
+            if not set(op["parents"]) <= set(second):
+                continue
+            ref = {}
+            for field, typ in op["references"].items():
+                matches = [key for key, item in second.items() if item["operation"]["entity"] == typ]
+                if len(matches) == 1:
+                    ref[field] = matches[0]
+            if set(ref) != set(op["references"]) or ref != primary["operation"]["bind"]:
+                continue
+            dependencies = [primary] + [second[p] for p in op["parents"] + list(ref.values())]
+            parent = op["parents"][-1] if op["parents"] else None
+            for q in (parent, k):
+                if q in controls:
+                    dependencies.append(controls[q])
+            actors = [
+                a for a in ("creator", "participant")
+                if (k, "second", a) not in used and all(a in d["readers"] for d in dependencies)
+            ]
+            if actors:
+                available.append(dict(**op, actors=actors, bind=ref, sample="second",
+                                      comparator=parent if parent in controls else None))
     return active, controls, available
 
 
-def scenario_transaction(c, root_id, actors, active, controls, r, seen_markers):
+def scenario_transaction(c, root_id, actors, active, controls, r, seen_markers, history=()):
     op = r["operation"]
     writer = r["selection"]["actor"]
     peer = "creator" if writer == "participant" else "participant"
@@ -5863,6 +5897,17 @@ def scenario_transaction(c, root_id, actors, active, controls, r, seen_markers):
         it = iter(values)
         return "/" + re.sub(r"<int:\w+>", lambda _: str(next(it)), template)
 
+    prior = None
+    if op["sample"] == "second":
+        prior = active[op["collection"]]
+        old_path = render(op["detail"], [root_id] + [active[k]["object_id"] for k in op["parents"]] + [prior["object_id"]])
+        check(digest(r["previous"]) == digest(dict(call=prior["call"], path=old_path, object_id=prior["object_id"],
+                                    fields_sha256=prior["form_sha256"], chain=prior["chain"])),
+              "第二组的对照来源不符")
+        active = {v["operation"]["collection"]:v for v in history
+                  if v.get("initial")=="retained" and v["operation"]["sample"]=="second" and v["readback"]}
+    else:
+        check("previous" not in r and "initial" not in r, "无依据的两组样本结论")
     ids = [root_id] + [active[k]["object_id"] for k in op["parents"]]
     path = render(op["collection"], ids)
     body = {k: marker for k in op["markers"]}
@@ -5879,6 +5924,9 @@ def scenario_transaction(c, root_id, actors, active, controls, r, seen_markers):
         check(comparator != path, "对照与目标对象相同")
         pattern.append(("sibling_before", a, comparator))
     check(r.get("comparison") == comparator, "对照范围与已创建对象不一致")
+    if prior:
+        check((path, digest(body)) != (prior["path"], prior["form_sha256"]), "两组写入不可区分")
+        pattern.append(("previous_before", a, old_path))
     pattern.append(("create", a, path))
     oid = r.get("object_id")
     if oid is not None:
@@ -5894,6 +5942,8 @@ def scenario_transaction(c, root_id, actors, active, controls, r, seen_markers):
         pattern.append(("control_read", g, detail))
         if comparator:
             pattern.append(("sibling_after", a, comparator))
+        if prior:
+            pattern.append(("previous_after", a, old_path))
         pattern.extend(
             [
                 ("writer_repeat", a, detail),
@@ -5903,6 +5953,8 @@ def scenario_transaction(c, root_id, actors, active, controls, r, seen_markers):
         )
         if comparator:
             pattern.append(("sibling_repeat", a, comparator))
+        if prior:
+            pattern.append(("previous_repeat", a, old_path))
         if g != "anonymous":
             pattern.append(("control_session_repeat", g, c["path"]))
     data = {}
@@ -5927,6 +5979,12 @@ def scenario_transaction(c, root_id, actors, active, controls, r, seen_markers):
         )
         if writing:
             before = data["before"]
+            if prior:
+                original = data["previous_before"]
+                check(original["status"] == 200 and original["matched"] and original["object_id"] == prior["object_id"]
+                      and all(prev["object_id"] in before["ids"] for prev in (prior,controls.get(op["collection"]))
+                              if prev and prev["path"] == path),
+                      "第二次创建前未核对原记录或对照对象")
             check(
                 before["status"] == 200
                 and before["hits"] == 0
@@ -5972,11 +6030,12 @@ def scenario_transaction(c, root_id, actors, active, controls, r, seen_markers):
                     "集合基线不完整",
                 )
         elif "session" not in phase:
+            expected_fields = prior["form_sha256"] if phase.startswith("previous_") else digest(body)
             check(
                 type(event["matched"]) is bool
                 and (event["object_id"] is None or positive_id(event["object_id"]))
                 and event["fields_sha256"]
-                == (digest(body) if event["matched"] else None)
+                == (expected_fields if event["matched"] else None)
                 and (
                     not event["matched"] or not op["markers"] or event["marker_in_body"]
                 ),
@@ -6004,6 +6063,13 @@ def scenario_transaction(c, root_id, actors, active, controls, r, seen_markers):
 
     read = bool(bound and twice("writer"))
     shared = read and twice("peer")
+    if prior:
+        prior_events = [data.get(k,{}) for k in ("previous_before","previous_after","previous_repeat")]
+        expected = "incomplete"
+        if read and all(e.get("status")==200 for e in prior_events):
+            expected = "retained" if all(e["matched"] and e["object_id"]==prior["object_id"]
+                                         for e in prior_events) else "difference"
+        check(r["initial"]==expected,"首条记录复读状态不一致")
     refused = read and all(
         data.get(k, {}).get("status") in (401, 403)
         and not data[k]["marker_in_body"]
@@ -6057,7 +6123,10 @@ def verify_continuation(s, p):
         check(j is None, "未授权的连续业务操作")
         return
     check(
-        plan["protocol"] == "dependent-creation/2"
+        plan["protocol"] in ("dependent-creation/2", "dependent-creation/3")
+        and all((type(root.get("paired_samples")) is int and root["paired_samples"] == 1)
+                if plan["protocol"] == "dependent-creation/3" else "paired_samples" not in root
+                for root in plan["roots"])
         and plan["effect"] == "disposable_create_read"
         and plan["cleanup"] == "dispose-job"
         and plan["roots"],
@@ -6194,7 +6263,7 @@ def verify_continuation(s, p):
                     "模型选择没有绑定到对应目标",
                 )
                 scenario_transaction(
-                    c, flow["parent_id"], actors, active, controls, r, seen_markers
+                    c, flow["parent_id"], actors, active, controls, r, seen_markers, history=past
                 )
                 feedback.append(
                     dict(
@@ -6202,6 +6271,7 @@ def verify_continuation(s, p):
                         action=o["collection"],
                         sample=o["sample"],
                         paired=r["paired"],
+                        **({"initial": r["initial"]} if o["sample"] == "second" else {}),
                         actor=v["actor"],
                         statuses={e["phase"]: e.get("status") for e in r["events"]},
                         readback=r["readback"],
@@ -7566,6 +7636,8 @@ def review(path, source=None):
         for n,step in enumerate(flow["rounds"],1):
             if "operation" in step:
                 scoped_observations[f"continuation_{ix}_{n}"]=step["state"]
+                if step["operation"].get("sample")=="second":
+                    scoped_observations[f"prior_record_{ix}_{n}"]=step["initial"]
     for opt in (p.get("automation",{}).get("pairs") or {}).get("options",[]):
         references.append({"basis":opt["basis"]})
     for key in ("publication", "command","lookup","broadcast"):

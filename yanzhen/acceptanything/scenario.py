@@ -15,7 +15,7 @@ from ..verifyagent.schema import Strict, digest
 from . import role_contract as rc
 from .formats import require
 
-VERSION = "dependent-creation/2"
+VERSION = "dependent-creation/3"
 LABEL = re.compile(r"[A-Za-z_]\w*\.[A-Za-z_]\w*")
 SEGMENT = re.compile(r"[A-Za-z][a-zA-Z0-9_-]*")
 INTEGER = re.compile(r"<int:[a-zA-Z_]\w*>")
@@ -178,7 +178,9 @@ def prepare(job):
         contract = case["contract"]
         ops = operations(contract, paths, catalog)
         if ops:
-            roots.append(dict(contract=digest(contract), operations=ops))
+            roots.append(
+                dict(contract=digest(contract), operations=ops, paired_samples=1)
+            )
     if roots:
         s["continuation"] = dict(
             protocol=VERSION,
@@ -211,12 +213,14 @@ def intents(discovery):
         yield dict(id=row["id"], refs=refs, **brief)
 
 
-def inventory(rows):
+def inventory(rows, sample="target"):
     # Only a successful fresh read can make an object available to the next operation.
     return {
         r["operation"]["collection"]: r
         for r in rows
-        if r.get("readback") is True and r["operation"]["sample"] == "target"
+        if r.get("readback") is True
+        and r["operation"]["sample"] == sample
+        and (sample != "second" or r.get("initial") == "retained")
     }
 
 
@@ -301,6 +305,41 @@ def menu(root, rows):
                         actors=eligible,
                         bind=references,
                         sample=sample,
+                        comparator=parent if parent in pairs else None,
+                    )
+                )
+    if root.get("paired_samples") == 1:
+        # A second positive example must never reuse the untouched control or
+        # silently borrow the first example's dependencies. Both are write-once.
+        other = inventory(rows, "second")
+        for op in root["operations"]:
+            key = op["collection"]
+            first = made.get(key)
+            if not first or first.get("paired") in ("difference", "incomplete"):
+                continue
+            if not op["markers"] and not op["parents"] and not op["references"]:
+                continue
+            refs = bindings(op, other)
+            if refs is None or refs != first["operation"]["bind"]:
+                continue
+            links = set(op["parents"]) | set(refs.values())
+            parent = op["parents"][-1] if op["parents"] else None
+            eligible = [
+                who
+                for who in ("creator", "participant")
+                if ((key, "second"), who) not in used
+                and who in first["readers"]
+                and (key not in pairs or who in pairs[key]["readers"])
+                and all(who in other[k]["readers"] for k in links)
+                and (parent not in pairs or who in pairs[parent]["readers"])
+            ]
+            if eligible:
+                available.append(
+                    dict(
+                        **op,
+                        actors=eligible,
+                        bind=refs,
+                        sample="second",
                         comparator=parent if parent in pairs else None,
                     )
                 )
