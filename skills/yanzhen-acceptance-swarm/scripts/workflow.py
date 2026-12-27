@@ -139,6 +139,7 @@ def valid_receipt(data):
             "server_table",
             "record_fields",
             "prior_record",
+            "relationship",
             "detail_pair",
             "other",
         ):
@@ -226,6 +227,7 @@ async def run(args):
                     "核对执行终态与复核证据，区分内部一致与独立来源。scoped_observations 是各类局部观测，"
                     "同一业务可对应多项，不能相加作为用例数或作为放行依据。control_missing 表示 404，"
                     "不证明拒绝访问。returned 表示服务端返回，matched 表示字段吻合，均不证明页面可见。"
+                    "relationship 的 matched 表示两组关联和各自的依赖在同一用例中已再次按字段读回，不代表符合全部业务预期。"
                     "prior_record 的 retained 只说明追加样本前后读取的首条记录编号和已提交字段保持一致。",
                     evidence,
                 ),

@@ -320,3 +320,112 @@ def test_denied_response_with_a_record_id_is_inconclusive(monkeypatch, phase):
         run.audit(row)
     row.update(**execute.observed(row))
     run.audit(row)
+
+
+def independent_pair(monkeypatch):
+    from yanzhen.acceptanything.observed_objects import Object
+
+    run = Local(monkeypatch)
+    for sample, item, color in (("target", "晨光", "金色"), ("second", "暮色", "紫色")):
+        run.add(ITEM, sample, text=item)
+        run.add(COLOR, sample, text=color)
+        run.add(LINK, sample, actor="participant")
+    rows = run.history
+    witnesses = {}
+    visits = []
+    for i, r in enumerate(rows, 1):
+        r.update(goal="one")
+        writer = next(step for step in r["events"] if step["phase"] == "writer_read")
+        op = r["operation"]
+        obj = Object(
+            1,
+            i,
+            r["chain"],
+            r["object_id"],
+            writer["path"],
+            op["collection"],
+            run.posted[i - 1][1],
+            tuple(ACTORS),
+            op["sample"],
+        )
+        witnesses[1, i] = obj
+        visits.append(
+            dict(
+                call=i,
+                action=obj.choice(),
+                goal="one",
+                actor="maker",
+                authorization="ok",
+                http=200,
+                status="executed",
+                after=dict(same_object=True),
+                object_receipt=dict(
+                    obj.receipt("maker"),
+                    received_id=obj.object_id,
+                    status=200,
+                    fields_sha256=digest(obj.form),
+                    same=True,
+                ),
+            )
+        )
+    flow = dict(contract=digest(ROOT), rounds=rows)
+    return flow, witnesses, visits
+
+
+@pytest.mark.parametrize(
+    "change,expected",
+    [
+        ("none", "matched"),
+        ("one_missing", "incomplete"),
+        ("alias", "difference"),
+        ("network", "incomplete"),
+        ("goal", "incomplete"),
+        ("other_role", "incomplete"),
+        ("target_goal", None),
+        ("broken_contrast", None),
+        ("different_writer", None),
+    ],
+)
+def test_relation_projection_requires_one_independent_common_observer(
+    monkeypatch, change, expected
+):
+    from yanzhen.acceptanything import relationship_review as rr
+
+    flow, witnesses, visits = independent_pair(monkeypatch)
+    first = visits[0]
+    if change == "one_missing":
+        visits.pop()
+    elif change in ("alias", "network"):
+        first["http"] = 200 if change == "alias" else 502
+        first["object_receipt"].update(
+            status=first["http"],
+            received_id=991 if change == "alias" else None,
+            fields_sha256=None,
+            same=False,
+        )
+        first["after"].update(same_object=False)
+    elif change == "goal":
+        first["goal"] = "two"
+    elif change == "other_role":
+        first["actor"] = first["object_receipt"]["actor"] = "colleague"
+    elif change == "target_goal":
+        flow["rounds"][0]["goal"] = "another"
+    elif change == "broken_contrast":
+        flow["rounds"][1]["contrast"] = False
+    elif change == "different_writer":
+        flow["rounds"][-1]["selection"]["actor"] = "creator"
+    state = {
+        "scenario_execution": {"flows": [flow], "protocol": "dependent-creation/4"},
+        "pilot": {"steps": visits},
+        "workflow_state": "COMPLETED",
+    }
+    plan = {"automation": {"transfers": {"cases": [{"contract": ROOT}]}}}
+    by_action = {(1, st["action"]["step"]): [st] for st in visits}
+    row = rr.group(flow, 1, 5, witnesses, by_action, list(ACTORS))
+    assert (row and row["state"]) == expected
+    checked = AUDIT["reviewed_relationships"](state, plan)
+    assert checked == ({"relationship_1_6": expected} if expected else {})
+    if expected == "matched":
+        assert row["readers"] == ["maker"]
+        assert [v["cells"][1]["text"] for v in row["records"]] == ["暮色", "紫色", ""]
+        assert [v["cells"][0]["call"] for v in row["records"]] == [1, 2, 3]

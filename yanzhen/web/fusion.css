@@ -1251,3 +1251,19 @@ button:focus-visible {
 .draft-trace .read-summary p {
   margin-bottom: 0;
 }
+.draft-pair {
+  margin: 16px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+}
+.draft-pair > h3 {
+  margin-top: 0;
+}
+.draft-pair > details {
+  border-top: 1px solid var(--line);
+  padding-inline: 0;
+}
+.draft-pair > p:last-child {
+  font-size: 12px;
+  margin-bottom: 0;
+}

@@ -212,6 +212,7 @@ def test_scoped_observations_keep_each_fact_separate_and_no_hidden_text():
                 "role_recheck_5": "control_missing",
                 "continuation_2_17": "observed",
                 "prior_record_2_17": "retained",
+                "relationship_1_6": "matched",
                 "untrusted_value": "untrusted_value",
                 "member_read_2": "verified",
             }
@@ -224,6 +225,7 @@ def test_scoped_observations_keep_each_fact_separate_and_no_hidden_text():
         "role_recheck": {"control_missing": 1},
         "continuation": {"observed": 1},
         "prior_record": {"retained": 1},
+        "relationship": {"matched": 1},
         "other": {"other": 1},
         "member_read": {"verified": 1},
     }

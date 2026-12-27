@@ -7533,6 +7533,72 @@ def scoped_source(source, p, rows):
     )
 
 
+def reviewed_relationships(s,p):
+    """Called only after offline validation of every operation, request and actor.
+    No product or workflow verdict is derived from this projection.
+    """
+    execution=s.get("scenario_execution") or {}
+    if execution.get("protocol")!="dependent-creation/4" or s.get("workflow_state")!="COMPLETED":
+        return {}
+    out={}
+    steps=(s.get("pilot") or {}).get("steps",[])
+    roots=p["automation"]["transfers"]["cases"]
+    for root,case in enumerate(roots,1):
+        contract=case["contract"]
+        flow=next((f for f in execution["flows"] if f["contract"]==digest(contract)),None)
+        if not flow:
+            continue
+        principals={contract["writer"],contract["reader"]}
+        targets={}
+        pairs={}
+        for position,r in enumerate(flow["rounds"],1):
+            if r["state"]!="observed" or not r["contrast"] or not r["cross_role"] or r["paired"] in ("difference","incomplete"):
+                continue
+            action=r["operation"]
+            refs=set(action["parents"])|set(action["bind"].values())
+            k=action["collection"]
+            if action["sample"]=="target":
+                targets[k]=(position,r)
+                continue
+            if action["sample"]!="second" or r["initial"]!="retained" or k not in targets:
+                continue
+            n,first=targets[k]
+            if (r["goal"]!=first["goal"] or r["selection"]["actor"]!=first["selection"]["actor"] or
+                    first["call"]!=r["previous"]["call"] or first["form_sha256"]==r["form_sha256"]
+                    or (first["path"],first["object_id"])==(r["path"],r["object_id"])
+                    or not refs<=pairs.keys()):
+                continue
+            positions={n,position}.union(*(pairs[z] for z in refs))
+            records={i:flow["rounds"][i-1] for i in positions}
+            if any(z["goal"]!=r["goal"] for z in records.values()):
+                continue
+            pairs[k]=positions
+            if len(refs)<2 or {z["selection"]["actor"] for z in records.values()}!={"creator","participant"}:
+                continue
+            complete={a:set() for a in principals}
+            different=partial=False
+            for step in steps:
+                act=step.get("action") or {}
+                if not (step["status"]=="executed" and act.get("kind")=="revisit"
+                        and act["root"]==root and act["step"] in positions
+                        and act["sample"] in ("target","second") and "authorization" in step):
+                    continue
+                obs=step["object_receipt"]
+                actor=step["actor"]
+                if actor not in principals:
+                    different |= obs["same"] or obs["received_id"] is not None or obs["fields_sha256"] is not None
+                    partial |= obs["status"] not in (401,403)
+                elif obs["same"]:
+                    if step["goal"]==r["goal"]:
+                        complete[actor].add(act["step"])
+                else:
+                    different |= obs["status"]==200 and obs["received_id"] is not None
+                    partial=True
+            out[f"relationship_{root}_{position}"]=(
+                "difference" if different else "matched" if not partial and positions in complete.values() else "incomplete")
+    return out
+
+
 def verify_interrupted_dispatch(s):
     if "model_interruption" not in s:
         return
@@ -7697,6 +7763,7 @@ def review(path, source=None):
         for k in ("command", "publication","lookup","broadcast","pairs")
         if (r := s.get(k + "_result"))
     }
+    scoped_observations.update(reviewed_relationships(s,p))
     if (s.get("publication_result") or {}).get("article"):
         scoped_observations["article"] = s["publication_result"]["article"]["state"]
     for index, item in enumerate(s.get("visibility_results", []), 1):

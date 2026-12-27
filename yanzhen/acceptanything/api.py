@@ -177,6 +177,14 @@ class Fusion:
             if state.get("automation") and state.get("sha256"):
                 from .route_review import review
                 state["route_review"] = review(state)
+                if state.get("scenario_execution"):
+                    from .relationship_review import project
+                    try:
+                        groups = await asyncio.to_thread(project, state)
+                    except (KeyError, ValueError, TypeError, IndexError):
+                        groups = []
+                    if groups:
+                        state["relationship_review"] = groups
             return state
 
         @routes.post("/jobs/{identifier}/approve")

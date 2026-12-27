@@ -809,7 +809,7 @@ const pilotActions = {
 };
 const actorLabels = {
   seed_admin: "初始管理员", reader: "读取成员", control: "对照成员", member: "普通成员",
-  anonymous: "匿名", creator: "创建者", participant: "参与者",
+  anonymous: "匿名", creator: "创建者", participant: "参与者", admin:"管理员",
 };
 const actorLabel = name => Object.hasOwn(actorLabels, name) ? actorLabels[name] : name;
 const pilotAttempts = new Set(["create", "create_api", "search", "enter", "read_api"]);
@@ -863,11 +863,11 @@ function draftTraces(s) {
   const byCall = new Map(steps.map(r => [r.call, r]));
   for (const r of steps) {
     if (r.stop_detail?.required) {
-      const goals = r.goal ? [r.goal] : r.batch || [];
-      for (const goal of goals) {
-        const t = byId.get(goal);
-        if (t && (r.goal || t.timeline.length)) t.stop = {batch:!r.goal, reason:r.stop_detail.required};
-      }
+      // A batch can span unrelated drafts. Only a single, explicit owner
+      // can inherit the stop reason. The full batch stays in the pilot log.
+      const goal = r.goal || (r.batch?.length === 1 ? r.batch[0] : null);
+      const target = goal && byId.get(goal);
+      if (target) target.stop = r.stop_detail.required;
     }
     if (!r.goal || r.status === "stop") continue;
     const kind = r.action?.kind, read = r.record_read, table = r.table_probe, obj = r.object_receipt;
@@ -919,6 +919,29 @@ function draftList(s, discovery) {
     details("规划批次", discovery.draft_batches) + "</details>";
 }
 
+function relatedSamples(s, draft) {
+  const groups = (s.relationship_review || []).filter(x => x.goal===draft.id);
+  const captions = {matched:"两组写入与关联读回一致",difference:"关联读回有差异",incomplete:"尚未完成两组复查"};
+  return groups.map(g=>{
+    const rows = [0,1].map(i=>{
+      const cells=g.records.map(j=>j.cells[i]);
+      const terms=cells.map(c=>c.text).filter(Boolean);
+      const names=cells.map(c=> c.text || "关联记录 #"+c.object_id);
+      const proof=g.records.map((j,n)=>{
+        const v=cells[n], role = v.actor==="creator" ? "创建者" : "参与者";
+        return '<p><b>'+esc("操作 "+v.call+" · "+role+" · #"+v.object_id)+'</b><br>'+
+          esc([j.collection,v.text,v.revisits.length?"复查步骤 "+v.revisits.join("、"):"尚无同用例复查"].filter(Boolean).join(" · "))+'</p>';
+      }).join("");
+      return '<details><summary>'+esc((i?"第二组　":"第一组　")+(terms.length ? terms : names).join(" · "))+
+        '</summary>'+proof+'</details>';
+    }).join("");
+    const detail = g.readers.length ? g.readers.map(actorLabel).join("、")+"已复查" : "缺少同一身份的完整复查";
+    return '<section class="draft-pair"><h3>'+esc(captions[g.state] || "关联记录")+'</h3>'+
+      '<p class="muted">'+esc("同一父对象 · 两组各 "+g.records.length+" 条记录 · "+detail)+'</p>'+
+      rows+'<p class="muted">仅核对接口返回的对象编号与提交字段，不计作整条用例通过。</p></section>';
+  }).join("");
+}
+
 function draftDetail(s, index) {
   const t = draftTraces(s)[index];
   if (!t) return;
@@ -927,17 +950,18 @@ function draftDetail(s, index) {
   const refs = (d.obligations || s.automation.baseline || []).filter(r => draft.refs?.includes(r.id));
   const text = lines => (lines || []).map(line => "<li>" + esc(line) + "</li>").join("");
   const latest = timeline.filter(r => r.observed).at(-1);
-  const focus = latest ? '<div class="read-summary"><b>' + esc(latest.title) +
+  const pairs = relatedSamples(s,draft);
+  const focus = latest && !pairs ? '<div class="read-summary"><b>' + esc(latest.title) +
     '</b><p>' + esc(latest.note) + '</p></div>' : "";
   const gap = t.stop
-    ? '<p><b>' + (t.stop.batch ? "模型建议（本批次）" : "模型提出的下一步") + '</b>　' + esc(t.stop.reason) + '</p>'
+    ? '<p><b>模型提出的下一步</b>　' + esc(t.stop) + '</p>'
     : "";
   const records = timeline.map(r =>
     "<details><summary>" + esc(r.title) + "</summary>" +
     (r.note ? "<p>" + esc(r.note) + "</p>" : "") + details("操作原件", r.record) + "</details>").join("");
   panel(f.title, '<div class="draft-trace"><p class="muted">' + esc(draftStatus(t)) +
     ' · 仅列本次任务的直接关联记录</p><h3>预期结果</h3><p>' + esc(f.expected) +
-    '</p>' + focus + gap + '<h3>执行记录</h3>' +
+    '</p>' + pairs + focus + gap + '<h3>执行记录</h3>' +
     (records || '<p>暂无直接关联的分项或探索记录。</p>') +
     '<h3>用例设计</h3><p>' + esc((f.roles || []).join("、")) +
     '</p><ul>' + text(f.preconditions) + '</ul><ol>' + text(f.steps) +
@@ -983,7 +1007,8 @@ function explorationPanel(s) {
     const rows=steps.filter(r=>r.goal===id), blocked=rows.find(r=>r.status==="blocked");
     return {目标:drafts.get(id)||s.automation?.discovery?.obligations?.find(x=>x.id===id)?.text||id,
       进展:blocked?.reason||(rows.some(r=>r.status==="executed")?"仅观察或准备":"未执行"),
-      停止原因:stops.find(r=>r.batch.includes(id))?.stop_detail?.observation || groups.find(g=>g.goals?.includes(id))?.stop};
+      停止原因:stops.find(r=>r.goal===id||(!r.goal&&r.batch?.length===1&&r.batch[0]===id))?.stop_detail?.observation,
+      所在批次状态:groups.find(g=>g.goals?.includes(id))?.stop};
   });
   const tableProbes=steps.filter(r=>r.table_probe);
   const tableState={returned:"两次返回同一记录",inconclusive:"记录未核实",unavailable:"无法复查"};

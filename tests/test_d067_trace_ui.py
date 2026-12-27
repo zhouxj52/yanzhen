@@ -136,6 +136,14 @@ def test_direct_draft_links_survive_reordering_without_granting_a_pass():
                 .removesuffix("\n")
                 .removesuffix("init();")
             )
+            sample["pilot"]["steps"].append(
+                {
+                    "call": 6,
+                    "status": "stop",
+                    "batch": ["child", "record"],
+                    "stop_detail": {"required": "无关的其他目标"},
+                }
+            )
             page.evaluate("""() => {
                 const row = {stage:"generating", task:"autonomous_business",
                   request_id:"<bad>", model:"gpt-6.2-sol",dispatch_at:new Date().toISOString()};
@@ -175,6 +183,7 @@ def test_direct_draft_links_survive_reordering_without_granting_a_pass():
             dialog.get_by_role("button", name="关闭").click()
             page.locator('[data-detail="draft:3"]').click()
             assert "跨身份读回" in dialog.inner_text()
+            assert "无关的其他目标" not in dialog.inner_text()
             assert not errors
         finally:
             browser.close()

@@ -35,6 +35,7 @@ def observations(initial):
         "server_table",
         "record_fields",
         "prior_record",
+        "relationship",
         "detail_pair",
     }
     states = {
