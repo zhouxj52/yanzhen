@@ -65,10 +65,13 @@ class Submission(Strict):
     isolated: bool = False
     authorized: Literal[True]
     resume_reading: str | None = Field(default=None, pattern="^[0-9a-f]{32}$")
+    resume_design: bool = Field(default=False, strict=True)
     parent: str | None = Field(default=None, pattern="^[0-9a-f]{32}$")
 
     @model_validator(mode="after")
     def inputs(self):
+        if self.resume_design and not self.resume_reading:
+            raise ValueError("延用设计须指定同一提交的已封存阅读任务")
         if self.resume_reading and (self.url or self.parent or self.ref_kind!="commit"):
             raise ValueError("续读仅适用于固定提交的自动验收")
         if self.brief or self.scope_confirmed:
@@ -462,12 +465,19 @@ class Job:
 
             async def read_basis():
                 previous={}
+                prior_designs={}
                 if self.req.resume_reading:
                     from .checkpoint import index
                     try:
                         old=await self.thread(load,self.req.resume_reading,True)
                         require(old["request"]["repository"]==self.req.repository and old["request"].get("brief","")==self.req.brief,"仓库或独立依据变化")
                         previous=index(old,self.project)
+                        if self.req.resume_design:
+                            from .checkpoint import designs
+                            require(old["id"]==self.req.resume_reading and
+                                    old["request"]["scope_confirmed"]==self.req.scope_confirmed,
+                                    "来源任务或范围不同")
+                            prior_designs=designs(old,self.project)
                     except Exception as exc:
                         self.gap("checkpoint","历史证据无法复用 "+type(exc).__name__,kind="coverage")
                 try:
@@ -487,7 +497,7 @@ class Job:
                         for b in discovery.get("reading", [])
                         if b["state"] != "read" or b.get("rejected")
                     ]
-                await blueprints.plan(self.scope, self.flow_model, progress)
+                await blueprints.plan(self.scope, self.flow_model, progress, **({"previous": prior_designs} if prior_designs else {}))
                 progress()
 
             async def environment():

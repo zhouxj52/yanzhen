@@ -338,7 +338,7 @@ def hypotheses(report, group):
     return result
 
 
-async def plan(scope, model, save):
+async def plan(scope, model, save, *, previous=None):
     report = scope.report
     from ..verifyagent.security import Redactor
     from .forms import api_groups
@@ -371,33 +371,45 @@ async def plan(scope, model, save):
                 hypotheses=hypotheses(report, group),
             )
             batch.update(correction=list(feedback), input_digest=digest(request))
+            cached = (previous or {}).get(batch["input_digest"]) if not attempt else None
+            # Accept entire design batches only after re-running today's policy.
+            # Never borrow bindings, permissions, or results.
+            if cached and not all(
+                problem(flow, group) is None for flow in cached["answer"].flows
+            ):
+                cached = None
+            if cached:
+                batch.update(call="sealed:"+batch["input_digest"], checkpoint=cached["receipt"])
             batches.append(batch)
             save()
-            model.max_calls += 1
-            try:
-                answer = await model.complete("business_outline", request, Blueprints)
-            except Exception as exc:  # noqa: BLE001 - isolate the failed batch
-                batch.update(state="unavailable", error=type(exc).__name__)
-                if len(model.calls) < batch["call"]:
-                    break
+            if cached:
+                answer = cached["answer"]
+            else:
+                model.max_calls += 1
+                try:
+                    answer = await model.complete("business_outline", request, Blueprints)
+                except Exception as exc:  # noqa: BLE001 - isolate the failed batch
+                    batch.update(state="unavailable", error=type(exc).__name__)
+                    if len(model.calls) < batch["call"]:
+                        break
+                    last = model.calls[batch["call"] - 1]
+                    leaf = last.get("underlying_call") or {}
+                    if "unknown" in (last.get("outcome"), leaf.get("outcome")):
+                        batch["unknown"] = True
+                        break
+                    if not isinstance(exc, (JSONDecodeError, ValidationError)):
+                        break
+                    feedback = [
+                        "上次返回格式无效。按字段类型重新生成，不复制字段名作为内容。"
+                    ]
+                    continue
                 last = model.calls[batch["call"] - 1]
-                leaf = last.get("underlying_call") or {}
-                if "unknown" in (last.get("outcome"), leaf.get("outcome")):
-                    batch["unknown"] = True
+                if "unknown" in (
+                    last.get("outcome"),
+                    (last.get("underlying_call") or {}).get("outcome"),
+                ):
+                    batch.update(state="unavailable", error="UnknownOutcome", unknown=True)
                     break
-                if not isinstance(exc, (JSONDecodeError, ValidationError)):
-                    break
-                feedback = [
-                    "上次返回格式无效。按字段类型重新生成，不复制字段名作为内容。"
-                ]
-                continue
-            last = model.calls[batch["call"] - 1]
-            if "unknown" in (
-                last.get("outcome"),
-                (last.get("underlying_call") or {}).get("outcome"),
-            ):
-                batch.update(state="unavailable", error="UnknownOutcome", unknown=True)
-                break
             # Hash the same redacted payload persisted in the model receipt.
             batch.update(state="read", answer=digest(Redactor()(answer.model_dump())))
             for pos, flow in enumerate(answer.flows):

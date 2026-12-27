@@ -531,15 +531,69 @@ def _unavailable_call(batch, call, records, *, legacy_draft=False):
         )
 
 
+def sealed_drafts(s,d,calls):
+    historical=[b for b in d["draft_batches"] if "checkpoint" in b]
+    if not historical:
+        return {}
+    req=s["request"]
+    project=s["plan"]["project"]
+    frozen=project["provenance"]
+    check(d.get("draft_version")==2 and req["ref_kind"]=="commit"
+          and req.get("resume_design") is True and req["ref"]==frozen["commit"]
+          and req["resume_reading"]!=s["id"] and re.fullmatch("[0-9a-f]{32}",req["resume_reading"])
+          and len({b["checkpoint"]["archive"] for b in historical})==1,
+          "未授权引用其他验收任务的设计")
+    seen=set()
+    used=set()
+    for client in [s.get("model") or {}, *[(s.get(k) or {}).get("usage",{}) for k in ("adaptive","pilot","scenario_execution")],
+                   *[v.get("usage",{}) for v in s.get("live_decisions",[])]]:
+        for c in client.get("calls",[]):
+            for k,v in (c.get("underlying_call") or c).items():
+                if k in ("call_id","request_id","response_id") and v:
+                    used.add((k,v))
+    resolved={}
+    for b in historical:
+        r=b["checkpoint"]
+        c=r["call"]
+        proof=c["underlying_call"]
+        n=r["number"]
+        check(r["version"]==1 and type(n) is int and n>0 and n not in seen
+              and r["parent"]==req["resume_reading"]
+              and re.fullmatch("[a-f0-9]{64}",r["archive"])
+              and r["snapshot"]==project["source_sha256"]
+              and r["project"]=={k:frozen[k] for k in ("repository","commit")}
+              and b["state"]=="read" and b["attempt"]==1 and not b["rejected"]
+              and b["declined"]==[] and not b.get("unknown") and not b["correction"]
+              and b["call"]=="sealed:"+b["input_digest"] and b["call"] not in resolved
+              and proof["input_digest"]==c["input_digest"]==b["input_digest"]
+              and proof.get("task")=="business_outline" and proof["outcome"]=="completed"
+              and proof["answer_digest"]==b["answer"]
+              and proof.get("call_id") and proof.get("request_id")
+              and r["record"]["metadata"]==proof and r["record"]["unvalidated_model_candidate"]["flows"],
+              "历史设计缺少封存依据、独立来源或有效答复")
+        check(r.get("seal")==digest({k:v for k,v in r.items() if k!="seal"}),"历史草案来源与记录不符")
+        for k in ("call_id","request_id","response_id"):
+            val=proof.get(k)
+            if val:
+                check((k,val) not in used,"历史请求被重复计入本次用量")
+                used.add((k,val))
+        seen.add(n)
+        verify_sol_calls(dict(model=dict(calls=[c]),design_review=[r["record"]]))
+        resolved[b["call"]]=r
+    return resolved
+
+
 def verify_drafts(s, d):
     if "draft_batches" not in d and "blueprints" not in d:
         return
     calls = s.get("model", {}).get("calls", [])
     items = {i["id"]: i for i in d["obligations"]}
     batches = d["draft_batches"]
+    archived=sealed_drafts(s,d,calls)
+    fresh=[b for b in batches if "checkpoint" not in b]
     check(
-        all(type(b.get("call")) is int for b in batches)
-        and [b["call"] for b in batches]
+        all(type(b.get("call")) is int for b in fresh)
+        and [b["call"] for b in fresh]
         == [i + 1 for i, c in enumerate(calls) if c["task"] == "business_outline"],
         "草案调用清单不完整",
     )
@@ -563,6 +617,10 @@ def verify_drafts(s, d):
     retry = None
     for b in batches:
         call = b["call"]
+        origin=archived.get(call)
+        ledger=[origin["call"]] if origin else calls
+        records=[origin["record"]] if origin else s.get("design_review",[])
+        current_number=1 if origin else call
         check(
             all(k in items and items[k]["origin"] != "withheld" for k in b["sources"]),
             "草案材料不存在",
@@ -586,7 +644,7 @@ def verify_drafts(s, d):
                 and not any(items[k].get("conflict") for k in b["sources"]),
                 "草案输入材料有变化",
             )
-            call_row=calls[call-1]
+            call_row=ledger[current_number-1]
             proof=call_row.get("underlying_call") or {}
             if "outline_prompt" in d or "input_digest" in b or "input_digest" in call_row or "input_digest" in proof:
                 recipe=d["outline_prompt"]
@@ -616,7 +674,7 @@ def verify_drafts(s, d):
             else:
                 check(b["attempt"] == 2 and retry == material, "草案重试无依据")
             retry = None
-            c = calls[call - 1]
+            c = ledger[current_number - 1]
             known = not _batch_unknown(c)
             if b["state"] == "unavailable":
                 check(
@@ -642,20 +700,20 @@ def verify_drafts(s, d):
             )
             continue
         check(
-            b.get("unknown", False) is False and not _batch_unknown(calls[call - 1]),
+            b.get("unknown", False) is False and not _batch_unknown(ledger[current_number - 1]),
             "草案不能采纳未知结果",
         )
-        leaf = calls[call - 1]["underlying_call"]
+        leaf = ledger[current_number - 1]["underlying_call"]
         matches = [
             r["unvalidated_model_candidate"]
-            for r in s["design_review"]
+            for r in records
             if r["metadata"] == leaf
         ]
         check(
             len(matches) == 1 and digest(matches[0]) == b["answer"], "草案与原件不一致"
         )
         raw = matches[0]
-        model_choice(calls, s["design_review"], "business_outline", call, raw)
+        model_choice(ledger, records, "business_outline", current_number, raw)
         declared = [x for x in d["blueprints"] if x["call"] == call]
         check(len(declared) + b["rejected"] == len(raw["flows"]), "草案计数变化")
         check(

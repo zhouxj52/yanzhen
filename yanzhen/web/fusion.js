@@ -956,9 +956,12 @@ function draftList(s, discovery) {
   const traces = draftTraces(s);
   const linked = traces.filter(t => t.acted || t.observed);
   const rest = traces.filter(t => !t.acted && !t.observed);
+  const inherited = traces.filter(t => typeof t.draft.call === "string" && t.draft.call.startsWith("sealed:")).length;
+  const fromArchive = inherited ? '<p class="muted">本轮新设计 ' + (traces.length - inherited) +
+    ' 条，复核后沿用 ' + inherited + ' 条。历史执行结果未计入本轮。</p>' : "";
   return '<details class="drafts"><summary>模型业务草案 · ' + traces.length + ' 条</summary>' +
     '<p class="muted">其中 ' + linked.length + ' 条有关联业务尝试或读回。分项记录不代表整条用例已通过。</p>' +
-    linked.concat(rest).map(t => item("draft:" + t.index, t.draft.flow.title, draftStatus(t))).join("") +
+    fromArchive + linked.concat(rest).map(t => item("draft:" + t.index, t.draft.flow.title, draftStatus(t))).join("") +
     details("规划批次", discovery.draft_batches) + "</details>";
 }
 
@@ -994,6 +997,9 @@ function draftDetail(s, index) {
   const text = lines => (lines || []).map(line => "<li>" + esc(line) + "</li>").join("");
   const latest = timeline.filter(r => r.observed).at(-1);
   const pairs = relatedSamples(s,draft);
+  const prior = (d.draft_batches || []).find(b => b.call===draft.call)?.checkpoint;
+  const origin = prior ? '<p class="muted">设计来自已封存任务 ' + esc(prior.parent.slice(0, 10)) +
+    ' · 原调用 ' + esc(prior.number) + ' · 已重新核对原文</p>' + details("设计回执", prior) : "";
   const focus = latest && !pairs ? '<div class="read-summary"><b>' + esc(latest.title) +
     '</b><p>' + esc(latest.note) + '</p></div>' : "";
   const gap = t.stop
@@ -1003,7 +1009,7 @@ function draftDetail(s, index) {
     "<details><summary>" + esc(r.title) + "</summary>" +
     (r.note ? "<p>" + esc(r.note) + "</p>" : "") + details("操作原件", r.record) + "</details>").join("");
   panel(f.title, '<div class="draft-trace"><p class="muted">' + esc(draftStatus(t)) +
-    ' · 仅列本次任务的直接关联记录</p><h3>预期结果</h3><p>' + esc(f.expected) +
+    ' · 仅列本次任务的直接关联记录</p>' + origin + '<h3>预期结果</h3><p>' + esc(f.expected) +
     '</p>' + pairs + focus + gap + '<h3>执行记录</h3>' +
     (records || '<p>暂无直接关联的分项或探索记录。</p>') +
     '<h3>用例设计</h3><p>' + esc((f.roles || []).join("、")) +
