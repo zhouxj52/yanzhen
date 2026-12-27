@@ -347,7 +347,13 @@ def adopt(sb, fresh):
         if key in info:
             updated[key] = info[key]
     updated["dependencies"] = [*info["dependencies"], *updated["dependencies"]]
-    updated["retired_deployments"] = [retired]
+    # Generic entry retries may already have relinquished one or more leases.
+    # Keep every receipt. Only the final released application is a build swap.
+    updated["retired_deployments"] = [
+        *info.get("retired_deployments", []),
+        *updated.get("retired_deployments", []),
+        retired,
+    ]
     slots = vars(sb).copy()
     previous = object.__new__(type(sb))
     previous.__dict__ = slots

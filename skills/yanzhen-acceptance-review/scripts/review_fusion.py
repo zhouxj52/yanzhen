@@ -5198,6 +5198,21 @@ def release_sources(root,opt):
               for x in calls),"未核对前端工具或非交互构建步骤")
 
 
+def replaced_application(env):
+    # A retired startup attempt has no owned service set. An asset swap
+    # requires exactly one relinquished application with a readiness record.
+    prior=env.get("retired_deployments",[])
+    check(isinstance(prior,list) and all(isinstance(x,dict) and x for x in prior),"无效的服务回收证据")
+    swaps=[row for row in prior if "services" in row or "issues" in row]
+    if "release_build" not in env:
+        check(not swaps,"未见发布却有替换实例")
+        return None
+    check(len(swaps)==1 and swaps[0] is prior[-1] and "ready" in swaps[0]
+          and isinstance(swaps[0].get("services"),list) and isinstance(swaps[0].get("issues"),list),
+          "替换前缺少唯一就绪实例")
+    return swaps[0]
+
+
 def verify_release_assets(env,row,opt):
     from datetime import datetime
     release_sources(None,opt)
@@ -5220,8 +5235,8 @@ def verify_release_assets(env,row,opt):
     ok=row["state"]=="verified"
     before=env
     if ok:
-        check(len(env.get("retired_deployments",[]))==1,"缺少原实例")
-        before=env["retired_deployments"][0]
+        before=replaced_application(env)
+        check(before is not None,"缺少原实例")
     base=[x for x in before["services"] if x["name"]=="application"]
     check(len(base)==1 and base[0]["image"]==opt["application"] and base[0]["source_readonly"] is True
           and before["ready"]==observed["ready"] and before["state"]["roles"]==observed["roles"]
@@ -6011,7 +6026,7 @@ def verify_recovery(s, p):
     verify_new_members(p, history)
     published=[r for r in history if r.get("selection",{}).get("choice") and r["state"]=="verified"
                and numbered(r["options"],r["selection"]["choice"])["kind"]=="release_assets"]
-    check(len(published)==int("release_build" in env)==len(env.get("retired_deployments",[])),
+    check(len(published)==int(replaced_application(env) is not None),
           "缺少模型选择或原部署回执")
     prepared=[row["landing"]["path"] for row in history if "landing" in row and row.get("state")=="seeded"
               and numbered(row["options"],row["selection"]["choice"])["kind"]=="declared_sample"]

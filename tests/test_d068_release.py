@@ -370,3 +370,21 @@ def test_probe_skips_foreign_scripts_redirects_and_html(active, monkeypatch):
     response = release.probe(active)
     assert [r["path"] for r in response["assets"]] == ["/main.js"]
     assert len(seen) == 4 and all(v.startswith(ORIGIN + "/") for v in seen)
+
+
+def test_unrelated_listener_retries_survive_swap(active, monkeypatch):
+    retries = [{"startup": [{"stage": "start"}]}, {"startup": [{"stage": "probe"}]}]
+    active.info["retired_deployments"] = deepcopy(retries)
+    assert REVIEW["replaced_application"](active.info) is None
+    row, _ = simulate(active, monkeypatch, None)
+    assert row["state"] == "verified"
+    saved = active.info["retired_deployments"]
+    assert len(saved) == 3 and saved[:2] == retries
+    assert REVIEW["replaced_application"](active.info) is saved[-1]
+    for broken in [retries, saved + saved[-1:], [saved[-1], *retries], saved + [{}]]:
+        with pytest.raises(ValueError):
+            REVIEW["replaced_application"](
+                dict(active.info, retired_deployments=broken)
+            )
+    with pytest.raises(ValueError):
+        REVIEW["replaced_application"]({"retired_deployments": saved})
