@@ -859,6 +859,11 @@ function explorationPanel(s) {
     (r.form_proof?.payload_checked?'<p>'+esc("表单字段已核对 · "+r.form_proof.field+" · HTTP "+r.form_proof.status)+'</p>':"")+
     (r.countercheck?'<p>'+esc("检索对照 · "+r.countercheck.object+" · "+r.countercheck.actor+" · 上次命中 "+(r.countercheck.observed??"—")+" · 待核对"+(r.countercheck.next_query==="absent"?"无匹配条件":"清空后的结果"))+'</p>':"")+
     details("依据、候选操作与前后状态",r)+'</details>').join("")+
+    (j.role_contrasts||[]).map(t=>'<details><summary>'+esc(t.edge.slot+" · 身份复查 · "+
+      ({control_missing:"对照身份返回 404",control_forbidden:"对照身份返回 403",both_visible:"两个身份均可见",unstable:"与首次读回不一致",unverified:"未核实"}[t.state]||"进行中"))+
+      '</summary><p>'+esc(t.observations.map(x=>(x.actor==="reader"?"读取":"对照")+" HTTP "+x.status+" · 命中 "+x.matches).join(" → "))+
+      '</p>'+(t.state==="control_missing"?"<p>404 只说明该身份未找到记录，无法单独证明权限规则。</p>":"")+
+      details("用例、创建步骤及会话复查记录",t)+'</details>').join("")+
     (j.client_resets?.length?details("会话重建记录",j.client_resets):"")+details("分组与停止原因",j.batches)+details("同一对象读回",reads)+details("检索对照",j.contrasts || [])+(j.replays?.length?details("独立会话复读 · "+j.replays.filter(r=>r.state==="reobserved").length+" / "+j.replays.length+" 一致",j.replays):"")+'</div>');
 }
 function provenance(s) {

@@ -118,6 +118,8 @@ def mandate(discovery, target, *, detailed=False):
         **({"session_entry": discovery["session_entry"]} if discovery.get("session_entry") else {}),
         **({"test_identities": discovery["test_identities"]} if detailed and discovery.get("test_identities") else {}),
         **({"reference_data": discovery["reference_data"]} if detailed and discovery.get("reference_data") else {}),
+        **({"role_recheck": 1} if detailed and
+           (discovery.get("test_identities") or {}).get("mode") == "paired_read" else {}),
         "readback_version": 1,
         "directory_version": 1,
         "effect": "observation-only",
@@ -505,6 +507,9 @@ class Explorer:
         # Old sealed policies must never silently acquire new tools.
         self.reader = None
         self.created_records, self.trail = {}, None
+        for version in ("role_recheck", "notice_version"):
+            if version not in policy:
+                current.pop(version, None)
         if "record_version" not in policy:
             current.pop("record_version", None)
         if "navigation_memory" not in policy:
@@ -1675,6 +1680,9 @@ async def run(job, save):
             from .observed_objects import Reader
             controller.reader=Reader(job)
         await controller.run(j)
+        if policy.get("role_recheck") == 1:
+            from .role_contrast import run as recheck_roles
+            await recheck_roles(controller, j, plan["automation"]["environment"])
     finally:
         j["usage"] = model.usage()
         for call in model.calls:

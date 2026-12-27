@@ -3148,6 +3148,88 @@ def verify_notice(policy, r, parent):
           "通知消失复核不能用于未授权操作或其他页面变化")
 
 
+def verify_role_contrasts(policy, discovery, environment, j):
+    """Rebuild exact write → two role decisions; a 404 remains a 404."""
+    if "role_recheck" not in policy:
+        check("role_contrasts" not in j, "未授权的角色对照")
+        return
+    pair = discovery["test_identities"]
+    check(type(policy["role_recheck"]) is int and policy["role_recheck"] == 1
+          and policy["record_version"] == policy["form_version"] == 1
+          and pair == policy["test_identities"] and pair["mode"] == "paired_read"
+          and pair["actors"] == ["reader", "control"], "身份对照授权不符")
+    sources = [r["result"] for r in environment["recovery"]
+               if r.get("state") == "provisioned" and digest(r.get("result")) == pair["binding"]]
+    check(len(sources) == 1, "没有唯一的角色准备记录")
+    ops = {op["actor"]: op for op in sources[0]["operations"]}
+    check(set(ops) == set(pair["actors"]) and len({op["marker"] for op in ops.values()}) == 2,
+          "对照身份缺失或重复")
+    goals = {r["id"]:r["refs"] for r in discovery["blueprints"] if r["id"] in pair["references"]}
+    valid = {r["id"] for r in discovery["obligations"] if not r.get("conflict")}
+    steps = j["steps"]
+    by_call = {r["call"]:r for r in steps if r.get("call")}
+    candidates = []
+    for i, write in enumerate(steps):
+        act = write.get("action") or {}
+        refs = write.get("refs")
+        if (write["status"] != "executed" or write["actor"] != pair["source"]
+                or act.get("source") not in ("new_draft","blank_form") or act["kind"] != "create"
+                or not write.get("form_proof",{}).get("payload_checked")
+                or not refs or refs != goals.get(write["goal"]) or not set(refs) <= valid):
+            continue
+        path, slot = write["after"]["path"], act["slot"]
+        reads = {}
+        for r in steps[i+1:]:
+            a = r.get("action") or {}
+            if (r["status"] == "executed" and r["actor"] in ops and r.get("record_read")
+                    and r.get("goal") == write["goal"] and r.get("refs") == refs
+                    and a.get("source") == "created_record" and a["kind"] == "open"
+                    and (a["created"],a["ref"],a["path"]) == (write["call"],slot,path)):
+                reads[r["actor"]] = r["call"]
+        if set(reads) == set(ops):
+            candidates.append(dict(actor=write["actor"], goal=write["goal"], refs=refs,
+                                   slot=slot,path=path,call=write["call"],reads=reads))
+    check(candidates == [r["edge"] for r in j["role_contrasts"]], "新对象与对照步骤不匹配")
+    used = {r.get("marker") for r in steps}
+    for item in j["role_contrasts"]:
+        edge, series = item["edge"], item["observations"]
+        check(item["binding"] == pair["binding"] and item["control"] not in used
+              and re.fullmatch(r"qa-[0-9a-f]{16}",item["control"])
+              and item["chain"] == digest([j["parent"],{k:v for k,v in item.items() if k != "chain"}])
+              and [o["actor"] for o in series] == ["reader","control","reader"][:len(series)],
+              "身份对照顺序或记录摘要无效")
+        used.add(item["control"])
+        originals = []
+        for o in series:
+            op = ops[o["actor"]]
+            check(op["login"]["comparison_path"] == "/"
+                  and o["before"] == o["after"] == dict(path="/",status=200,marker=op["marker"])
+                  and o["path"] == edge["path"] and o["status"] in (200,401,403,404)
+                  and type(o["status"]) is int and type(o["bytes"]) is int and o["bytes"] > 0
+                  and all(type(o[k]) is int and o[k] >= 0 for k in ("matches","absent"))
+                  and re.fullmatch(r"[0-9a-f]{64}",o["sha256"]), "独立会话与身份、响应或标记不符")
+            originals.append(by_call[edge["reads"][o["actor"]]]["record_read"])
+        state = "unverified"
+        if len(series) < 3:
+            check(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", item.get("error","")), "缺少中断原因")
+        else:
+            check("error" not in item, "读回同时有结果和异常")
+            if not any(o["absent"] for o in series):
+                for o, original in zip(series, originals):
+                    if (o["path"],o["status"],o["matches"]) != (
+                            original["location"],original["status"],original["matches"]):
+                        state = "unstable"
+                        break
+                    if original["state"] not in ("observed","not_found","refused"):
+                        break
+                else:
+                    if all(r["status"] == 200 and r["matches"] == 1 for r in series[::2]):
+                        mid = series[1]
+                        state = {(200,1):"both_visible", (404,0):"control_missing",
+                                 (403,0):"control_forbidden"}.get((mid["status"],mid["matches"]),state)
+        check(state == item["state"], "角色对照结论超出复核证据")
+
+
 def verify_pilot(s, p):
     policy = p.get("pilot")
     j = s.get("pilot")
@@ -3444,6 +3526,7 @@ def verify_pilot(s, p):
     check(reads == j["readbacks"], "同一对象读回证据不一致")
     if policy.get("readback_version")==1:
         verify_replays(j)
+    verify_role_contrasts(policy, d, p["automation"].get("environment", {}), j)
     if policy["version"] >= 2:
         check("contrasts" in j, "缺少探索对照记录")
     if "contrasts" in j:
