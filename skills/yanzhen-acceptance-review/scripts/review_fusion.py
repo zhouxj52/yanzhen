@@ -4128,8 +4128,32 @@ def verify_materials(env, project, root=None):
     def integer(value):
         return type(value) is int and value>=0
 
+    client=project.get("db_clients")
+    if client is not None:
+        check(client in records and client["source"]=="native-db-tools" and client["state"]=="ready"
+              and project["php_profile"]["database"]=="mysql" and project["php_suites"]
+              and all(project["runners"][k]==client["image"] for k in project["php_suites"]),
+              "数据库客户端未绑定本次原生套件")
     for index,row in enumerate(records):
         kind=row.get("source")
+        if kind=="native-db-tools":
+            check(row["protocol"]==1 and row["stack"]=="php" and row["provider"]=="mysql:8.0"
+                  and row["scope"]=="native-only" and row["commands"]==["mysql","mysqldump"]
+                  and image(row["base"]) and row["state"] in ("ready","unavailable")
+                  and row["inputs"] and all(re.fullmatch("(?i)tests?",path.split("/")[0])
+                       and path.endswith(".php") for path in row["inputs"])
+                  and any(r.get("source")=="composer-lock" and r.get("state")=="installed"
+                          and r.get("image")==row["base"] and r["dev"] is True
+                          and r["scripts"] is False and r["plugins"] is False for r in records[:index]),
+                  "原生数据库工具来源无效")
+            verify_attested_paths(row["inputs"],root)
+            if row["state"]=="ready":
+                check(image(row["image"]) and image(row["database"]) and good(row["recipe"])
+                      and row["image"]!=row["base"] and type(row["cached"]) is bool
+                      and row["manifest"]==digest([row["base"],row["database"],row["recipe"]]),
+                      "原生数据库工具版本与镜像不符")
+            else:
+                check(row.get("reason") and not row.get("image"),"未就绪工具不能绑定执行镜像")
         if kind=="composer-lock" and "inactive_plugins" in row:
             check(row["plugins"] is row["scripts"] is False and row["plugin_behavior"]=="unverified"
                   and row["inactive_plugins"] and sorted(set(row["inactive_plugins"]))==row["inactive_plugins"],
@@ -4770,6 +4794,10 @@ def verify_php_receipt(project,key,report,source):
           and prep[1]["command"]==["php","artisan","migrate","--no-interaction","--database="+name],
           "测试库、迁移或套件命令与计划不一致")
     db,migration=[r["record"] for r in prep]
+    tools=project.get("db_clients")
+    check(("clients" in db)==(tools is not None) and (not tools or
+          (tools["manifest"]==db["clients"] and tools["image"]==report["image"]
+           and tools["database"]==db["image"] and driver=="mysql")),"客户端与测试服务版本不一致")
     check(("pest" in migration)==bool(extra),"Pest 准备证据与套件不一致")
     if extra:
         info=profile["pest"]
@@ -4785,8 +4813,9 @@ def verify_php_receipt(project,key,report,source):
                   and proof["passport"]["exit_code"]==0
                   and re.fullmatch("[a-f0-9]{64}",proof["passport"]["output_sha256"]),
                   "缺少独立认证服务的准备回执")
+    provider={"mysql":"mysql:8.0","pgsql":"postgres:16-alpine"}[driver]
     check(db["network"]=="internal" and db["scope"]==migration["scope"]=="native-only"
-          and db["provider"]=={"mysql":"mysql:8.0","pgsql":"postgres:16-alpine"}[driver]
+          and db["provider"] in (provider,"mirror.gcr.io/library/"+provider)
           and re.fullmatch("sha256:[0-9a-f]{64}",db["image"])
           and db["probe"]["state"]=="ready" and db["probe"]["method"]=="database-query"
           and migration["connection"]==name and migration["inputs"]==profile["inputs"]

@@ -547,7 +547,7 @@ RUN --network=none php /usr/bin/composer --no-plugins --no-scripts install --no-
                 raise ValueError("Composer 隔离安装失败 " + reason)
             ident = local(image_tag)
         require(ident, "Composer 依赖镜像不可用")
-        event.update(image=ident, state="installed")
+        event.update(image=ident, state="installed", image_tag=image_tag)
     return ident, vendor
 
 

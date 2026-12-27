@@ -764,6 +764,9 @@ def execute(project, runner, external=(), assets=None):
                 from ..verifyagent.schema import digest
                 preparation.append(dict(command=["static","restore"],exit_code=0,record=dict(count=len(static),manifest=digest(static))))
             if db:
+                if laravel:
+                    from . import database_clients
+                    database_clients.bind(project, runner, db)
                 preparation.append(dict(command=["database","temporary"],exit_code=0,record=db["evidence"]))
             xpass = []
             events = b"{}"

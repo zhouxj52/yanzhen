@@ -1,0 +1,21 @@
+# No source, credentials, active database, or writable volumes in either stage.
+# Bind to the same pinned provider as the native database. Keep the provider
+# runtime in its own directory; never shadow libc or PHP's shared libraries.
+ARG CLIENT
+ARG RUNNER
+FROM $CLIENT AS tools
+USER 0
+RUN --network=none set -eu; mkdir -p /export/lib /export/bin; \
+    for tool in mysql mysqldump; do \
+        path="$(command -v "$tool")"; test -x "$path"; cp -L "$path" /export/"$tool"; \
+        ldd "$path" | awk '$2 == "=>" && $3 ~ /^\// {print $3}' | \
+            while read dep; do cp -L "$dep" /export/lib/; done; \
+        ld="$(ldd "$path" | awk '$1 ~ /^\/.*ld-linux/ {print $1}')"; \
+        test -x "$ld"; cp -L "$ld" /export/ld; \
+        printf '%s\n' '#!/bin/sh' "exec /opt/db-clients/ld --library-path /opt/db-clients/lib /opt/db-clients/$tool \"\$@\"" > "/export/bin/$tool"; \
+        chmod 755 "/export/bin/$tool"; \
+    done
+FROM $RUNNER
+COPY --from=tools /export/ /opt/db-clients/
+ENV PATH="/opt/db-clients/bin:$PATH"
+RUN --network=none mysql --version && mysqldump --version

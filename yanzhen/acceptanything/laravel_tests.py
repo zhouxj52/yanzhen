@@ -288,6 +288,9 @@ def register(sb, suites):
     ) as err:
         sb.issues.append("PHPUnit 测试依赖或数据库配置未就绪 " + type(err).__name__)
         return False
+    from . import database_clients
+
+    test_image = database_clients.attach(sb, test_image, profile)
     sb.project["php_suites"] = suites
     sb.project["php_profile"] = profile
     sb.project["runners"].pop("undetected", None)
