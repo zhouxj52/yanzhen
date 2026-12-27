@@ -252,3 +252,23 @@ def test_reviewer_does_not_borrow_another_ci_step():
         parser(
             combined.replace("env:", "env:\n          SITE_RATE_LIMIT: 2"), "check", 1
         )
+
+
+def test_attestation_for_go_embed_uses_exact_build(tmp_path):
+    src = "ui/public.go"
+    make(tmp_path, src, "package ui\n//go:embed dist\nvar data embed.FS\n")
+    files = [{"path": "index.html", "sha256": "3" * 64, "size": 42}]
+    evidence = dict(directory="ui/dist", source=src, tag="", workdir="ui")
+    build = dict(output="ui/dist", state="ready", workdir="ui", files=files, exit_code=0,
+                 output_sha256="8" * 64)
+    env = {"embed_protocol": 1, "embedded": evidence, "static_builds": [build]}
+    report = dict(embedded=dict(**evidence, protocol=1, count=1, manifest=digest(files),
+                                source_sha256=hashlib.sha256((tmp_path/src).read_bytes()).hexdigest(),
+                                build=build["output_sha256"]))
+    validate = VERIFY["verify_embedded"]
+    validate(env, report, tmp_path)
+    validate(env, {}, tmp_path)  # Blocked before any report.
+    for bad in [{"tests": [{}]}, {"embedded": {**report["embedded"], "build": "f" * 64}},
+                {"embedded": {**report["embedded"], "count": 0}}]:
+        with pytest.raises(ValueError):
+            validate(env, bad, tmp_path)

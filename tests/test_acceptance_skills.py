@@ -198,7 +198,7 @@ def test_standalone_reconciliation_of_interrupted_job(tmp_path):
         assert b"danger_key" not in result.stderr
 
 
-def test_scoped_observations_keep_each_fact_separate_and_no_hidden_text():
+def test_scoped_observations_keep_each_fact_separate_and_no_hidden_text(monkeypatch):
     project = runpy.run_path(str(SWARM / "reconcile.py"))["observations"]
     result = project(
         {
@@ -210,6 +210,9 @@ def test_scoped_observations_keep_each_fact_separate_and_no_hidden_text():
                 "server_table_4": "returned",
                 "record_fields_4": "matched",
                 "role_recheck_5": "control_missing",
+                "role_collection": "needs_review",
+                "collection_flow_7": "consistent",
+                "linked_views_8": "difference",
                 "continuation_2_17": "observed",
                 "prior_record_2_17": "retained",
                 "relationship_1_6": "matched",
@@ -223,6 +226,9 @@ def test_scoped_observations_keep_each_fact_separate_and_no_hidden_text():
         "server_table": {"returned": 1},
         "record_fields": {"matched": 1},
         "role_recheck": {"control_missing": 1},
+        "role_collection": {"needs_review": 1},
+        "collection_flow": {"consistent": 1},
+        "linked_views": {"difference": 1},
         "continuation": {"observed": 1},
         "prior_record": {"retained": 1},
         "relationship": {"matched": 1},
@@ -230,6 +236,12 @@ def test_scoped_observations_keep_each_fact_separate_and_no_hidden_text():
         "member_read": {"verified": 1},
     }
     assert project({}) == {}
+    host = types.ModuleType("swarmflow")
+    host.agent = host.log = host.parallel = host.phase = None
+    monkeypatch.setitem(sys.modules, "swarmflow", host)
+    validate = runpy.run_path(str(SWARM / "workflow.py"))["valid_receipt"]
+    verdict = validate(dict(checked_receipt(), scoped_observations=result))
+    assert verdict["scoped_observations"] == result
 
 
 def checked_receipt():

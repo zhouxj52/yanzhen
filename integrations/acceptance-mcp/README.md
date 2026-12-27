@@ -22,6 +22,9 @@ YZ_PORT=8767 YZ_MCP_JOBS="$JOB" python server.py
 | `transfer`、`member_read`、`continuation` | 分别记录跨角色操作、独立成员读取要求和后续步骤。仅核对实际执行的范围。 |
 | `server_table`、`record_fields` | 服务器两次返回同一标记、同一行字段是否与提交样本一致。页面可见性另行核实。 |
 | `prior_record` | 第二组样本写入前后复读第一组。`retained` 表示编号和提交字段未变，`difference` 表示存在差异，`incomplete` 表示复核不完整。 |
+| `collection_flow` | 接口创建前后回读。 |
+| `linked_views` | 列表与详情间的样本和反例核对。 |
+| `role_collection` | 跨角色写入、独立回读和对照。`needs_review` 表示需复核对照组的可见内容。 |
 | `role_recheck` | 读取、对照、再读取的重复观测。`control_missing` 是 404，`control_forbidden` 是 403。仅凭观测无法证明差异由哪条规则导致。 |
 | `detail_pair` | 同一身份下两条不同记录的列表和详情是否一致。样本不足单列，不推断所有分页。 |
 | `broadcast` | 只核实指定的测试信号和播放器，不外推客户端兼容性。 |

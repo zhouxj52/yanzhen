@@ -488,3 +488,27 @@ def test_observed_denial_is_not_auth_failure(http, visible, outcome):
         )
         == outcome
     )
+
+
+def test_draft_observation_refuses_stale_or_partial_role_trials():
+    contract, _, _, result = example()
+    plan = dict(automation={"role_collection": {"contract": contract}})
+    parent = digest(plan)
+    result["parent"] = parent
+    sample = dict(plan=plan, automation=deepcopy(plan["automation"]), sha256="1"*64,
+                  workflow_state="COMPLETED", status="blocked", digest=parent,
+                  role_collection_result=result)
+    assert collection.bound_observation(sample)
+    for changes in (dict(interruption=True), dict(workflow_state="RUNNING"),
+                    dict(sha256=None), dict(status="interrupted"), dict(digest="a"*64),
+                    dict(automation={}), dict(role_collection_result={"events": []})):
+        assert not collection.bound_observation({**sample, **changes})
+    for mutate in (lambda events: events.pop(),
+                   lambda events: events[3].update(sent=False),
+                   lambda events: events[2].update(status=404),
+                   lambda events: events[9].update(visible=[0, 0])):
+        bad = deepcopy(sample)
+        row = bad["role_collection_result"]
+        mutate(row["events"])
+        row["chain"] = digest(row["events"])
+        assert not collection.bound_observation(bad)

@@ -4735,7 +4735,8 @@ def verify_embedded(env,report,source):
     # Archives predating this protocol did not copy assets into native tasks.
     if not env.get("embed_protocol") and not report.get("embedded"):
         return
-    row=report["embedded"]
+    row=report.get("embedded")
+    check(isinstance(row, dict), "缺少本轮嵌入资源的构建回执")
     found=[b for b in env["static_builds"] if b.get("output")==data["directory"]
            and b["workdir"]==data["workdir"] and b["state"]=="ready"]
     check(len(found)==1 and found[0]["files"] and found[0]["exit_code"]==0
@@ -6081,8 +6082,12 @@ def verify_native_context(tasks,p,source):
         report=task.get("report") or {}
         if "tool_diagnostic" in task:
             verify_supplemental(task,project,key,source)
-        if key=="go-test":
+        root_service = (key in project.get("go_modules", {})
+                        and project.get("local_suites", {}).get(key, {}).get("mode") == "go-ci")
+        if key == "go-test" or root_service:
             verify_embedded((p.get("automation") or {}).get("environment",{}),report,source)
+        elif key in project.get("go_modules", {}):
+            check("embedded" not in report, "独立模块不能冒用根服务的构建回执")
         if key.startswith("phpunit-"):
             verify_php_receipt(project,key,report,source)
         contract=report.get("delivery")
@@ -9133,6 +9138,31 @@ def scoped_source(source, p, rows):
     )
 
 
+def reviewed_samples(plan, verdicts):
+    """Summarize fully replayed web assertions, independently of the release decision."""
+    families = {"collection-flow": "collection_flow", "linked-views": "linked_views"}
+    discovery = (plan.get("automation") or {}).get("discovery") or {}
+    out = {}
+    by_case = {}
+    for key, verdict in verdicts.items():
+        cid, _, _ = key.partition(":")
+        by_case.setdefault(cid, {})[key] = verdict
+    for index, case in enumerate(discovery.get("cases", []), 1):
+        family = families.get(case.get("kind"))
+        if not family:
+            continue
+        cid = case["id"]
+        rules = case.get("assertions", [])
+        expected = {cid + ":" + rule["id"] for rule in rules}
+        checked = by_case.get(cid, {})
+        state = "inconclusive"
+        if (expected and len(expected) == len(rules) and expected == checked.keys()
+                and set(checked.values()) <= {"passed", "failed"}):
+            state = "difference" if "failed" in checked.values() else "consistent"
+        out[f"{family}_{index}"] = state
+    return out
+
+
 def reviewed_relationships(s,p):
     """Called only after offline validation of every operation, request and actor.
     No product or workflow verdict is derived from this projection.
@@ -9424,6 +9454,7 @@ def review(path, source=None):
             **auxiliary,
         )
     verdicts = verify_web(f["web.zip"], p, s)
+    scoped_observations.update(reviewed_samples(p, verdicts))
     extra = {
         "requirement_review": scope_check,
         "scoped_observations": scoped_observations,

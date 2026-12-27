@@ -771,7 +771,9 @@ function recoveryPanel(s) {
     }).join("");
     const scope=rolePlan.contract;
     html+=card("跨角色业务核对",'<div class="basis"><p><b>'+esc(sample?.title||"读取权限与对照")+'</b> · '+
-      esc(outcome[res?.state||rolePlan.state]||"尚未执行")+'</p>'+
+      esc(s.interruption || ["interrupted","cancelled"].includes(s.status) ? "已中断，仅保留过程" :
+        res?.state==="consistent" && !s.role_sample_complete ? "已记录，待归档复核" :
+        outcome[res?.state||rolePlan.state]||"尚未执行")+'</p>'+
       (scope?'<p>'+esc(scope.path+' · '+scope.records+' 条样本 · '+scope.permission)+'</p>':'')+
       (sample?.expected?'<p>预期　'+esc(sample.expected)+'</p>':'')+
       (sample?.counterexample?'<p>反例　'+esc(sample.counterexample)+'</p>':'')+
@@ -907,6 +909,44 @@ function draftTraces(s) {
     t.acted ||= !!acted;
     t.observed ||= !!observed;
   };
+  const interrupted = s.interruption || ["interrupted", "cancelled"].includes(s.status);
+  const closed = !interrupted && s.workflow_state === "COMPLETED" && s.sha256 &&
+    ["completed", "blocked"].includes(s.status);
+  const role = s.plan?.automation?.role_collection?.contract;
+  const trial = s.role_collection_result;
+  if (role && trial && s.digest && trial.parent === s.digest) {
+    const events = trial.events || [];
+    const sent = events.some(x => x.kind === "create" && x.sent === true);
+    const observed = closed && s.role_sample_complete === true && trial.state === "consistent";
+    const label = interrupted ? "已中断" : observed ? "独立回读与对照一致" :
+      trial.state === "needs_review" ? "对照结果待复核" : closed ? "证据不足" : "尚未归档";
+    const note = [role.path, events.length + " 步", "仅涉及本次样本"].join(" · ");
+    for (const id of new Set([role.domain, role.roles])) {
+      append(id, "跨角色样本 · " + label, note, {contract:role, result:trial}, sent, observed);
+    }
+  }
+  const views = (s.plan?.automation?.discovery?.cases || []).filter(c =>
+    c.kind === "linked-views" && c.view_draft);
+  if (views.length) {
+    const byCase = new Map();
+    for (const group of s.coverage || []) for (const check of group.checks || []) {
+      if (!byCase.has(check.contract_id)) byCase.set(check.contract_id, []);
+      byCase.get(check.contract_id).push(check);
+    }
+    for (const c of views) {
+      const checks = byCase.get(c.id) || [];
+      const ids = new Set((c.assertions || []).map(x => x.id));
+      const seen = new Set(checks.filter(x => ids.has(x.predicate_id) && x.evidence?.length &&
+        !x.ambiguous && !x.operation_gaps?.length && ["pass","fail"].includes(x.verdict))
+        .map(x => x.predicate_id));
+      const complete = closed && ids.size && c.assertions.length === ids.size &&
+        seen.size === ids.size && checks.length === ids.size;
+      const status = interrupted ? "已中断" : complete ? "已取证" : "取证未完成";
+      append(c.view_draft, "列表与详情 · " + status,
+        [c.id, seen.size + " / " + ids.size + " 条断言有记录"].join(" · "),
+        {case:c, checks}, false, complete);
+    }
+  }
   for (const [i, item] of (s.automation?.visibility?.cases || []).entries()) {
     const result = s.visibility_results?.[i];
     const state = {verified:"匿名可见范围已核实", review:"范围待复核", blocked:"证据不足"};

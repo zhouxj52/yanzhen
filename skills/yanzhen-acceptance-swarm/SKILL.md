@@ -45,4 +45,6 @@ python scripts/review_swarm.py ARCHIVE --sha256 HASH --output NEWDIR --authorize
 
 [执行步骤](workflow.md) · [约束](bind.md) · [依赖](dependencies.yaml) · [本地核对](scripts/reconcile.py) · [双角色工作流](scripts/workflow.py)
 
+`collection_flow`、`linked_views` 和 `role_collection` 分别记录接口创建回读、列表与详情对照、跨角色复核结果。样本符合预期仅说明观测一致。证据缺失、对照异常和中断不得补算为通过。
+
 复核时，`relationship_* = matched` 仅计入已核实的记录关联和字段。没有独立依据时，不能据此认定样本语义、整条用例或项目通过。

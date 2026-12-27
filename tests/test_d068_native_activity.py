@@ -122,3 +122,33 @@ def test_native_runner_saves_only_results(monkeypatch, tmp_path):
     assert json.loads((tmp_path / "native.json").read_bytes()) == {
         "tasks": job.state["native"]
     }
+
+
+def test_go_ci_consumers_receive_current_assets_but_independent_suites_do_not(monkeypatch, tmp_path):
+    job = object.__new__(workflow.Job)
+    job.auto = False
+    job.directory = tmp_path
+    job.project = {
+        "runners": {"go-test": "one", "integrated": "two", "standalone": "three", "node": "four"},
+        "go_modules": {"integrated": {}, "standalone": {}},
+        "local_suites": {"integrated": {"mode": "go-ci"}},
+    }
+    job.req = NS(external_keys=[])
+    job.sandbox = NS(root=tmp_path, info={"static_builds": [{}], "embedded": {"directory": "web/dist"}})
+    job.state = {"id": "1" * 32, "native": [], "gaps": []}
+    supplied = {}
+
+    def execute(project, runner, external, assets=None):
+        supplied[runner] = assets
+        return {"complete": True, "tests": []}
+
+    monkeypatch.setattr(workflow.native, "execute", execute)
+    monkeypatch.setattr(workflow, "save", lambda _: None)
+    asyncio.run(job.native())
+    assert not job.state["gaps"]
+    assert supplied == {
+        "go-test": (tmp_path, job.sandbox.info),
+        "integrated": (tmp_path, job.sandbox.info),
+        "standalone": None,
+        "node": None,
+    }

@@ -487,6 +487,28 @@ def assessment(event, count):
     return "inconclusive"
 
 
+def bound_observation(state):
+    """Only annotate complete, sealed sample readbacks bound to this exact role plan."""
+    if not (state.get("sha256") and state.get("workflow_state") == "COMPLETED"
+            and state.get("status") in ("completed", "blocked") and not state.get("interruption")):
+        return False
+    try:
+        plan = state["plan"]
+        frozen = plan["automation"]["role_collection"]["contract"]
+        row = state["role_collection_result"]
+        if (frozen != state["automation"]["role_collection"]["contract"]
+                or digest(plan) != state["digest"] or row["parent"] != state["digest"]
+                or row["contract"] != digest(frozen) or row["chain"] != digest(row["events"])
+                or type(frozen["records"]) is not int or frozen["records"] not in (1, 2)
+                or frozen["actors"] not in (["seed_admin", "reader", "control"],
+                                            ["seed_admin", "control", "reader"])):
+            return False
+        return (row["state"] == "consistent" == classify(row["events"], frozen)
+                and all(assessment(event, frozen["records"]) == event["result"] for event in row["events"]))
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError):
+        return False
+
+
 def classify(events, contract):
     if any(v.get("result") == "unexpected_visibility" for v in events):
         return "needs_review"

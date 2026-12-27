@@ -180,6 +180,9 @@ class Fusion:
             if state.get("automation") and state.get("sha256"):
                 from .route_review import review
                 state["route_review"] = review(state)
+                if state.get("role_collection_result"):
+                    from .role_collection import bound_observation
+                    state["role_sample_complete"] = await asyncio.to_thread(bound_observation, state)
                 if state.get("scenario_execution"):
                     from .relationship_review import project
                     try:

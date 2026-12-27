@@ -296,3 +296,31 @@ def test_browser_detects_wrong_record_on_reload(tmp_path, contaminated):
             await runner.cleanup()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        ([], "inconclusive"),
+        (["passed"], "inconclusive"),
+        (["passed", "passed"], "consistent"),
+        (["failed", "passed"], "difference"),
+        (["failed", "error"], "inconclusive"),
+        (["passed", "passed", "passed"], "inconclusive"),
+    ],
+)
+def test_replayed_sample_projection_requires_exact_rule_coverage(values, expected):
+    cases = [
+        {"kind": "other"},
+        {"kind": "linked-views", "id": "a", "assertions": [{"id": "1"}, {"id": "2"}]},
+        {"kind": "collection-flow", "id": "ab", "assertions": [{"id": "1"}]},
+        {"kind": "collection-flow", "id": "b", "assertions": [{"id": "1"}] * 2},
+    ]
+    plan = {"automation": {"discovery": {"cases": cases}}}
+    replayed = {f"a:{i}": value for i, value in enumerate(values, 1)}
+    replayed.update({"ab:1": "passed", "b:1": "passed"})
+    assert REVIEW["reviewed_samples"](plan, replayed) == {
+        "linked_views_2": expected,
+        "collection_flow_3": "consistent",
+        "collection_flow_4": "inconclusive",
+    }

@@ -1084,7 +1084,13 @@ class Job:
                 sandbox = getattr(self,"sandbox",None)
                 if runner == "django-test" and sandbox and sandbox.info.get("static_builds"):
                     inputs.append((sandbox.root, sandbox.info["static_builds"]))
-                if (runner == "go-test" and sandbox and sandbox.info.get("static_builds")
+                # A nested Go suite can compile the root service in its own
+                # namespace. It needs the same measured embed bundle as go-test.
+                uses_root = runner == "go-test" or (
+                    runner in self.project.get("go_modules", {})
+                    and self.project.get("local_suites", {}).get(runner, {}).get("mode") == "go-ci"
+                )
+                if (uses_root and sandbox and sandbox.info.get("static_builds")
                         and sandbox.info.get("embedded", {}).get("directory")):
                     inputs.append((sandbox.root, sandbox.info))
                 if transfer is not None and runner in {"wheel", "django-test"}:
