@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 
 from .. import store
+from ..verifyagent import dispatch
 from ..verifyagent.api import local_operator
 from ..verifyagent.schema import now
 from .workflow import (
@@ -73,6 +74,7 @@ class Fusion:
                         reason="服务重新启动，请重新审阅，未重放写入动作",
                     )
                 )
+                dispatch.preserve(s, directory)
                 if interrupted_intake(s) or interruption.record(s):
                     from .bridge import seal
 
@@ -157,6 +159,12 @@ class Fusion:
                 raise HTTPException(
                     409, "证据校验失败，当前判定待定，禁止放行"
                 ) from None
+            if identifier in self.jobs and state.get("status") == "running":
+                # The transport updates immutable rows on this event loop. Do
+                # not reread every previous call on each workbench refresh.
+                activity = self.jobs[identifier][0].model_activity
+                if activity:
+                    state["model_activity"] = list(activity.values())
             run = self.service.active.get(state.get("run_id"))
             if run:
                 state.update(

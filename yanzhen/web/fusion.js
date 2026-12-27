@@ -1419,6 +1419,39 @@ function aside(s, checks) {
   );
   return '<aside class="stack">' + gates + meta + "</aside>";
 }
+function modelActivity(s) {
+  const phases = {sending:"准备派发", waiting:"等待服务确认", accepted:"已受理", generating:"已开始生成"};
+  const tasks = {interpret_requirements:"阅读需求", business_outline:"设计测试用例", restore_environment:"恢复环境",
+    assemble_environment:"规划部署", autonomous_business:"选择业务操作", continue_business:"设计后续样本",
+    transfer_plan:"规划跨角色操作", visibility_plan:"规划可见性对照", documented_readback:"选择接口对照",
+    next_observation:"分析页面", interaction:"规划交互", broadcast_journey:"规划视频验证"};
+  const old = s.model_interruption, live = s.model_activity || [];
+  const batches = [s.model, s.environment_model, s.adaptive?.usage, s.pilot?.usage,
+    s.scenario_execution?.usage, ...(s.live_decisions || []).map(d=>d.usage)];
+  const unknown = new Map();
+  for (const usage of batches) for (const c of usage?.calls || []) {
+    const r = c.underlying_call || c;
+    if (r.outcome === "unknown" && r.request_sent)
+      unknown.set(r.call_id || r.request_id || r, r);
+  }
+  if (old) for (const r of old.records)
+    if (old.unknown.includes(r.call_id)) unknown.set(r.call_id,r);
+  const rows = (items, waiting) => items.map(r=>{
+    const elapsed = waiting ? Date.now()-Date.parse(r.dispatch_at) : r.duration_ms;
+    const name = r.request_id || r.early_turn_id || r.call_id;
+    const status = waiting ? phases[r.stage] || "执行中" :
+      old ? "已中断 · 未重发" :
+      r.timeout_reason === "no_progress" ? "长时间无反馈" :
+      r.timeout_reason === "total" ? "等待超时" :
+      r.request_id ? "已受理 · 终态未知" : "未取得终态";
+    return '<div class="item"><span class="text"><b>'+esc(tasks[r.task]||r.task)+
+      '</b><small>'+esc([r.model || r.provider, status, name && "编号 "+String(name).slice(0,12)].filter(Boolean).join(" · "))+'</small></span>'+
+      (elapsed >= 0 ? '<span class="muted">'+esc(seconds(Math.round(elapsed)))+'</span>' : "")+'</div>';
+  }).join("");
+  return (live.length ? card("模型执行中",rows(live,true)) : "") +
+    (unknown.size ? card("模型调用结果未知",rows([...unknown.values()],false)+
+      details("派发记录",[...unknown.values()])) : "");
+}
 function render(s) {
   const checks = tests(s),
     failed = (s.results || []).filter((c) => c.verdict === "fail").length;
@@ -1523,6 +1556,7 @@ function render(s) {
     (tab === "flow" ? pipeline(s) : "") +
     '<div class="body"><div class="stack">' +
     review(s) +
+    modelActivity(s) +
     gaps +
     content +
     "</div>" +
@@ -1695,7 +1729,7 @@ function detail(key) {
   }
   const [caption, obj] = {
     network: ["网络请求", s.network],
-    model: ["模型调用记录", { usage: s.model, outputs: s.design_review, navigation:s.adaptive, feedback:s.live_decisions, exploration:s.pilot, continuation:s.scenario_execution }],
+    model: ["模型调用记录", { usage: s.model, environment:s.environment_model, interruption:s.model_interruption, outputs: s.design_review, navigation:s.adaptive, feedback:s.live_decisions, exploration:s.pilot, continuation:s.scenario_execution }],
     gate: ["验收结果", s.result],
     workflow: [
       "工作流记录",

@@ -273,6 +273,7 @@ class Job:
         self.target = None
         self.event = asyncio.Event()
         self.identifier = uuid.uuid4().hex
+        self.model_activity = {}
         self.directory = root(self.identifier)
         self.state = dict(
             id=self.identifier,
@@ -1685,8 +1686,10 @@ class Job:
             await sdk_runtime.release(s["workflow_id"])
 
     async def work(self):
+        from ..verifyagent import dispatch
         try:
-            await self.run_to_archive()
+            with dispatch.attached(self.directory, self.model_activity):
+                await self.run_to_archive()
         finally:
             if self.host_slot is not None:
                 try:
@@ -1743,6 +1746,8 @@ class Job:
             s["finished"] = now()
             from .interruption import record
             if s["status"] in ("blocked", "interrupted") and s.get("workflow_state") != "COMPLETED":
+                from ..verifyagent import dispatch
+                dispatch.preserve(s, self.directory)
                 if not interrupted_intake(s):
                     record(s)
             if s["status"] in ("completed", "blocked") or (

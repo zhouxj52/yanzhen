@@ -102,8 +102,12 @@ async def _complete(parent, task, data, schema):
     metadata = {'framework': 'openjiuwen', 'sdk_version': SDK_VERSION, 'workflow_id': workflow_id,
                 'model_provider': status['model_provider'], 'nodes': events, 'native_tools': []}
     parent.calls[-1]['runtime'] = metadata
+    timeout = 210
+    if status['model_provider'] == 'codex_sol':
+        from .codex_sol import SESSION_SECONDS
+        timeout = SESSION_SECONDS
     try:
-        output = await flow.invoke({'task': task}, create_workflow_session(session_id=workflow_id,envs={WORKFLOW_EXECUTE_TIMEOUT:270 if status['model_provider']=='codex_sol' else 210}))
+        output = await flow.invoke({'task': task}, create_workflow_session(session_id=workflow_id,envs={WORKFLOW_EXECUTE_TIMEOUT:timeout}))
         if result is None or not any(e['node'] == 'return' and e['state'] == 'completed' for e in events):
             raise ModelUnavailable('openJiuwen workflow did not reach its return node')
         metadata['state'] = str(output.state)

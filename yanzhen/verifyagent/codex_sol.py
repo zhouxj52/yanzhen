@@ -9,20 +9,33 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import signal
 import tempfile
 import time
 import tomllib
+from pathlib import Path
 
-from .schema import digest
+from . import dispatch
 from .codex_quota import circuit
+from .schema import digest
 
 MODEL = "gpt-6.2-sol"
 PROVIDER = "codex_sol"
 PROFILE = "codex-stdio-text/1"
+# Connection setup, an idle turn and a continuously progressing answer are
+# distinct budgets. The openJiuwen session includes teardown outside this one.
+IDLE_SECONDS = 245
+REQUEST_SECONDS = 600
+SESSION_SECONDS = REQUEST_SECONDS + 25
+STREAM_EVENTS = frozenset(
+    {
+        "item/agentMessage/delta",
+        "item/reasoning/summaryTextDelta",
+        "item/reasoning/textDelta",
+    }
+)
 DISABLED = (
     "apps browser_use browser_use_external computer_use hooks image_generation "
     "in_app_browser js_repl memories multi_agent plugins remote_plugin shell_tool "
@@ -164,6 +177,28 @@ class Exchange:
         self.method = None
         self.early = []
         self.terminal = False
+        self.last_progress = None
+        self.generating = False
+
+    def progress(self, *, generation=False):
+        self.last_progress = time.monotonic()
+        if generation and not self.generating:
+            self.generating = True
+            self.entry["generation_observed"] = True
+            dispatch.mark(self.entry, "generating")
+
+    async def line(self):
+        if self.last_progress is None:
+            return await self.proc.stdout.readline()
+        remaining = IDLE_SECONDS - (time.monotonic() - self.last_progress)
+        try:
+            if remaining <= 0:
+                raise TimeoutError
+            async with asyncio.timeout(remaining):
+                return await self.proc.stdout.readline()
+        except TimeoutError:
+            self.entry["timeout_reason"] = "no_progress"
+            raise
 
     async def rpc(self, method, params, *, notify=False):
         self.method = method
@@ -174,10 +209,14 @@ class Exchange:
         raw = json.dumps(obj, ensure_ascii=False, allow_nan=False).encode() + b"\n"
         if method == "turn/start":
             circuit.admit(self.entry, TransportError)
-            # Once bytes may have left the process, a lost acknowledgement is unknown.
+            # An error saving dispatch intent must fail closed before the write.
+            dispatch.mark(self.entry, "sending")
             self.entry.update(request_sent=True, outcome="unknown")
+            self.progress()
         self.proc.stdin.write(raw)
         await self.proc.stdin.drain()
+        if method == "turn/start":
+            dispatch.mark(self.entry, "waiting")
         if not notify:
             if not self.entry.get("request_sent"):
                 async with asyncio.timeout(25):
@@ -186,7 +225,7 @@ class Exchange:
 
     async def receive(self, reply_id):
         while True:
-            raw = await self.proc.stdout.readline()
+            raw = await self.line()
             if not raw:
                 if not self.entry.get("request_sent"):
                     raise PreflightUnavailable("准备阶段的模型连接中断")
@@ -240,7 +279,9 @@ class Exchange:
                     ticket and ticket == self.entry.get("early_turn_id", ticket),
                     "收到未绑定或冲突的请求编号",
                 )
-                self.entry.update(early_turn_id=ticket)
+                if "early_turn_id" not in self.entry:
+                    self.entry.update(early_turn_id=ticket)
+                    dispatch.mark(self.entry, "waiting")
                 if method.startswith("item/"):
                     require(
                         params["item"]["type"]
@@ -261,6 +302,8 @@ class Exchange:
         )
         self.entry["request_id"] = self.turn
         self.method = "terminal"
+        self.progress()
+        dispatch.mark(self.entry, "accepted")
         if self.early:
             self.entry["early_notifications"] = len(self.early)
             for name, params in self.early:
@@ -281,6 +324,21 @@ class Exchange:
                 "rejected" if self.entry.get("request_sent") else "not_sent"
             )
             raise TransportError("模型身份变更，拒收结果")
+        if method in STREAM_EVENTS:
+            # Only a nonempty fragment from *this* accepted request extends
+            # the idle window. Never retain its text or reconstruct an answer.
+            if (
+                self.turn
+                and self.thread
+                and not self.terminal
+                and p.get("threadId") == self.thread
+                and p.get("turnId") == self.turn
+                and p.get("itemId")
+                and isinstance(p.get("delta"), str)
+                and p["delta"]
+            ):
+                self.progress(generation=True)
+            return False
         if method not in {
             "item/started",
             "item/completed",
@@ -330,6 +388,7 @@ class Exchange:
                 )
                 self.answer = item["text"]
                 self.entry["response_id"] = item["id"]
+                self.progress(generation=True)
         if method == "thread/tokenUsage/updated":
             counts = p["tokenUsage"]["total"]
             self.usage = {
@@ -359,6 +418,7 @@ class Exchange:
             if status in ("completed", "failed", "interrupted"):
                 self.entry["outcome"] = "rejected"
                 self.entry["terminal_source"] = "turn/completed"
+                dispatch.mark(self.entry, "terminal")
             require(
                 status == "completed" and not p["turn"].get("error") and self.answer,
                 "Codex 未返回完整的终态答复",
@@ -473,7 +533,7 @@ async def generate(instructions, task, data, schema, entry):
     }
     circuit.admit(entry, TransportError)
     # The transport may recreate a lost handshake; never restart a dispatched turn.
-    async with asyncio.timeout(245):
+    async with asyncio.timeout(REQUEST_SECONDS) as deadline:
         for attempt in range(3):
             started = time.monotonic()
             row = {"attempt": attempt + 1}
@@ -485,12 +545,19 @@ async def generate(instructions, task, data, schema, entry):
                 if entry.get("request_sent") or attempt == 2:
                     raise
             except BaseException as exc:
+                if deadline.expired():
+                    entry["timeout_reason"] = "total"
                 row["error"] = type(exc).__name__
                 if isinstance(exc, TransportError) and type(exc) is TransportError:
                     # Only the transport's fixed diagnostics; never an RPC error message.
                     row["reason"] = str(exc)
                 raise
             finally:
+                if entry.get("request_sent") and "terminal_source" not in entry:
+                    dispatch.mark(
+                        entry,
+                        "rejected" if entry.get("outcome") == "rejected" else "unknown",
+                    )
                 row.update(
                     dispatched=bool(entry.get("request_sent")),
                     elapsed_ms=round((time.monotonic() - started) * 1000),

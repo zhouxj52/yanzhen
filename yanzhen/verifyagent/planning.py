@@ -192,8 +192,11 @@ class ModelClient:
             return result
         except asyncio.CancelledError:
             leaf = entry.get("underlying_call") or entry
-            entry.update(status="error", error_type="CancelledError",
-                         outcome="unknown" if leaf.get("request_sent") else "not_sent")
+            # Cancellation during cleanup must not erase an observed terminal event.
+            outcome = "not_sent"
+            if leaf.get("request_sent"):
+                outcome = "rejected" if leaf.get("terminal_source") or leaf.get("outcome") == "rejected" else "unknown"
+            entry.update(status="error", error_type="CancelledError", outcome=outcome)
             from .budget import finish
             finish(reservation, 'error', entry.get('usage'))
             raise

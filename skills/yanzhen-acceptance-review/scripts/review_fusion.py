@@ -7533,8 +7533,68 @@ def scoped_source(source, p, rows):
     )
 
 
+def verify_interrupted_dispatch(s):
+    if "model_interruption" not in s:
+        return
+    from datetime import datetime
+    record=s["model_interruption"]
+    check(s["status"] in ("blocked","interrupted")
+          and s.get("workflow_state")!="COMPLETED" and s["decision"]=="inconclusive"
+          and s.get("project_decision","inconclusive")=="inconclusive" and not s["integrity"]
+          and set(record)=={"version","records","replayed","unknown"}
+          and type(record["version"]) is int and record["version"]==1 and record["replayed"] is False,
+          "中断派发记录不能作为放行依据")
+    rows=record["records"]
+    check(isinstance(rows,list) and rows,"模型中断记录缺失")
+    excluded=[]
+    known={}
+    seen=set()
+    required={"job","call_id","task","model","prompt_digest","dispatch_at","updated_at","stage","thread_id"}
+    for row in rows:
+        stage=row["stage"]
+        check(required <= set(row) <= required|{"request_id","early_turn_id","turn_status"}
+              and all(type(v) is str and v for v in row.values())
+              and row["job"] == s["id"] and row["model"]=="gpt-6.2-sol"
+              and re.fullmatch("[a-f0-9]{32}",row["call_id"])
+              and re.fullmatch("[a-f0-9]{64}",row["prompt_digest"])
+              and re.fullmatch("[a-zA-Z0-9_:-]+",row["task"])
+              and stage in {"sending","waiting","accepted","generating","unknown","rejected","terminal"}
+              and not ("request_id" in row and "early_turn_id" in row)
+              and (stage not in ("accepted","generating","terminal") or "request_id" in row)
+              and (stage not in ("sending","waiting") or "request_id" not in row)
+              and (row.get("turn_status") in ("completed","failed","interrupted")
+                   if stage=="terminal" else "turn_status" not in row), "派发检查点缺少依据")
+        for key in ("dispatch_at","updated_at"):
+            check(datetime.fromisoformat(row[key]).tzinfo is not None,"缺少派发时间")
+        for name,value in (("call", row["call_id"]),("thread",row["thread_id"]),
+                           ("turn",row.get("request_id",row.get("early_turn_id")))):
+            if value:
+                check((name,value) not in seen,"不同调用复用了同一请求编号")
+                seen.add((name,value))
+        if stage not in ("terminal","rejected"):
+            excluded.append(row["call_id"])
+        known[row["call_id"]]=row
+    check(rows==sorted(rows,key=lambda r:(r["dispatch_at"],r["call_id"])) and excluded==record["unknown"],
+          "在途调用被遗漏或状态被改写")
+    # Terminal transport does not imply a validated model choice. When the full
+    # provider leaf survived, reconcile the common fields, never restore an answer.
+    usage=[s.get("model"),s.get("environment_model")]
+    usage.extend((s.get(k) or {}).get("usage") for k in ("adaptive","pilot","scenario_execution"))
+    usage.extend(j.get("usage") for j in s.get("live_decisions",[]))
+    for batch in usage:
+        for c in (batch or {}).get("calls",[]):
+            leaf=c.get("underlying_call") or {}
+            if leaf.get("call_id") in known:
+                r=known[leaf["call_id"]]
+                check(all(r.get(k)==leaf.get(k) for k in ("thread_id","task","prompt_digest","dispatch_at"))
+                      and all(k not in r or r[k]==leaf.get(k) for k in ("request_id","turn_status"))
+                      and (r["stage"]=="terminal" or leaf.get("outcome")!="completed"),
+                      "中断检查点与已存回执不同")
+
+
 def review_interruption(m, s):
     """Validate the checkpoint boundary without adjudicating unfinished effects."""
+    verify_interrupted_dispatch(s)
     stamp = s["interruption"]
     p = s["plan"]
     approval = s.get("approval") or {}
@@ -7581,6 +7641,7 @@ def review(path, source=None):
     if "interruption" in s:
         check(source is None, "中断归档仅支持状态复核，不能据此核验整个源码和业务结果")
         return review_interruption(m, s)
+    verify_interrupted_dispatch(s)
     if source is not None:
         check("automation" in s and "plan" in s, "需要已冻结的自动验收快照")
     if "plan" not in s:

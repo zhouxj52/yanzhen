@@ -136,6 +136,21 @@ def test_direct_draft_links_survive_reordering_without_granting_a_pass():
                 .removesuffix("\n")
                 .removesuffix("init();")
             )
+            page.evaluate("""() => {
+                const row = {stage:"generating", task:"autonomous_business",
+                  request_id:"<bad>", model:"gpt-6.2-sol",dispatch_at:new Date().toISOString()};
+                const leaf = {...row, request_sent:true, outcome:"unknown", call_id:"lost"};
+                const s = {model_activity:[row], pilot:{usage:{calls:[{underlying_call:leaf}]}},
+                  model_interruption:{records:[leaf],unknown:["lost"]}};
+                const node = document.getElementById('root');
+                node.innerHTML=modelActivity(s);
+                if (node.querySelector("bad") || node.querySelectorAll(".item").length!==2)
+                    throw new Error("Model dispatch duplication or unescaped ID");
+            }""")
+            activity = page.locator("#root")
+            assert "已开始生成" in activity.inner_text()
+            assert "未重发" in activity.inner_text()
+            assert activity.evaluate("node => node.scrollWidth<=node.clientWidth+1")
             page.evaluate(
                 """s => { current=s; document.getElementById('root').innerHTML=draftList(s,s.automation.discovery); }""",
                 sample,
