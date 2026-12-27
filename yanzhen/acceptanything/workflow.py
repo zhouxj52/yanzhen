@@ -217,7 +217,7 @@ def independent_checks(automation, *, include_command=True):
     """Count only bound cases and contracts, never a proposal or a draft."""
     return any((automation.get(key) or {}).get("cases") for key in ("visibility", "transfers")) or any(
         (automation.get(key) or {}).get("contract")
-        for key in ("publication", "lookup", "command", "broadcast")
+        for key in ("publication", "lookup", "command", "broadcast", "pairs")
         if include_command or key != "command"
     )
 
@@ -685,7 +685,12 @@ class Job:
             for issue in self.scope.report.get("conflicts", []):
                 self.gap("conflict", issue["reason"], kind="authority")
             if not self.sandbox.library:
-                from . import command_flow, stream_trial
+                from . import command_flow, documented_pairs, stream_trial
+
+                try:
+                    await documented_pairs.plan(self, progress)
+                except Exception as exc:
+                    self.gap("pairs-plan", type(exc).__name__, kind="planning")
 
                 try:
                     await stream_trial.plan(self, progress)
@@ -1208,6 +1213,13 @@ class Job:
                     await syndication.run(self, lambda: save(self.state))
                 except Exception as exc:
                     self.gap("publication", type(exc).__name__, kind="execution")
+            if (self.auto and not asyncio.current_task().cancelling()
+                and self.state.get("plan",{}).get("automation",{}).get("pairs",{}).get("contract")):
+                from . import documented_pairs
+                try:
+                    await documented_pairs.run(self, lambda: save(self.state))
+                except Exception as exc:
+                    self.gap("pairs", type(exc).__name__, kind="execution")
             if (self.auto and not asyncio.current_task().cancelling()
                 and self.state.get("plan",{}).get("automation",{}).get("lookup",{}).get("contract")):
                 from . import lookup

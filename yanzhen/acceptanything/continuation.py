@@ -527,4 +527,7 @@ def handoff(s, *, witnessed=False):
     if (trial := s.get("broadcast_result")) and trial.get("chain") == digest(trial.get("events")):
         from .stream_trial import summary
         summaries.append(summary(trial))
+    if (pairs := s.get("pairs_result")) and pairs.get("chain")==digest(pairs.get("trials")):
+        from .documented_pairs import summary as pair_summary
+        summaries.append(pair_summary(pairs))
     return summaries

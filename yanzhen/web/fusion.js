@@ -713,6 +713,26 @@ function recoveryPanel(s) {
         }).join("")+(!f.rounds?.length?'<p>'+esc(f.error||"未取得可执行动作")+'</p>':"")+'</div>';
     }).join("")+'<p class="muted">操作记录仅说明观测到的状态，不计入通过用例。</p>');
   }
+  const pairs=s.automation?.pairs;
+  if (pairs) {
+    const trials=s.pairs_result?.trials||[], chosen=pairs.selection?.cases||[];
+    const phase={list:"读取列表",first:"详情 A",second:"详情 B",repeat:"复读 A",list_again:"复查列表"};
+    const status={consistent:"样本一致",difference:"详情差异待复核",identity:"身份不足",insufficient:"缺少两个可区分样本",
+      unsupported:"未识别响应结构",unstable:"列表数据已变",unavailable:"响应未确认",executing:"执行中"};
+    html+=card("列表与详情核对",
+      (chosen.length?chosen.map(item=>{
+        const entry=pairs.options[item.choice-1], t=trials.find(x=>x.choice===item.choice);
+        const sample=t?.events?.[0]?.sample;
+        return '<details><summary>'+esc([item.title,t?status[t.state]:"待执行",item.actor].join(" · "))+'</summary>'+
+           [item.expectation,item.counterexample,sample&&("对照字段 "+sample.field+"　对象 "+sample.items.map(o=>"#"+o.id).join("、"))]
+           .filter(Boolean).map(text=>'<p>'+esc(text)+'</p>').join("")+
+           (t?.events||[]).map(ev=>'<p>'+esc([phase[ev.phase],ev.path,ev.status&&"HTTP "+ev.status,
+            ev.count!=null&&ev.count+" 条",ev.elapsed_ms!=null&&ev.elapsed_ms+" ms",ev.error].filter(Boolean).join(" · "))+'</p>').join("")+
+           (entry.basis||[]).map(ref=>'<p>'+esc([ref.path+" · "+ref.line,ref.quote].join("　"))+'</p>').join("")+
+           details("冻结用例与响应摘要",{item,trial:t})+'</details>';
+      }).join(""):'<p>'+esc(pairs.selection?.reason||pairs.error||"正在核对接口文档")+'</p>')+
+      '<p class="muted">仅核对当前身份下两条样本的编号和区分字段。权限、写入和全量覆盖另行验证。</p>');
+  }
   const broadcast=s.automation?.broadcast;
   if (broadcast) {
     const design=broadcast.selection||{}, contract=broadcast.contract, test=s.broadcast_result;

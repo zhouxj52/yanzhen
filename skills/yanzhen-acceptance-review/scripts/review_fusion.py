@@ -2695,6 +2695,10 @@ def prior_business(s, p):
     if trial := s.get("broadcast_result"):
         expected.append(dict(channel="rtmp",viewer="anonymous",goal=trial["basis"],
             steps=[e["step"] for e in trial["events"]],state=trial["verdict"],scope="single_viewer_ordered_frames"))
+    if pairs := s.get("pairs_result"):
+        expected.append(dict(channel="collection_detail",scope="two_observed_records",
+           trials=[dict(actor=v["actor"],path=v["path"],state=v["state"],steps=len(v["events"]))
+                   for v in pairs["trials"]]))
     return expected
 
 
@@ -6038,6 +6042,148 @@ def stream_digest(colors):
         "-g","48","-c:a","aac","-t","80","-f","flv"])
 
 
+def verify_pair_catalog(option,discovery):
+    path=option["path"]
+    refs=option["basis"]
+    check(re.fullmatch(r"/(?:[A-Za-z][A-Za-z0-9_-]*/)*[A-Za-z][A-Za-z0-9_-]*",path)
+          and re.fullmatch(re.escape(path)+r"/\{[a-zA-Z_][a-zA-Z_0-9]*\}",option["detail"])
+          and not re.search("(?i)auth|session|token|admin|account|mail|member|upload|subscriber|password|secret|/users?|export|delete|webhook|payment|credential|person|profile|contact|invite",path)
+          and len(refs)==2 and refs[0]["path"]==refs[1]["path"] in discovery["documents"]
+          and refs[0]["sha256"]==refs[1]["sha256"]
+          and re.fullmatch("[0-9a-f]{64}",refs[0]["sha256"]),"集合与详情缺少同一份文档声明")
+    names={path.split("/")[-1].lower().replace("-","_")}
+    stem=next(iter(names))
+    names.add(stem.removesuffix("s"))
+    if stem.endswith("ies"):names.add(stem[:-3]+"y")
+    key=option["detail"].split("{")[-1].rstrip("}").lower()
+    check(key=="id" or any(key==x+"_id" for x in names),"详情引用未绑定本集合的编号")
+    for i,ref in enumerate(refs):
+        parts=ref["quote"].splitlines()
+        check(not ref.get("origin") and positive_id(ref["line"]) and positive_id(ref["end"])
+              and ref["end"]-ref["line"]+1==len(parts)>=2 and not any(x.strip() for x in parts[1:-1])
+              and re.fullmatch(r"#{1,6}\s+\x60?GET\s+"+re.escape((path,option["detail"])[i])+r"/?\x60?\s*",parts[0])
+              and re.search(r"(?i)^(?:retrieve[sd]?|get[s]?|return[s]?|list[s]?|fetch(?:es)?|show[s]?|read[s]?|display[s]?|obtain[s]?|获取|查询|返回|列出|读取|展示)",parts[-1].strip())
+              and any(re.search(r"(?i)(?<!\w)"+re.escape(v).replace("_",r"[_ -]?")+r"(?!\w)",parts[-1]) for v in names)
+              and not re.search(r"(?i)\b(?:not|never|draft|disabled|deprecated|unsupported|planned|example|todo|future|cannot|delete)\b|不支持|废弃|未实现",parts[-1])
+              and bool(re.search(r"(?i)\b(?:specific|single|one|by (?:its )?(?:id|identifier)|with (?:the |given )?id|for (?:the )?given)\b|单个|指定|通过\s*[iI][dD]|按编号",parts[-1]))==bool(i),
+              "编号读回的独立原文不明确")
+
+
+def pair_sample(item):
+    return (type(item) is dict and set(item)=={"id","value"} and positive_id(item["id"])
+            and re.fullmatch("[a-f0-9]{64}",item["value"]))
+
+
+def verify_pair_rows(trial,subject,route):
+    events=trial["events"]
+    order=["list","first","second","repeat","list_again"]
+    check(trial["path"]==route and trial["choice"]==subject["choice"] and type(trial["choice"]) is int
+          and trial["actor"]==subject["actor"] and trial["chain"]==digest(events)
+          and [e["phase"] for e in events]==order[:len(events)] and (events or trial.get("error")),
+          "分项请求顺序、对象来源或授权不符")
+    sample=(events[0].get("sample") if events else None)
+    if sample is not None:
+        check(len(sample["items"])==2 and all(pair_sample(x) for x in sample["items"])
+              and sample["field"] in ("name","title","label","subject","slug","caption","code","summary")
+              and type(events[0]["count"]) is int and events[0]["count"]>=2
+              and all(sample["items"][0][k]!=sample["items"][1][k] for k in ("id","value")),
+              "两个样本或区分字段无效")
+        a,b=sample["items"]
+    for i,ev in enumerate(events):
+        check(ev["actor"]==trial["actor"] and ev["method"]=="GET"
+              and (not i or sample is not None)
+              and ev["path"]==(route if i in (0,4) else route+"/"+str((a,b,a)[i-1]["id"]))
+              and type(ev["elapsed_ms"]) is int and ev["elapsed_ms"]>=0
+              and ev["time"], "未经授权的编号、动作或读回身份")
+        if ev["state"]=="unknown":
+            check(i==len(events)-1 and ev["error"] and not set(ev)&{"size","status","observed","items","sample"},
+                  "结果未知时不得继续或产生读回")
+            continue
+        check(ev["state"]=="observed" and type(ev["status"]) is int and 100<=ev["status"]<=599
+              and type(ev["size"]) is int and ev["size"]>=0
+              and re.fullmatch("[a-f0-9]{64}",ev["response_sha256"])
+              and (i==len(events)-1 or ev["status"]==200)
+              and (ev["status"]==200 or not set(ev)&{"sample","count","observed","items"}),
+              "响应状态或摘要与执行不符")
+        if "count" in ev:
+            check(i in (0,4) and type(ev["count"]) is int and ev["count"]>=0, "错误的列表长度")
+        if "observed" in ev:
+            check(0<i<4 and pair_sample(ev["observed"]), "详情记录缺少独立字段")
+        if "items" in ev:
+            check(i==4 and len(ev["items"])==2 and all(x is None or pair_sample(x) for x in ev["items"])
+                  and ev["count"]>=sum(x is not None for x in ev["items"]), "列表重复读取回执无效")
+        check(not i or "sample" not in ev,"样本只能由第一次读取产生")
+    if not events or events[-1]["state"]=="unknown":
+        state="unavailable"
+    elif events[-1]["status"] in (401,403):state="identity"
+    elif events[-1]["status"]!=200:state="unavailable"
+    elif not sample:state="insufficient" if "count" in events[0] else "unsupported"
+    elif len(events)!=5 or "items" not in events[-1] or not all("observed" in e for e in events[1:4]):
+        state="unsupported"
+    elif events[-1]["items"]!=[a,b]:state="unstable"
+    else:state="consistent" if [item["observed"] for item in events[1:4]]==[a,b,a] else "difference"
+    check(trial["state"]==state, "详情匹配、样本对照或结果归因错误")
+
+
+def verify_pairs(s,p):
+    plan=p.get("automation") or {}
+    proposed=plan.get("pairs")
+    out=s.get("pairs_result")
+    calls=s.get("model",{}).get("calls",[])
+    ix=[i+1 for i,c in enumerate(calls) if c["task"]=="documented_readback"]
+    if proposed is None:
+        check(not ix and out is None, "未计划的列表读回")
+        return
+    check(ix==[proposed["call"]] and type(proposed["call"]) is int,"缺少规划回执")
+    call=calls[ix[0]-1]
+    actors=proposed["actors"]
+    options=proposed["options"]
+    body=dict(instruction=proposed["instruction"],actors=actors,
+              options={str(i+1):o for i,o in enumerate(options)})
+    leaf=call.get("underlying_call") or {}
+    check(options and len(options)==len({o["path"] for o in options})
+          and actors and set(actors)==set(p["target"]["identities"])|{"anonymous"}
+          and len(actors)==len(set(actors))
+          and digest(body)==proposed["input_digest"]==call["input_digest"]
+          and (not leaf or leaf["input_digest"]==call["input_digest"]), "列表读回的输入、身份或要求已变化")
+    for opt in options:verify_pair_catalog(opt,plan["discovery"])
+    answer=proposed.get("selection")
+    receipts=s.get("design_review",[])
+    if answer is None:
+        check(proposed["state"]=="unavailable" and "contract" not in proposed and out is None,"缺少模型选择却执行")
+        unavailable_deployment(call,proposed,receipts)
+        return
+    model_choice(calls,receipts,"documented_readback",ix[0],answer)
+    subjects=[]
+    check(re.search("[一-龥]",answer["reason"]),"缺少规划选择依据")
+    for case in answer["cases"]:
+        n=case["choice"]
+        check(positive_id(n) and n<=len(options) and n not in [t["choice"] for t in subjects]
+              and case["actor"] in actors and all(re.search("[\u3400-\u9fff]",case[k]) for k in ("title","expectation","counterexample")),
+              "动作选择或反例未绑定")
+        subjects.append(dict(choice=n,actor=case["actor"],basis=digest(options[n-1]),intent=digest(case)))
+    if not subjects:
+        check(proposed["state"]=="declined" and out is None and "contract" not in proposed,"未选择时仍执行")
+        return
+    frozen=proposed["contract"]
+    check(proposed["state"]=="bound" and frozen==dict(version="collection_detail/1",
+          order=["list","first","second","repeat","list_again"],subjects=subjects,
+          source=p["project"]["source_sha256"],scope="two_observed_records"),"样本计划未冻结")
+    if not out:
+        check(any(g["source"]=="pairs" for g in s["gaps"]),"缺少样本或中止原因")
+        return
+    trials=out["trials"]
+    check(out["parent"]==s["digest"] and out["call"]==ix[0] and out["contract"]==digest(frozen)
+          and out["chain"]==digest(trials) and len(trials)==len(subjects),"列表读回与冻结任务不符")
+    for trial,subject in zip(trials,subjects):
+        route=options[subject["choice"]-1]["path"]
+        verify_pair_rows(trial,subject,route)
+        check(trial["state"]=="consistent" or any(g["source"]=="pairs" and g["reason"].startswith(route+" ") for g in s["gaps"]),
+              "未报告样本缺口")
+    check(out["verdict"]==("consistent" if all(t["state"]=="consistent" for t in trials) else "inconclusive"),
+          "样本对照不完整")
+
+
 def verify_broadcast(s,p):
     a=p.get("automation") or {}
     proposed=a.get("broadcast")
@@ -6204,6 +6350,7 @@ def verify_inventory(s, p):
     verify_delivery(p.get("automation",{}).get("environment") or {})
     verify_transfers(s,p)
     verify_broadcast(s,p)
+    verify_pairs(s,p)
     verify_continuation(s,p)
     verify_publication(s,p)
     verify_lookup(s,p)
@@ -7107,14 +7254,14 @@ def review_interruption(m, s):
           "中断方案、原审批或阶段记录不一致")
     pending = []
     for key in ("automation", "pilot", "transfer_results", "scenario_execution", "visibility_results",
-                "publication_result", "command_result", "lookup_result", "broadcast_result", "live_decisions", "adaptive"):
+                "publication_result", "command_result", "lookup_result", "broadcast_result", "pairs_result", "live_decisions", "adaptive"):
         stack = [("/" + key, s.get(key))]
         while stack:
             current, item = stack.pop()
             if isinstance(item, dict):
                 status = item.get("state")
                 if ((item.get("status") in ("thinking", "dispatched") and "call" in item)
-                        or (status in ("planning", "pending", "selected", "executing")
+                        or (status in ("planning", "pending", "selected", "executing", "requested", "preparing")
                             and set(item).intersection({"call", "method", "options", "sources", "input_digest"}))):
                     pending.append(current)
                 stack.extend((current + "/" + k.replace("~", "~0").replace("/", "~1"), v)
@@ -7188,7 +7335,7 @@ def review(path, source=None):
         verify_deployment_sources(source,p)
     scoped_observations = {
         k: r["verdict"]
-        for k in ("command", "publication","lookup","broadcast")
+        for k in ("command", "publication","lookup","broadcast","pairs")
         if (r := s.get(k + "_result"))
     }
     if (s.get("publication_result") or {}).get("article"):
@@ -7205,6 +7352,8 @@ def review(path, source=None):
         for n,step in enumerate(flow["rounds"],1):
             if "operation" in step:
                 scoped_observations[f"continuation_{ix}_{n}"]=step["state"]
+    for opt in (p.get("automation",{}).get("pairs") or {}).get("options",[]):
+        references.append({"basis":opt["basis"]})
     for key in ("publication", "command","lookup","broadcast"):
         option = (p.get("automation") or {}).get(key)
         if option and option.get("contract"):

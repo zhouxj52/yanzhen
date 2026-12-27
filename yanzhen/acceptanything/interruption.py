@@ -19,7 +19,7 @@ def unresolved(state):
             if (
                 value.get("status") in ("dispatched", "thinking") and "call" in value
             ) or (
-                status in ("planning", "pending", "selected", "executing")
+                status in ("planning", "pending", "selected", "executing", "requested", "preparing")
                 and any(
                     k in value
                     for k in ("method", "options", "sources", "input_digest", "call")
@@ -43,6 +43,7 @@ def unresolved(state):
         "publication_result",
         "command_result",
         "broadcast_result",
+        "pairs_result",
         "lookup_result",
         "live_decisions",
         "adaptive",
