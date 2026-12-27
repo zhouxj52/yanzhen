@@ -379,7 +379,19 @@ def test_same_response_is_not_an_independent_identity(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "discrepancy", ["server", "reuse", "missing", "body", "wrong_id", "control", "none"]
+    "discrepancy",
+    [
+        "server",
+        "reuse",
+        "missing",
+        "body",
+        "wrong_id",
+        "control",
+        "id",
+        "value",
+        "matched",
+        "none",
+    ],
 )
 def test_transfer_denial_requires_a_real_response_distinct_from_positive(discrepancy):
     resource, actors, choice = transfer_proposal()
@@ -388,9 +400,9 @@ def test_transfer_denial_requires_a_real_response_distinct_from_positive(discrep
         dict(
             phase=p,
             state="observed",
-            object_id=51,
+            object_id=None if "control" in p else 51,
             status=403 if "control" in p else 200,
-            matched=True,
+            matched="control" not in p,
             marker_in_body="control" not in p,
             hits=0,
         )
@@ -402,6 +414,12 @@ def test_transfer_denial_requires_a_real_response_distinct_from_positive(discrep
         events[-1]["status"] = 404
     if discrepancy == "body":
         events[-1]["marker_in_body"] = True
+    if discrepancy == "id":
+        events[-1]["object_id"] = 51
+    if discrepancy == "value":
+        events[-1]["value_sha256"] = "a" * 64
+    if discrepancy == "matched":
+        events[-1]["matched"] = True
     if discrepancy == "wrong_id":
         events[-2]["object_id"] = 999
     if discrepancy == "missing":

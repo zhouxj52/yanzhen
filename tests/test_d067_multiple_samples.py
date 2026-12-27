@@ -1,8 +1,8 @@
 """Two separately writable examples and a third, untouched sibling."""
 
 import asyncio
-from copy import deepcopy
 import runpy
+from copy import deepcopy
 from types import SimpleNamespace as NS
 
 import pytest
@@ -67,7 +67,7 @@ class Local:
         self.history = []
         self.alter = None
         self.posted = []
-        self.subject = NS(target=NS(model_dump=lambda: {}), check_lease=lambda: None)
+        self.subject = NS(target=NS(model_dump=dict), check_lease=lambda: None)
         plan = {"target": {}, "automation": {"transfers": {"actors": ACTORS}}}
         self.subject.state = {
             "plan": plan,
@@ -116,7 +116,7 @@ class Local:
             ROOT, 7, ACTORS, prev, controls, row, set(), history=self.history
         )
 
-    def add(self, path, sample="target", actor="creator"):
+    def add(self, path, sample="target", actor="creator", text=""):
         op = next(
             o for o in self.menu() if o["collection"] == path and o["sample"] == sample
         )
@@ -124,7 +124,7 @@ class Local:
         row = {
             "call": len(self.history) + 1,
             "operation": op,
-            "selection": {"actor": actor},
+            "selection": {"actor": actor, "sample_text": text},
             "events": [],
             "depends_on": digest(self.history),
         }
@@ -168,7 +168,8 @@ def test_no_implicit_reuse_of_control_or_other_example(monkeypatch):
     assert run.posted[3] == ("/folders/7/items/101/links", {"item": 101, "color": 103})
     assert run.posted[-1] == ("/folders/7/items/105/links", {"item": 105, "color": 106})
     assert (
-        control["object_id"] == 102 and two["comparison"] == "/folders/7/items/102/links"
+        control["object_id"] == 102
+        and two["comparison"] == "/folders/7/items/102/links"
     )
     assert all("/102/" not in path for path, _ in run.posted)
     assert not run.menu()
@@ -226,3 +227,96 @@ def test_legacy_plan_and_unknown_write_never_acquire_new_permission(monkeypatch)
     row["events"] = [{"method": "POST", "state": "unknown"}]
     row["readback"] = False
     assert not any(o["collection"] == ITEM for o in run.menu())
+
+
+def test_sample_meaning_follows_its_receipt_not_just_the_object_id(monkeypatch):
+    run = Local(monkeypatch)
+    one = run.add(ITEM, text="晨光明亮")
+    two = run.add(ITEM, "second", text="夜色昏暗")
+    assert run.posted[0][1] == {"name": "晨光明亮 " + one["marker"]}
+    assert run.posted[1][1] == {"name": "夜色昏暗 " + two["marker"]}
+    assert two["initial"] == "retained"
+    run.history.pop()
+    two["selection"]["sample_text"] = "另一条样本"
+    with pytest.raises(ValueError, match="子对象输入"):
+        run.audit(two)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["a.example", "10", "a\nx", "密码", "<img>", "账号@x", " a", "a ", "x" * 81, "x/y"],
+)
+def test_invalid_sample_is_never_interpolated(value):
+    op = {"markers": ["title"], "text_capacity": 80}
+    assert not scenario.valid_text(op, value)
+
+
+def test_capacity_is_calculated_from_declared_limits_only():
+    def sample(kind, field, limit):
+        return scenario.descriptor(
+            {
+                "entity": "items.Sample",
+                "fields": {
+                    field: {
+                        "kind": kind,
+                        "required": True,
+                        "maximum": limit,
+                    }
+                },
+            }
+        )
+
+    assert "text_capacity" not in sample("CharField", "name", 18)
+    assert "text_capacity" not in sample("SlugField", "title", 80)
+    assert "text_capacity" not in sample("CharField", "code", 40)
+    case = sample("CharField", "text", 24)
+    assert case["text_capacity"] == 5
+    assert scenario.valid_text(case, "abcde")
+    assert not scenario.valid_text(case, "abcdef")
+    assert scenario.valid_text(case, "")
+
+
+def test_same_phrase_cannot_become_a_new_meaning_by_changing_the_marker(monkeypatch):
+    run = Local(monkeypatch)
+    one = run.add(ITEM, text="Bright Sky")
+    assert not scenario.distinct_text("BRIGHT SKY", one)
+    two = run.add(ITEM, "second", text="Dark sky")
+    run.history.pop()
+    two["selection"]["sample_text"] = "Bright Sky"
+    with pytest.raises(ValueError, match="跨组区分"):
+        run.audit(two)
+
+
+def test_late_control_cannot_reuse_either_positive(monkeypatch):
+    run = Local(monkeypatch)
+    run.add(ITEM)
+    other = run.add(ITEM, "second")
+    readers = other["readers"]
+    other["readers"] = ["creator"]
+    option = next(o for o in run.menu() if o["collection"] == ITEM)
+    assert option["sample"] == "control" and option["actors"] == ["creator"]
+    other["readers"] = readers
+    del run.items["/folders/7/items/102"]
+    refused = run.add(ITEM, "control")
+    assert len(run.posted) == 2
+    assert not refused["readback"]
+    assert "同范围" in refused["error"]
+
+
+@pytest.mark.parametrize("phase", ["control_read", "control_repeat"])
+def test_denied_response_with_a_record_id_is_inconclusive(monkeypatch, phase):
+    run = Local(monkeypatch)
+    row = run.add(ITEM)
+    run.history.pop()
+    assert row["contrast"]
+    for i, event in enumerate(row["events"]):
+        if event["phase"] == phase:
+            assert event["status"] == 403
+            event["object_id"] = 999
+        event["prior"] = digest(row["events"][:i])
+    row["chain"] = digest(row["events"])
+    assert not execute.observed(row)["contrast"]
+    with pytest.raises(ValueError):
+        run.audit(row)
+    row.update(**execute.observed(row))
+    run.audit(row)

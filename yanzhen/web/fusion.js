@@ -707,7 +707,7 @@ function recoveryPanel(s) {
             row.cross_role?"两种身份均已复读":row.readback?"写入者已复读":op?"尚未核实":null,
             row.contrast&&"对照访问被拒",paired[row.paired]].filter(Boolean);
           return '<details><summary>'+esc(summary.join(" · "))+'</summary>'+
-            [draft?.flow?.title,draft?.flow?.expected,action?.evidence,action?.next_requirement].filter(Boolean)
+            [draft?.flow?.title,draft?.flow?.expected,action?.sample_text && "测试文本　"+action.sample_text,action?.evidence,action?.next_requirement].filter(Boolean)
               .map(v=>'<p>'+esc(v)+'</p>').join("")+
             (row.events||[]).map(ev=>'<p>'+esc([phases[ev.phase]||ev.phase,ev.actor,ev.method,ev.path,
               ev.status?"HTTP "+ev.status:ev.state==="unknown"?"结果未知":"待核实"].filter(Boolean).join(" · "))+'</p>').join("")+
@@ -854,7 +854,7 @@ function draftTraces(s) {
       const outcome = observed ? (r.cross_role ? "跨身份读回" : "写入者读回") :
         r.state === "executing" ? "执行中" : "未核实";
       append(r.goal, "关联操作 " + r.call + " · " + outcome,
-        [r.selection?.purpose, r.path, previousLabel[r.initial], r.contrast && "对照访问被拒"].filter(Boolean).join(" · "),
+        [r.selection?.sample_text, r.selection?.purpose, r.path, previousLabel[r.initial], r.contrast && "对照访问被拒"].filter(Boolean).join(" · "),
         {parent:flow.parent_id, round:r}, r.events?.some(e => e.phase === "create" && e.status), observed);
     }
   }

@@ -27,6 +27,10 @@ RULES = (
     "再为第二组创建所需的父对象和被引用对象，均选 second，最后对第二组执行同类操作。"
     "sample=control 只能作为未操作对照，不能代替第二组。initial=retained 仅说明第二次写入前后"
     "已复查第一条记录编号和提交字段，没有覆盖全部业务结果。标记可区分样本，不能代替产品指定的语义。"
+    "有 text_capacity 的操作，可用 sample_text 设计不超过该长度的简短虚构测试文本，执行器自动追加唯一标记。"
+    "需要语义区分时主动填写，设计能表达目标含义的两组样本，内容与关联对象相符。"
+    "只用汉字、英文和空格。不要包含真实姓名、联系方式、地址、标识符或任何机密。"
+    "无 text_capacity 或不需语义、停止时 sample_text 填空字符串。"
     "goal 和 operation 分别填 goals、options 对应的从 1 开始的编号。"
     "结合上一步的状态与新观察决定继续、换角色或换路径，不能重试不确定写入。"
     "只有当有依据的任务已完成或无法推进时，actor 选 stop 且两个编号都填 0。"
@@ -114,6 +118,7 @@ def observed(row):
         steps.get(k, {}).get("status") in (401, 403)
         and not steps[k].get("marker_in_body")
         and not steps[k].get("matched")
+        and steps[k].get("object_id") is None
         for k in ("control_read", "control_repeat")
     ):
         if (
@@ -150,6 +155,7 @@ def draw(frozen, group, c, history):
                 goal=r["goal"],
                 action=r["operation"]["collection"],
                 sample=r["operation"]["sample"],
+                sample_text=r["selection"]["sample_text"],
                 paired=r["paired"],
                 **({"initial": r["initial"]} if "initial" in r else {}),
                 actor=r["selection"]["actor"],
@@ -180,18 +186,25 @@ async def transaction(job, case, parent, history, row, save):
     primary = sc.inventory(history)
     second = op["sample"] == "second"
     active = sc.inventory(history, "second") if second else primary
-    path, values, form = sc.materialize(op, parent["object_id"], active, marker)
+    path, values, form = sc.materialize(
+        op, parent["object_id"], active, marker, row["selection"].get("sample_text", "")
+    )
     initial = None
     if second:
         first = primary[op["collection"]]
         _, prior_ids, prior_body = sc.materialize(
-            first["operation"], parent["object_id"], primary, first["marker"]
+            first["operation"],
+            parent["object_id"],
+            primary,
+            first["marker"],
+            first["selection"].get("sample_text", ""),
         )
         prior_url = sc.fill(op["detail"], [*prior_ids, first["object_id"]])
         require(
             first["chain"] == digest(first["events"])
             and first["form_sha256"] == digest(prior_body)
             and actor in first["readers"]
+            and sc.distinct_text(row["selection"].get("sample_text", ""), first)
             and (path, form) != (first["path"], prior_body)
             and marker not in {record.get("marker") for record in history},
             "两组提交必须可以区分，并锁定同一首条记录",
@@ -285,16 +298,13 @@ async def transaction(job, case, parent, history, row, save):
 
     before = await step("before", writer, path)
     require(before.get("hits") == 0 and not before["marker_in_body"], "对象基线不可用")
-    if op["sample"] == "control" or second and first["path"] == path:
-        require(
-            primary[op["collection"]]["object_id"] in before["ids"],
-            "同一范围内没有看到目标对象",
-        )
-    if second and (control_row := sc.controls(history).get(op["collection"])):
-        if control_row["path"] == path:
+    # Controls may be created after both positives. Require all earlier
+    # successful writes in this exact collection, regardless of their order.
+    for previous in history:
+        if previous.get("readback") and previous["path"] == path:
             require(
-                control_row["object_id"] in before["ids"],
-                "未重新观察到同范围的对照样本",
+                actor in previous["readers"] and previous["object_id"] in before["ids"],
+                "写入前未重新观察到同范围的已知对象",
             )
     if comparison:
         sibling = await step("sibling_before", writer, comparison)
@@ -475,13 +485,25 @@ async def run(job, save):
                         row.update(selection=choice.model_dump())
                         if choice.actor == "stop":
                             require(
-                                choice.operation == choice.goal == 0, "无效的停止决策"
+                                choice.operation == choice.goal == 0
+                                and not choice.sample_text,
+                                "无效的停止决策",
                             )
                             row["state"] = "stopped"
                             break
                         op = sc.rc.choose(req["options"], choice.operation)
                         goal = sc.rc.choose(group, choice.goal)
                         require(choice.actor in op["actors"], "未绑定的操作身份")
+                        require(
+                            sc.valid_text(op, choice.sample_text),
+                            "测试文本不能用于当前操作",
+                        )
+                        if op["sample"] == "second" and choice.sample_text:
+                            original = sc.inventory(rounds[:-1])[op["collection"]]
+                            require(
+                                sc.distinct_text(choice.sample_text, original),
+                                "第二组测试文本与首条相同",
+                            )
                         row.update(goal=goal["id"], operation=op, state="executing")
                         try:
                             await transaction(job, c, parent, rounds[:-1], row, save)
@@ -617,6 +639,11 @@ def handoff(s, *, witnessed=False):
                     goal=row["goal"],
                     collection=op["collection"],
                     sample=op["sample"],
+                    **(
+                        {"sample_text": row["selection"]["sample_text"]}
+                        if row["selection"].get("sample_text")
+                        else {}
+                    ),
                     actor=row["selection"]["actor"],
                     cross_role=facts["cross_role"],
                     contrast=facts["contrast"],

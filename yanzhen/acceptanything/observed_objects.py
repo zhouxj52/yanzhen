@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import re
+from dataclasses import dataclass
 
 from ..verifyagent.schema import digest
-from . import continuation, role_transfer as transport, scenario
+from . import continuation, scenario
+from . import role_transfer as transport
 from .formats import require
 
 
@@ -204,6 +205,7 @@ def objects(state):
                             past, "second" if op["sample"] == "second" else "target"
                         ),
                         row["marker"],
+                        row["selection"].get("sample_text", ""),
                     )
                     dest = scenario.fill(op["detail"], [*ids, row["object_id"]])
                     require(

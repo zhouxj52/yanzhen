@@ -2688,6 +2688,7 @@ def prior_business(s, p):
                         detail=dict(step=position,controls=control)
                     steps.append(dict(**detail,goal=x["goal"],collection=x["operation"]["collection"],
                         sample=x["operation"]["sample"],actor=x["selection"]["actor"],
+                        **({"sample_text":x["selection"]["sample_text"]} if x["selection"].get("sample_text") else {}),
                         **({"initial":x["initial"]} if x["operation"]["sample"] == "second" else {}),
                         cross_role=x["cross_role"],contrast=x["contrast"],paired=x["paired"]))
         expected.append(dict(collection=c["path"],writer=c["writer"],reader=c["reader"],
@@ -5369,8 +5370,9 @@ def transfer_result(result,contract,option,actors,parent,version):
             if version>=2:check(event["matched"] is (event.get("relation")==digest(body)),"成员写入回执不符")
             ok=status in (200,201) and event["matched"] is True
         elif phase in ("prior_access","control_read","repeat_control"):
-            ok=status in (401,403) and not event["marker_in_body"]
+            ok=status in (401,403) and event["marker_in_body"] is False
             if version>=2:
+                ok=ok and event["object_id"] is None and event["value_sha256"] is None and event["matched"] is False
                 check(event["matched"] is (event.get("value_sha256")==digest(marker)) and
                       (not event["matched"] or event["marker_in_body"]),"对照数据前后不符")
         else:
@@ -5716,7 +5718,11 @@ def continuation_catalog(root, contract, paths):
         key = op["collection"]
         check(
             set(op)
-            == {"collection", "detail", "parents", "entity", "markers", "references"}
+            == ({"collection", "detail", "parents", "entity", "markers", "references"} |
+                ({"text_capacity"} if "text_capacity" in op else set()))
+            and ("text_capacity" not in op or (type(op["text_capacity"]) is int
+             and 1 <= op["text_capacity"] <= 80 and len(op["markers"]) == 1
+             and op["markers"][0].lower() not in ("code", "slug")))
             and key not in names
             and key in paths
             and op["detail"] in paths
@@ -5825,6 +5831,8 @@ def scenario_menu(root, history):
                 ):
                     continue
                 dependencies.append(active[k])
+                if k in second:
+                    dependencies.append(second[k])
             if comparator:
                 dependencies.append(controls[comparator])
             actors = [
@@ -5910,7 +5918,15 @@ def scenario_transaction(c, root_id, actors, active, controls, r, seen_markers, 
         check("previous" not in r and "initial" not in r, "无依据的两组样本结论")
     ids = [root_id] + [active[k]["object_id"] for k in op["parents"]]
     path = render(op["collection"], ids)
-    body = {k: marker for k in op["markers"]}
+    text = r["selection"].get("sample_text","")
+    if text:
+        check(isinstance(text,str) and text.strip()==text and len(op["markers"])==1
+              and type(op.get("text_capacity")) is int and 0 < len(text) <= op["text_capacity"] <= 80
+              and re.fullmatch(r"[A-Za-z\u3400-\u9fff][A-Za-z\u3400-\u9fff ，。！？、,.!?-]*",text)
+              and not re.search(r"(?i)(?:[a-z]\.[a-z]|--|password|secret|token|credential|api key|私钥|密码|口令|密钥|令牌)",text)
+              and (not prior or text.casefold()!=prior["selection"].get("sample_text","").casefold()),
+              "模型样本文本或跨组区分不符合约束")
+    body = {k: (text + " " if text else "") + marker for k in op["markers"]}
     body.update({k: active[v]["object_id"] for k, v in op["bind"].items()})
     check(
         path == r["path"] and r["form_sha256"] == digest(body),
@@ -5986,7 +6002,9 @@ def scenario_transaction(c, root_id, actors, active, controls, r, seen_markers, 
                               if prev and prev["path"] == path),
                       "第二次创建前未核对原记录或对照对象")
             check(
-                before["status"] == 200
+                all(writer in prev["readers"] and prev["object_id"] in before["ids"]
+                    for prev in history if prev.get("readback") and prev["path"] == path)
+                and before["status"] == 200
                 and before["hits"] == 0
                 and not before["marker_in_body"]
                 and (
@@ -6074,6 +6092,7 @@ def scenario_transaction(c, root_id, actors, active, controls, r, seen_markers, 
         data.get(k, {}).get("status") in (401, 403)
         and not data[k]["marker_in_body"]
         and not data[k]["matched"]
+        and data[k]["object_id"] is None
         for k in ("control_read", "control_repeat")
     )
     contrast = refused and (
@@ -6123,9 +6142,11 @@ def verify_continuation(s, p):
         check(j is None, "未授权的连续业务操作")
         return
     check(
-        plan["protocol"] in ("dependent-creation/2", "dependent-creation/3")
+        plan["protocol"] in ("dependent-creation/2", "dependent-creation/3", "dependent-creation/4")
+        and (plan["protocol"]=="dependent-creation/4" or
+             not any("text_capacity" in op for root in plan["roots"] for op in root["operations"]))
         and all((type(root.get("paired_samples")) is int and root["paired_samples"] == 1)
-                if plan["protocol"] == "dependent-creation/3" else "paired_samples" not in root
+                if plan["protocol"] != "dependent-creation/2" else "paired_samples" not in root
                 for root in plan["roots"])
         and plan["effect"] == "disposable_create_read"
         and plan["cleanup"] == "dispose-job"
@@ -6250,6 +6271,7 @@ def verify_continuation(s, p):
                         or r["state"] == "stopped"
                         and v["goal"] == v["operation"] == 0
                         and v["actor"] == "stop"
+                        and (v.get("sample_text") == "" if plan["protocol"] == "dependent-creation/4" else "sample_text" not in v)
                     ),
                     "停止或失效后仍继续执行",
                 )
@@ -6257,7 +6279,9 @@ def verify_continuation(s, p):
             else:
                 o = numbered(menu, v["operation"])
                 check(
-                    r["operation"] == o
+                    digest(r["operation"]) == digest(o)
+                    and (type(v.get("sample_text")) is str if plan["protocol"] == "dependent-creation/4"
+                         else "sample_text" not in v)
                     and v["actor"] in o["actors"]
                     and numbered(tokens, v["goal"])["id"] == r["goal"],
                     "模型选择没有绑定到对应目标",
@@ -6270,6 +6294,7 @@ def verify_continuation(s, p):
                         goal=r["goal"],
                         action=o["collection"],
                         sample=o["sample"],
+                        **({"sample_text": v["sample_text"]} if plan["protocol"] == "dependent-creation/4" else {}),
                         paired=r["paired"],
                         **({"initial": r["initial"]} if o["sample"] == "second" else {}),
                         actor=v["actor"],

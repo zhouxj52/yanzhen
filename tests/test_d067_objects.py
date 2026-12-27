@@ -45,8 +45,8 @@ def session():
                 hits=0,
                 matched=not denied,
                 marker_in_body=not denied,
-                value_sha256=digest(token),
-                object_id=7,
+                value_sha256=None if denied else digest(token),
+                object_id=None if denied else 7,
             )
         )
     contract = dict(

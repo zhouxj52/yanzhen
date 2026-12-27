@@ -306,6 +306,17 @@ def selected(journal, case, version):
     return rc.choose(resources, decision.resource)
 
 
+def denied(guard):
+    """A refusal carrying a record or its value cannot act as a clean control."""
+    return (
+        guard.get("status") in (401, 403)
+        and guard.get("marker_in_body") is False
+        and guard.get("object_id") is None
+        and guard.get("matched") is False
+        and guard.get("value_sha256") is None
+    )
+
+
 def summarize(contract, events):
     """Review only fully observed object identities. A negative control cannot be a transport error."""
     if not events or any(row.get("state") != "observed" for row in events):
@@ -334,16 +345,14 @@ def summarize(contract, events):
     ):
         return "review"
     for p in ("control_read", "repeat_control"):
-        guard = table[p]
-        if guard["status"] not in (401, 403) or guard["marker_in_body"]:
+        if not denied(table[p]):
             return "review"
     if contract["mode"] == "membership":
         if (
             table["initial_relation"]["status"] != 200
             or table["initial_relation"].get("reader_count") != 0
             or table["initial_relation"].get("control_count") != 0
-            or table["prior_access"]["status"] not in (401, 403)
-            or table["prior_access"]["marker_in_body"]
+            or not denied(table["prior_access"])
             or not table["add_member"]["matched"]
             or table["add_member"]["status"] not in (200, 201)
             or table["relation"]["status"] != 200
@@ -511,7 +520,7 @@ async def run_case(job, record, contract, opt, save):
         )
         prior = await step("prior_access", reader, detail)
         require(
-            prior["status"] in (401, 403) and not prior["marker_in_body"],
+            denied(prior),
             "未证明成员加入前不可访问",
         )
         added = await step("add_member", writer, member, pair)

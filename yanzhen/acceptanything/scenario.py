@@ -15,7 +15,7 @@ from ..verifyagent.schema import Strict, digest
 from . import role_contract as rc
 from .formats import require
 
-VERSION = "dependent-creation/3"
+VERSION = "dependent-creation/4"
 LABEL = re.compile(r"[A-Za-z_]\w*\.[A-Za-z_]\w*")
 SEGMENT = re.compile(r"[A-Za-z][a-zA-Z0-9_-]*")
 INTEGER = re.compile(r"<int:[a-zA-Z_]\w*>")
@@ -34,6 +34,7 @@ class Continuation(Strict):
     purpose: str = Field(min_length=3, max_length=480)
     evidence: str = Field(min_length=2, max_length=480)
     next_requirement: str = Field(min_length=2, max_length=480)
+    sample_text: str = Field(strict=True, max_length=80)
 
 
 def safe_name(label):
@@ -90,7 +91,15 @@ def descriptor(variant):
         and len(set(refs.values())) < 2
     ):
         return
-    return dict(entity=kind, markers=needed or markers[:1], references=refs)
+    use = needed or markers[:1]
+    op = dict(entity=kind, markers=use, references=refs)
+    if len(use) == 1 and use[0].lower() not in ("code", "slug"):
+        field = fields[use[0]]
+        maximum = field.get("maximum")
+        if field["kind"] == "CharField" and (maximum is None or maximum > 19):
+            # One separating space plus the 18-character per-operation sentinel.
+            op["text_capacity"] = min(maximum - 19, 80) if maximum is not None else 80
+    return op
 
 
 def operations(contract, paths, catalog):
@@ -268,6 +277,7 @@ def controls(rows):
 
 def menu(root, rows):
     made, used, pairs = inventory(rows), blocked_writes(rows), controls(rows)
+    other = inventory(rows, "second") if root.get("paired_samples") == 1 else {}
     available = []
     for op in root["operations"]:
         key = op["collection"]
@@ -296,6 +306,11 @@ def menu(root, rows):
                 if ((key, sample), actor) not in used
                 and all(actor in made[k]["readers"] for k in linked)
                 and (sample == "target" or actor in made[key]["readers"])
+                and (
+                    sample != "control"
+                    or key not in other
+                    or actor in other[key]["readers"]
+                )
                 and (parent not in pairs or actor in pairs[parent]["readers"])
             ]
             if eligible:
@@ -311,13 +326,10 @@ def menu(root, rows):
     if root.get("paired_samples") == 1:
         # A second positive example must never reuse the untouched control or
         # silently borrow the first example's dependencies. Both are write-once.
-        other = inventory(rows, "second")
         for op in root["operations"]:
             key = op["collection"]
             first = made.get(key)
             if not first or first.get("paired") in ("difference", "incomplete"):
-                continue
-            if not op["markers"] and not op["parents"] and not op["references"]:
                 continue
             refs = bindings(op, other)
             if refs is None or refs != first["operation"]["bind"]:
@@ -358,9 +370,40 @@ def fill(template, values):
     return path
 
 
-def materialize(op, parent_id, made, marker):
+def valid_text(op, text):
+    """Only a short, invented phrase. Never consume model-supplied IDs or payloads."""
+    if text == "":
+        return True
+    capacity = op.get("text_capacity", 0)
+    return (
+        type(text) is str
+        and type(capacity) is int
+        and len(op["markers"]) == 1
+        and 0 < len(text) <= capacity <= 80
+        and re.fullmatch(
+            r"[A-Za-z\u3400-\u9fff][A-Za-z\u3400-\u9fff ，。！？、,.!?-]*", text
+        )
+        is not None
+        and not re.search(
+            r"(?i)(?:[a-z]\.[a-z]|--|password|secret|token|credential|api key|私钥|密码|口令|密钥|令牌)",
+            text,
+        )
+        and text == text.strip()
+        and rc.safe(text)
+    )
+
+
+def distinct_text(text, first):
+    return (
+        not text
+        or text.casefold() != first["selection"].get("sample_text", "").casefold()
+    )
+
+
+def materialize(op, parent_id, made, marker, text=""):
     values = [parent_id, *[made[k]["object_id"] for k in op["parents"]]]
-    form = {k: marker for k in op["markers"]}
+    require(valid_text(op, text), "测试文本不符合该字段约束")
+    form = {k: (text + " " if text else "") + marker for k in op["markers"]}
     for key, path in op["bind"].items():
         form[key] = made[path]["object_id"]
     require(
