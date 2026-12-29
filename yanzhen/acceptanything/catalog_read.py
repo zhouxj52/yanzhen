@@ -366,7 +366,9 @@ async def read(explorer, action, actor, view, path):
                 return rec
             hits = [digest(title) for title in titles]
             counts = [hits.count(o["title"]) for o in baseline["records"]]
-            expected = [1, 0] if view == "first" else [0, 1]
+            expected = [1, 0] if view in ("first", "created") else [0, 1]
+            if view == "created" and len(hits) != 1:
+                return rec
         if page.url != url or client.inflight or client.blocks:
             return rec
         return dict(

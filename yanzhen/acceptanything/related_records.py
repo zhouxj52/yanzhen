@@ -14,6 +14,7 @@ from ..verifyagent.projects import MANAGED_ORIGINS
 from ..verifyagent.schema import digest
 from . import blank_forms as forms
 from .formats import require
+from .record_location import confirmed
 
 ENTITY = r"[a-zA-Z][a-zA-Z0-9_-]*"
 MARK = r"qa-[a-f0-9]{16}"
@@ -70,7 +71,7 @@ def object_location(row):
         and marker
         and re.fullmatch(MARK, marker)
         and re.fullmatch(r"/[a-zA-Z][\w/-]*/?", path)
-        and path.rstrip("/").split("/")[-1] == marker
+        and (path.rstrip("/").split("/")[-1] == marker or confirmed(row))
         and after.get("counts", {}).get(action["slot"], 0) > 0
         and not after.get("identity_prompt")
         and not forms.RESERVED.search(path)

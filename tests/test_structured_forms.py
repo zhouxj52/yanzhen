@@ -42,7 +42,14 @@ def choices():
 
 
 async def site(
-    *, script="", extra="", mime="application/x-www-form-urlencoded", replace=None
+    *,
+    script="",
+    extra="",
+    mime="application/x-www-form-urlencoded",
+    replace=None,
+    redirect=None,
+    mode="",
+    gets=None,
 ):
     writes = []
 
@@ -57,9 +64,22 @@ async def site(
         elif req.method == "POST":
             data = await req.post()
             writes.append((req.cookies.get("role"), dict(data)))
-            raise web.HTTPSeeOther("/entries/" + data["title"])
-        elif writes and req.path == "/entries/" + writes[0][1]["title"]:
-            html = "<article><h2>" + writes[0][1]["title"] + "</h2></article>"
+            raise web.HTTPSeeOther(redirect or "/entries/" + data["title"])
+        elif writes and req.path == (redirect or "/entries/" + writes[0][1]["title"]):
+            if gets is not None:
+                gets.append(req.cookies.get("role"))
+            title = writes[0][1]["title"]
+            html = "<article><h2>" + title + "</h2></article>"
+            if mode == "duplicate":
+                html += html
+            if mode == "stale" and len(gets) > 1:
+                html = "<h2>Different object</h2>"
+            if mode == "unavailable" and len(gets) > 1:
+                raise web.HTTPServiceUnavailable()
+            if mode == "denied" and len(gets) > 1:
+                raise web.HTTPForbidden()
+            if mode == "login":
+                html += "<input type=password>"
         else:
             raise web.HTTPNotFound()
         return web.Response(
@@ -270,3 +290,95 @@ def test_reject_unsupported_form_without_fallback(extra):
 )
 def test_reject_other_action_or_unavailable_control(replace):
     assert not asyncio.run(site(replace=replace))
+
+
+def test_direct_numeric_redirect_needs_two_independent_witnesses():
+    visits = []
+    policy, j, writes = asyncio.run(site(redirect="/entries/42", gets=visits))
+    # Redirect, two clean owner reads, one model-selected peer read and its independent replay.
+    assert j["replays"] and j["replays"][0]["edge"]["reader"] == "reader"
+    assert len(writes) == 1 and visits == [
+        "author",
+        "author",
+        "author",
+        "other",
+        "other",
+    ], (
+        visits,
+        j["steps"][1].get("reason"),
+    )
+    row = j["steps"][1]
+    assert row["redirect_path"] == "/entries/42" and len(row["location_reads"]) == 2
+    assert j["steps"][3]["record_read"]["state"] == "observed"
+    for field in [
+        "actor",
+        "path",
+        "status",
+        "matches",
+        "outcome",
+        "observations",
+        "missing",
+        "redirect",
+        "control",
+    ]:
+        wrong = deepcopy(row)
+        if field == "missing":
+            wrong["location_reads"].pop()
+        elif field == "redirect":
+            wrong["redirect_path"] = "/other/42"
+        elif field == "control":
+            wrong["location_control"] = digest(row["marker"])
+        else:
+            wrong["location_reads"][0][field] = {
+                "actor": "reader",
+                "path": "/entries/43",
+                "status": 403,
+                "matches": [True, False],
+                "outcome": "difference",
+                "observations": ["1" * 64],
+            }[field]
+        with pytest.raises((KeyError, ValueError)):
+            verify["review_related_records"](
+                policy, j["steps"][3], [j["steps"][0], wrong, j["steps"][2]]
+            )
+
+
+@pytest.mark.parametrize(
+    "mode", ["duplicate", "stale", "unavailable", "denied", "login"]
+)
+def test_ambiguous_or_incomplete_read_never_becomes_peer_permission(mode):
+    visits = []
+    policy, j, writes = asyncio.run(
+        site(redirect="/entries/42", gets=visits, mode=mode)
+    )
+    row = j["steps"][1]
+    assert len(writes) == 1 and visits and "other" not in visits
+    assert not verify["review_location"](policy, row)
+    assert all(
+        o.get("source") != "created_record" for r in j["steps"] for o in r["choices"]
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/entries/0",
+        "/entries/42/edit",
+        "/accounts/42",
+        "/entries/42?return=1",
+        "/entries/42#frag",
+        "/entries/42.json",
+        "/entries/-12",
+        "/other/1",
+        "/entries//42",
+        "/entries/delete/1",
+        "/entries/./42",
+        "/entries/2/42",
+    ],
+)
+def test_redirect_cannot_choose_an_unrelated_record(path):
+    from yanzhen.acceptanything.record_location import eligible
+
+    assert not eligible(
+        {"kind": "create", "source": "structured_form", "path": "/entries"}, path
+    )

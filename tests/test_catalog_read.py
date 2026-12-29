@@ -97,6 +97,7 @@ async def site(mode, path, *, legacy=False):
     d = {"draft_version": 2, "blueprints": [{"id": "D", "refs": ["req"], "flow": FLOW}]}
     policy = pilot.mandate(d, target, detailed=True)
     if legacy:
+        policy.pop("location_version")
         policy.pop("sample_version")
 
     class Trace:
@@ -249,7 +250,7 @@ def test_sampled_read_paths(path, mode, expected):
 def test_no_ambient_permissions():
     policy, _, j = asyncio.run(site("original", "/articles/", legacy=True))
     assert not any(x["kind"] in probe.KINDS for x in j["steps"][1]["choices"])
-    assert "sample_version" not in policy
+    assert "sample_version" not in policy and "location_version" not in policy
 
 
 @pytest.mark.parametrize(

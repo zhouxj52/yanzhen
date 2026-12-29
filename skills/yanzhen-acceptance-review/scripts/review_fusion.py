@@ -3613,6 +3613,10 @@ def verify_pilot_inputs(policy, discovery, j):
     scoped = "stop_scope" in policy
     sampled=set()
     agenda = "agenda_version" in policy
+    if "location_version" in policy:
+        check(type(policy["location_version"]) is int and policy["location_version"]==1
+              and policy.get("sample_version")==1 and policy.get("record_version")==1 and policy.get("form_version")==1,
+              "对象复读授权不完整")
     if "sample_version" in policy:
         check(type(policy["sample_version"]) is int and policy["sample_version"]==1 and agenda,"未知的样本对照策略")
     if agenda:
@@ -3915,10 +3919,64 @@ def review_object_options(s, p, r, dispatched):
         verify_object_read(s, p, actor, act, r)
 
 
+def review_location(policy,row):
+    fields={"location_reads","location_control","redirect_path"}
+    if not fields & row.keys():return False
+    action=row.get("action") or {}
+    path=row.get("redirect_path","")
+    root=path.rstrip("/").rpartition("/")[0]
+    marker=row["marker"]
+    check(policy.get("location_version")==1 and policy.get("sample_version")==1
+          and policy.get("record_version")==1
+          and action["kind"]=="create" and action.get("source") in ("structured_form","blank_form")
+          and row.get("http") in (302,303) and row["form_proof"]["payload_checked"] is True
+          and re.fullmatch("qa-[a-f0-9]{16}",marker)
+          and len(path)<=159 and sample_path(root)
+          and re.fullmatch(r"(?:/[A-Za-z][\w-]*)+/[1-9][0-9]*/?",path)
+          and root==re.sub(r"(?i)/(?:new|create|add)$","",action["path"].rstrip("/")),
+          "表单地址与服务端返回的对象地址不匹配")
+    if "location_reads" not in row:
+        check("location_control" not in row,"未执行对象读回却保留了对照")
+        return False
+    after=row["after"]
+    reads=row["location_reads"]
+    control=row["location_control"]
+    check(row["status"] in ("blocked","executed") and after.get("path")==path
+          and not after.get("identity_prompt") and after["counts"][action["slot"]]>0
+          and sample_hash(control) and control!=digest(marker)
+          and isinstance(reads,list) and len(reads)<=2, "对象未经过原会话确认")
+    success=True
+    for obs in reads:
+        status=obs.get("status")
+        keys={"actor","path","view","status","outcome"}
+        check(success and (obs["actor"],obs["path"],obs["view"])==(row["actor"],path,"created")
+              and ("status" not in obs or type(status) is int and 100<=status<600),
+              "未按原身份顺序复读刚创建的对象")
+        if obs["outcome"]=="unavailable":
+            check(set(obs)<=keys|{"error"} and ("error" not in obs or ("status" not in obs
+                  and re.fullmatch(r"[A-Za-z_]\w{0,99}",obs["error"]))),"读回异常不得冒充内容")
+            success=False
+        elif obs["outcome"]=="denied":
+            check(set(obs)==keys and status in (401,403),"对象未确认拒绝")
+            success=False
+        else:
+            check(set(obs)==keys|{"observations","matches"} and status==200
+                  and isinstance(obs["observations"],list) and len(obs["observations"])==1
+                  and sample_hash(obs["observations"][0]),"缺少单个可见的对象标题")
+            title=obs["observations"][0]
+            matches=[int(title==digest(marker)),int(title==control)]
+            success=matches==[1,0]
+            check(digest(obs["matches"])==digest(matches)
+                  and obs["outcome"]==("same" if success else "difference"),
+                  "对象标记或反例与实际标题不符")
+    return success and len(reads)==2 and row["status"]=="executed"
+
+
 def review_related_records(policy, step, prior):
     """Link each offered record to a witnessed write, never just a matching route."""
     version = policy.get("record_version")
     action = step.get("action") or {}
+    review_location(policy,step)
     related = [x for x in step["choices"] if x.get("source") in ("new_draft", "created_record")]
     if not related and not step.get("record_read") and not (step.get("after") or {}).get("record_read"):
         return
@@ -3931,7 +3989,7 @@ def review_related_records(policy, step, prior):
                 and a["kind"] == "create" and r["form_proof"]["payload_checked"] is True):
             path = r["after"]["path"]
             if (re.fullmatch(r"/[a-zA-Z][\w/-]*/?", path)
-                    and path.rstrip("/").split("/")[-1] == r["marker"]
+                    and (path.rstrip("/").split("/")[-1] == r["marker"] or review_location(policy,r))
                     and r["after"]["counts"].get(a["slot"],0) > 0 and not r["after"].get("identity_prompt")
                     and not re.search("(?i)/(drafts?|edit|delete|create|new|add)/",path)):
                 writes[a["slot"]] = r

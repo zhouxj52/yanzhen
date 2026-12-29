@@ -132,7 +132,7 @@ def mandate(discovery, target, *, detailed=False):
         **({"observation_version": 1} if detailed and (
             discovery.get("reference_data") or discovery.get("test_identities")
             or discovery.get("blueprints")) else {}),
-        **({"sample_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
+        **({"sample_version": 1, "location_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
         **({"structured_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"agenda_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"turn_window_s": 900} if detailed and discovery.get("blueprints") else {}),
@@ -526,7 +526,7 @@ class Explorer:
         # Old sealed policies must never silently acquire new tools.
         self.reader = None
         self.created_records, self.trail = {}, None
-        for version in ("sample_version","structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
+        for version in ("location_version","sample_version","structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
             if version not in policy:
                 current.pop(version, None)
         if "record_version" not in policy:
@@ -549,6 +549,8 @@ class Explorer:
         if "directory_version" not in policy:
             current.pop("directory_version")
         require(policy == current, "探索范围与冻结授权不一致")
+        require("location_version" not in policy or all(policy.get(k)==1 for k in (
+            "record_version","form_version","sample_version")), "对象复读授权不完整")
         self.tool = ToolExecutor(
             target,
             Run(
@@ -1016,6 +1018,10 @@ class Explorer:
                     require(200 <= result.status < 400, "表单未受理")
                     if act.get("source") in {"blank_form", "new_draft", "prepared_form", "structured_form"}:
                         r["form_proof"]=blank_forms.proof(act,self.actor,marker,result.status)
+                        if self.policy.get("location_version")==1:
+                            from .record_location import redirect
+                            if loc := redirect(tool, act, result):
+                                r["redirect_path"]=loc
                         if structured:
                             r["structured_fields"]=fields
                         if prepared and submitted:
@@ -1573,6 +1579,9 @@ class Explorer:
                 if act.get("source") == "created_record":
                     row["record_read"] = after["record_read"] = related_records.observation(act, row["http"], after)
                 row.update(status="executed", after=after)
+                if "redirect_path" in row:
+                    from .record_location import witness
+                    await witness(self,row,await self.page())
                 if act.get("source") == "prepared_form":
                     from .prepared_forms import table_probe
                     await table_probe(self, row)

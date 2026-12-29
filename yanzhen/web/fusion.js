@@ -1321,6 +1321,10 @@ function explorationPanel(s) {
     }))):"")+
     (r.record_read?'<p>'+esc(r.record_read.slot+" · "+(readStates[r.record_read.state]||"结果未确认")+" · HTTP "+r.record_read.status+" · "+r.record_read.matches+" 个标记")+'</p>':"")+
     (r.form_proof?.payload_checked?'<p>'+esc("表单字段已核对 · "+r.form_proof.field+" · HTTP "+r.form_proof.status)+'</p>':"")+
+    (r.location_reads ? details("创建后复查对象",r.location_reads.map((o,i)=>({
+      次序:i+1,角色:o.actor,地址:o.path,响应:o.status || "未取得",
+      标题比对:({same:"唯一匹配", difference:"不匹配",denied:"未获访问权限",unavailable:"未核实"})[o.outcome]
+    }))) : "")+
     (r.structured_fields?details("实际提交字段",r.action.inputs.map((i,n)=>{
       const pick=r.structured_fields.picks.find(p=>p.field===n+1);
       return {字段:i.field,类型:({marker:"唯一标记",detail:"合成内容",blank:"留空",select:"下拉选择",number:"数字"})[i.type],
