@@ -899,6 +899,21 @@ function recoveryPanel(s) {
       '</details><p class="muted">仅核对本次信号与浏览器播放。权限、多端兼容和负载需单独验证。</p>'+
       details("冻结用例与执行记录",{contract,result:test})+'</div>');
   }
+  const pref=preferenceTrace(s);
+  if (pref) {
+    const {run,selected,option}=pref;
+    const phases={initial:"初始状态",enable:"收藏",retained:"刷新后",disable:"取消收藏",restored:"再次刷新"};
+    const steps=(run?.sessions||[]).map(rec => '<details><summary>'+esc("记录 "+(rec.record===1?"A":"B")+" · "+rec.events.length+" / 5 步")+'</summary>'+
+      rec.events.map(e=>'<p>'+esc([phases[e.phase],"界面 "+choiceBits(e.ui),
+        "本地存储 "+(e.storage.filter(x=>x.present.some(Boolean)).map(x=>choiceBits(x.present)).join("、")||"未见所选标记"),
+        "观察到 "+e.requests+" 次请求",e.denied?"已拦截 "+e.denied+" 次请求":null].filter(Boolean).join(" · "))+'</p>').join("")+
+        (rec.error?'<p>'+esc("未完成 · "+rec.error)+'</p>':"")+'</details>').join("");
+    html+=card("浏览器本地偏好",'<div class="basis"><b>'+esc(selected.title)+'</b><p>'+esc(pref.label+" · "+option.entry)+'</p><p>'+
+      esc(option.basis.path+" · "+option.basis.line+"　"+option.basis.quote)+'</p><p>'+esc("预期　"+selected.expected)+'</p><p>'+
+      esc("反例　"+selected.counterexample)+'</p>'+steps+
+      '<p class="muted">两次独立匿名会话。点击期间拦截网络请求，刷新时比较请求方法、地址和资源类型。只覆盖本次样本和观察时段。</p>'+
+      details("用例、模型选择和分步证据",pref)+'</div>');
+  }
   const lookup=s.automation?.lookup, trial=s.lookup_result;
   const survey=s.automation?.search_survey;
   if(survey?.observed?.length){
@@ -955,6 +970,18 @@ function recoveryPanel(s) {
         t.records.map(r=>details([labels[r.op],r.status==="running"?"执行中":r.exit===0?"进程正常":"进程异常",r.observation?.count!=null?"匹配 "+r.observation.count+" 条":"",r.duration_ms!=null?seconds(r.duration_ms):""].filter(Boolean).join(" · "),r)).join("")+'</details>').join("")+'</div>');
   }
   return html;
+}
+function choiceBits(values) {
+  return ["A","B"].filter((_,i)=>values[i]===true).join("、")||"均未选中";
+}
+function preferenceTrace(s) {
+  const plan=s.plan?.automation?.browser_preference||s.automation?.browser_preference;
+  if(!plan?.contract||!plan.selection?.choice)return null;
+  const selected=plan.selection,option=plan.options?.[selected.choice-1], run=s.preference_result;
+  if(!option) return null;
+  const state = run?.parent===s.digest&&s.digest ? run.verdict : null;
+  const labels={consistent:"两条样本均与对照一致",storage_difference:"存储记录有差异",display_difference:"显示状态与操作不符",storage_unresolved:"未定位唯一存储项", requests_observed:"观察到额外网络请求",traffic_unknown:"刷新请求有差异",incomplete:"未获得完整记录",pending:"核对中"};
+  return {option,selected,run,contract:plan.contract,label:labels[state]||(run?"记录待复核":"未执行")};
 }
 const pilotActions = {
   compare_pages: "比对列表与详情", compare_json: "复读接口样本",
@@ -1019,6 +1046,12 @@ function draftTraces(s) {
   const interrupted = s.interruption || ["interrupted", "cancelled"].includes(s.status);
   const closed = !interrupted && s.workflow_state === "COMPLETED" && s.sha256 &&
     ["completed", "blocked"].includes(s.status);
+  const pref=preferenceTrace(s);
+  if(pref?.run && pref.run.parent===s.digest && s.digest){
+    const acted=(pref.run.sessions||[]).some(r=>r.events?.some(x=>x.phase==="enable"));
+    const observed=closed && pref.run.verdict==="consistent";
+    append(pref.option.draft,"浏览器本地偏好 · "+pref.label,pref.selected.expected,pref,acted,observed);
+  }
   const role = s.plan?.automation?.role_collection?.contract;
   const trial = s.role_collection_result;
   if (role && trial && s.digest && trial.parent === s.digest) {
@@ -1728,7 +1761,7 @@ function modelActivity(s) {
     assemble_environment:"规划部署", autonomous_business:"选择业务操作", continue_business:"设计后续样本",
     transfer_plan:"规划跨角色操作", visibility_plan:"规划可见性对照", documented_readback:"选择接口对照",
     next_observation:"分析页面", interaction:"规划交互", broadcast_journey:"规划视频验证",
-    linked_view_plan:"设计列表与详情核对", role_collection_plan:"规划跨角色列表核对", peer_comparison:"设计同级账号对照", surface_readback:"选择跨端核对入口",lookup_plan:"设计检索反例"};
+    linked_view_plan:"设计列表与详情核对", role_collection_plan:"规划跨角色列表核对", peer_comparison:"设计同级账号对照", surface_readback:"选择跨端核对入口",lookup_plan:"设计检索反例",browser_preference:"设计本地偏好复查"};
   const old = s.model_interruption, live = s.model_activity || [];
   const batches = [s.model, s.environment_model, s.adaptive?.usage, s.pilot?.usage, s.surface_report?.usage,
     s.scenario_execution?.usage, ...(s.live_decisions || []).map(d=>d.usage)];

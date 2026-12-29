@@ -224,7 +224,7 @@ def independent_checks(automation, *, include_command=True):
     """Count only bound cases and contracts, never a proposal or a draft."""
     return any((automation.get(key) or {}).get("cases") for key in ("visibility", "transfers")) or any(
         (automation.get(key) or {}).get("contract")
-        for key in ("publication", "lookup", "command", "broadcast", "pairs", "role_collection")
+        for key in ("publication", "lookup", "command", "broadcast", "pairs", "role_collection","browser_preference")
         if include_command or key != "command"
     )
 
@@ -739,6 +739,11 @@ class Job:
                     await lookup.plan(self, progress)
                 except Exception as exc:
                     self.gap("lookup-plan",type(exc).__name__,kind="planning")
+                from . import local_choices
+                try:
+                    await local_choices.plan(self, progress)
+                except Exception as exc:
+                    self.gap("browser-preference-plan", type(exc).__name__, kind="planning")
                 if self.target and self.target.identities:
                     from . import visibility
                     try:
@@ -1306,6 +1311,13 @@ class Job:
                     await lookup.run(self, lambda: save(self.state))
                 except Exception as exc:
                     self.gap("lookup",type(exc).__name__,kind="execution")
+            if (self.auto and not asyncio.current_task().cancelling()
+                and self.state.get("plan",{}).get("automation",{}).get("browser_preference",{}).get("contract")):
+                from . import local_choices
+                try:
+                    await local_choices.run(self, lambda: save(self.state))
+                except Exception as exc:
+                    self.gap("browser-preference", type(exc).__name__, kind="execution")
             if (self.auto and not asyncio.current_task().cancelling()
                 and self.state.get("plan",{}).get("automation",{}).get("transfers",{}).get("cases")):
                 from . import role_transfer

@@ -1266,6 +1266,11 @@ class Explorer:
                 if self.policy.get("observation_version")==1:
                     from .observations import records
                     prompt["evidence"]["scoped"]=j.get("scoped",[])
+                    if any(fact.get("kind")=="browser_preference" for fact in j.get("scoped",[])):
+                        prompt["instruction"]+=(
+                            "browser_preference 是两条记录、两个独立匿名会话分别切换、刷新、撤销与再刷新的观察。"
+                            "consistent 仅表示本次样本的本地存储和显示符合对照，不能推断所有访问均不发送数据。"
+                        )
                     if any(fact.get("kind")=="screen_readback" for fact in j.get("scoped",[])):
                         prompt["instruction"]+=(
                             "scoped 中的 screen_readback 描述本次写入后独立浏览器会话反复核对的结果。"

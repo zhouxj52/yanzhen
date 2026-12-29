@@ -42,6 +42,13 @@ def scoped(state):
     auth = plan.get("automation", {})
     parent = digest(plan)
     facts = surface_facts(state.get("surface_report"))
+    sample = state.get("preference_result")
+    kind = auth.get("browser_preference", {})
+    if sample and sample.get("parent")==parent and sample.get("contract")==digest(kind.get("contract")) and sample.get("chain")==digest(sample.get("sessions")):
+        entry = kind["options"][kind["selection"]["choice"]-1]
+        facts.append(dict(kind="browser_preference", goal=entry["draft"], entry=entry["entry"],
+                          actor="anonymous",state=sample["verdict"],scope="two_local_records",
+                          events=[len(x["events"])for x in sample["sessions"]]))
     checks = (auth.get("visibility") or {}).get("cases", [])
     for case, trial in zip(checks, state.get("visibility_results", []), strict=False):
         from .visibility import summarize
