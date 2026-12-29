@@ -7,7 +7,7 @@ from io import BytesIO
 import json
 import math
 import re
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from pathlib import Path
 import sys
 import zipfile
@@ -2087,6 +2087,25 @@ def count_evidence(source, probe, provenance):
 
 def verify_creation_option(option, root=None):
     """Offline verification. Never import a parser or code from the evaluated repository."""
+    if evidence := option.get("read_text"):
+        check(evidence["key"] in ("description","summary") and positive_id(evidence["line"])
+              and 3 <= len(evidence["quote"].strip()) <= 900 and "\n" not in evidence["quote"]
+              and "\r" not in evidence["quote"],"列表声明缺少原文")
+        if root is not None:
+            content = (Path(root)/option["source"]).resolve(strict=True)
+            check(content.is_relative_to(Path(root).resolve()) and sha(content.read_bytes())==option["version"],
+                  "列表声明来源不符")
+            raw=content.read_text(encoding="utf-8-sig")
+            check(evidence["quote"] in raw.splitlines()[evidence["line"]-1],"列表引文与行号不符")
+            if content.suffix.lower()==".json":
+                document=json.loads(raw,object_pairs_hook=unique)
+                prefixes={document.get("basePath","/").rstrip("/")} if "swagger" in document else {
+                    urlsplit(v["url"]).path.rstrip("/")
+                    for v in document.get("servers",[{"url":"/"}])}
+                check(len(prefixes)==1 and any(pre+path==option["path"] and
+                      node["get"].get(evidence["key"])==evidence["quote"]
+                      for pre in prefixes for path,node in document["paths"].items() if isinstance(node,dict)),
+                      "列表原文属于不同的资源")
     guarded=any(k in option for k in ("declaration","write","summary","contract","equivalent"))
     if not guarded:
         return
@@ -2129,7 +2148,6 @@ def verify_creation_option(option, root=None):
             check(data["swagger"]=="2.0","契约版本不符")
             prefix=data.get("basePath","/").rstrip("/")
         else:
-            from urllib.parse import urlsplit
             prefixes={urlsplit(v["url"]).path.rstrip("/") for v in data.get("servers",[{"url":"/"}])}
             check(len(prefixes)==1 and re.fullmatch(r"3\.[01]\.\d+",data["openapi"]),"接口前缀或契约版本不匹配")
             prefix=next(iter(prefixes))
@@ -8424,6 +8442,201 @@ def verify_broadcast(s,p):
               "两次信号来自同一截图")
 
 
+def peer_permit(setup):
+    check(setup.get("method", "form") == "form" and not setup.get("first_run")
+          and "account" in setup["comparison"][0]["signals"], "不能替换首次安装或预置角色")
+    forms = []
+    register = r"(?i)/(?:register|sign[-_]?up|create[-_]?user)(?:\.php)?/?$"
+    login = r"(?i)/(?:login|log[-_]in|sign[-_]?in|authenticate|session)(?:\.php)?/?$"
+    for step in setup["steps"]:
+        op = step["operation"]
+        if op in ("account", "login"):
+            check(set(step["fields"]) <= {"account","name","email","password"}
+                  and "password" in step["fields"]
+                  and re.search(register if op == "account" else login, step["definition"]),
+                  "独立注册表单与用途不一致")
+            forms.append({k:step[k] for k in ("operation","path","definition","fields")})
+        else:
+            check(op in ("register","password_form","open_login","find_registration","return_home"),
+                  "独立注册包含额外操作")
+    posts = {}
+    for key, n in setup["requests"].items():
+        if key.startswith(("GET ", "HEAD ", "OPTIONS ")):
+            continue
+        method, path, status = key.split()
+        check(method=="POST" and type(n) is int and n==1 and path not in posts and
+              re.fullmatch(r"/[A-Za-z0-9_./-]+",path) and 200 <= int(status) < 400
+              and not re.search(r"(?i)/(admin|setup|install|invite|bootstrap|root)(/|$)",path)
+              and (re.search(register,path) or re.search(login,path)), "重复或不可复用的注册回执")
+        posts[path] = int(status)
+    check(sum(bool(re.search(register,k)) for k in posts)==1 and len(posts)<=2 and
+          [f["operation"] for f in forms] in (["account"],["account","login"]), "无法核对注册流程")
+    return dict(forms=forms,posts=posts)
+
+
+def peer_results(row, p, s, chosen, option, contract):
+    from datetime import datetime
+    cid=row["case"]
+    actions=p["scenarios"][cid]["actions"]
+    check(row["digest"]==digest({k:v for k,v in row.items() if k!="digest"})
+          and row["binding"]==digest([contract,actions,chosen,option])
+          and len(actions)==4 and [x["method"] for x in actions]==["GET",option.get("write","POST"),"GET","GET"]
+          and all(x["actor"]=="member" and x["url"]==option["path"][1:] for x in actions),
+          "同级对照没有绑定到同一份创建方案")
+    events=row["events"]
+    pair=["peer","member"] if chosen["first"]=="peer" else ["member","peer"]
+    order=[(phase,who) for phase,actors in (("before",pair),("after",pair),("again",pair[::-1])) for who in actors]
+    trace=[r for r in s.get("actions",[]) if r["contract_id"]==cid]
+    key=contract["probes"][-1]["row_count"]["field"]
+    marker=actions[1]["json_body"][key]
+    complete=(len(trace)==4 and all(x["ok"] and x["action"]==action and x["evidence_id"]
+              for x,action in zip(trace,actions)))
+    result=(trace[1].get("observed_value") or {}) if complete else {}
+    body=result.get("body")
+    recorded=(isinstance(body,dict) and body.get(key)==marker and result.get("status")==option["created"])
+    expected_order = order if recorded else order[:2]
+    check([(e["phase"],e["actor"]) for e in events]==expected_order and
+          all(e["transport"]=="fresh" and e["method"]=="GET" and e["path"]==option["path"] for e in events),
+          "不匹配的观察顺序、角色或路径")
+    stamps=[datetime.fromisoformat(e["time"]) for e in events]
+    check(stamps==sorted(stamps) and stamps[0]>=datetime.fromisoformat(s["approval"]["confirmed_at"]),
+          "对照时间早于批准或发生倒置")
+    for e in events:
+        if "error" in e:
+            check("sample" not in e and e["error"],"不应从错误中产生观察")
+            continue
+        m=e["sample"]
+        check(e["status"]==200 and re.fullmatch("[a-f0-9]{64}",e["body_sha256"])
+              and all(type(m[k]) is int and m[k]>=0 for k in ("hits","controls","length"))
+              and m["length"]>=m["hits"]+m["controls"] and len(m["identities"])==m["hits"]
+              and all(x is None or re.fullmatch("[a-f0-9]{64}",x) for x in m["identities"])
+              and option["pointer"]=="/body"+"".join("/"+k for k in m["coverage"]["shape"]),
+              "响应形状或命中数量不一致")
+        check_collection(dict(scope=m["coverage"], count=m["length"]))
+        pg=m["pagination"]
+        check(not pg or (set(pg)=={"x-pagination-total-pages","x-pagination-result-count"}
+              and pg["x-pagination-total-pages"] in ({"1"} if m["length"] else {"0","1"})
+              and pg["x-pagination-result-count"]==str(m["length"])), "对照列表分页不完整")
+    if not recorded:
+        check(row["state"]=="parent_unavailable" and all(k not in row for k in
+              ("identity","evidence","consistent_with_hypothesis")), "没有原用例的写入证据")
+        return
+    created=body.get("id")
+    valid=(type(created) is int and created>0 or isinstance(created,str) and
+           re.fullmatch(r"[\w.-]{1,128}",created) and created!="[REDACTED]")
+    identity=digest(created) if valid else None
+    check(row["identity"]==identity and row["evidence"]==trace[1]["evidence_id"]
+          and stamps[1] <= datetime.fromisoformat(trace[0]["timestamp"]) <=
+          datetime.fromisoformat(trace[1]["timestamp"]) <= datetime.fromisoformat(trace[-1]["timestamp"]) <= stamps[2],
+          "记录与时间顺序未绑定至原用例")
+    expected="incomplete"
+    if all(e.get("sample") for e in events):
+        matrix=[e["sample"] for e in events]
+        owner=[e["sample"] for e in events[2:] if e["actor"]=="member"]
+        other=[e["sample"] for e in events[2:] if e["actor"]=="peer"]
+        def match(r):
+            return r["hits"]==1 and (identity is None or r["identities"]==[identity])
+        if any(r["controls"] for r in matrix) or any(r["hits"] for r in matrix[:2]):
+            expected="control_mismatch"
+        elif not all(map(match,owner)):expected="owner_mismatch"
+        elif all(r["hits"]==0 for r in other):expected="not_in_peer_responses"
+        elif all(map(match,other)):expected="also_in_peer_responses"
+        else:expected="peer_mismatch"
+    check(row["state"]==expected,"同级对照结论与观测不一致")
+    if expected in {"not_in_peer_responses","also_in_peer_responses"} and chosen["expectation"]!="observe":
+        agree=(expected=="also_in_peer_responses") == (chosen["expectation"]=="visible")
+        check(row["consistent_with_hypothesis"] is agree,"推测与观察不一致")
+    else:
+        check("consistent_with_hypothesis" not in row,"证据不足不能认可推测")
+
+
+def verify_peer(s,p):
+    a=p.get("automation",{})
+    entry=a.get("peer_comparison")
+    result=s.get("peer_result")
+    calls=(s.get("model") or {}).get("calls",[])
+    indices=[i+1 for i,c in enumerate(calls) if c["task"]=="peer_comparison"]
+    if not entry:
+        check(not indices and result is None,"缺少第二身份计划")
+        return
+    discovery=a["discovery"]
+    env=a["environment"]
+    setup=env["onboarding"]
+    verify_onboarding(p)
+    check(entry["version"]==1 and entry["basis"]=="assumption" and env["environment"]=="isolated"
+          and set(p["target"]["identities"])=={"member"} and setup["state"]=="verified"
+          and [r["call"] for r in entry["rounds"]]==indices, "对照缺少隔离环境或模型调用")
+    if entry["state"]=="unavailable":
+        check(not entry["rounds"] and not entry["cases"] and result is None,"注册未核实不应开始")
+        return
+    check(peer_permit(setup)==entry["registration"],"注册计划与原始证据不符")
+    available={}
+    for c in discovery["cases"]:
+        if c["kind"]!="collection-flow" or set(c["actors"])!={"member"}:continue
+        opt=discovery["collections"]["candidates"][c["resource"]-1]
+        if opt.get("read_text") and opt["pointer"] in ("/body","/body/data","/body/results") and opt["path"].startswith("/api/"):
+            available[c["id"]]=(c,opt)
+    issued=[]
+    decisions={}
+    for r in entry["rounds"]:
+        req=r["request"]
+        call=calls[r["call"]-1]
+        check(call["input_digest"]==digest(req) and (not call.get("underlying_call")
+              or call["underlying_call"]["input_digest"]==digest(req)), "对照模型输入发生变化")
+        offered=[]
+        for v in req["resources"]:
+            cid=v["case"]
+            c,opt=available[cid]
+            read=opt["read_text"]
+            check(v==dict(case=cid,goal=c["goal"],path=opt["path"],read=read["quote"],
+                          write=opt.get("summary"),source=opt["source"],line=read["line"],version=opt["version"]),
+                  "对照模型使用了无来源的列表说明")
+            offered.append(cid)
+        issued.extend(offered)
+        if "error" in r:
+            check(not r.get("decision") and not r.get("selected"),"失败的模型调用不能授权观察")
+            continue
+        choice=r["decision"]
+        model_choice(calls,s["design_review"],"peer_comparison",r["call"],choice)
+        selected=[]
+        for x in choice["comparisons"]:
+            cid=x["case"]
+            if (cid in offered and sum(y["case"]==cid for y in choice["comparisons"])==1
+                and all(re.search("[一-龥]",x[k]) for k in ("hypothesis","counterexample"))
+                and x["hypothesis"]!=x["counterexample"]):
+                check(x["first"] in ("member","peer") and x["expectation"] in ("visible","separate","observe"),
+                      "不支持的同级对照条件")
+                selected.append(cid)
+                decisions[cid]=x
+        check(r["selected"]==selected,"未使用模型选择的对照样本")
+    check(issued==list(available) and list(decisions)==entry["cases"] and
+          entry["state"]==("planned" if decisions else "no_plan"),"同级对照出现漏项或重复")
+    if not result:
+        check(not decisions or not s.get("approval") or not p.get("contracts") or
+              any(g["source"]=="peer-setup" for g in s.get("gaps",[])), "缺少同级对照回执")
+        return
+    ids=[cid for cid in decisions if cid in p["scenarios"]]
+    check(s["approval"]["approved"] and result["parent"]==digest(p)==s["approval"]["digest"]
+          and result["basis"]=="assumption" and result["scope"]=="returned_lists"
+          and env["snapshot"]==p["project"]["source_sha256"], "对照越界或缺少冻结摘要")
+    if result["state"]!="recorded":
+        check((result["state"]=="unbound" and not ids and not result["samples"])
+              or (result["state"]=="unavailable" and not result["samples"]
+                  and result["onboarding"]["state"]=="unverified"
+                  and any(g["source"]=="peer-setup" for g in s["gaps"])), "缺少同级对照终态")
+        return
+    proof=result["onboarding"]
+    check(proof["state"]=="verified" and proof["api_session"]==setup["api_session"]
+          and proof["comparison_path"]==setup["comparison_path"] and peer_permit(proof)==entry["registration"]
+          and proof["comparison"][0]["view_sha256"]!=setup["comparison"][0]["view_sha256"]
+          and ids and [r["case"] for r in result["samples"]]==ids,"第二身份复用或样本缺失")
+    verify_onboarding(dict(target=p["target"],automation=dict(environment=dict(env,onboarding=proof))))
+    for row in result["samples"]:
+        cid=row["case"]
+        contract=next(x for x in p["contracts"] if x["id"]==cid)
+        peer_results(row,p,s,decisions[cid],available[cid][1],contract)
+
+
 def verify_inventory(s, p):
     verify_time_install(p)
     verify_visibility(s,p)
@@ -8432,6 +8645,7 @@ def verify_inventory(s, p):
     verify_broadcast(s,p)
     verify_pairs(s,p)
     verify_role_collection(s,p)
+    verify_peer(s,p)
     verify_continuation(s,p)
     verify_publication(s,p)
     verify_lookup(s,p)
@@ -9529,7 +9743,7 @@ def review_interruption(m, s):
           "中断方案、原审批或阶段记录不一致")
     pending = []
     for key in ("automation", "pilot", "transfer_results", "scenario_execution", "visibility_results",
-                "publication_result", "command_result", "lookup_result", "broadcast_result", "pairs_result", "role_collection_result", "live_decisions", "adaptive"):
+                "publication_result", "command_result", "lookup_result", "broadcast_result", "pairs_result", "role_collection_result", "peer_result", "live_decisions", "adaptive"):
         stack = [("/" + key, s.get(key))]
         while stack:
             current, item = stack.pop()
@@ -9619,6 +9833,8 @@ def review(path, source=None):
         if (r := s.get(k + "_result"))
     }
     scoped_observations.update(reviewed_relationships(s,p))
+    for peer_row in (s.get("peer_result") or {}).get("samples", []):
+        scoped_observations["peer_"+peer_row["case"]]=peer_row["state"]
     if role_result := s.get("role_collection_result"):
         scoped_observations["role_collection"]=role_result["state"]
     if (s.get("publication_result") or {}).get("article"):

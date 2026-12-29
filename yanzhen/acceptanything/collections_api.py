@@ -305,12 +305,12 @@ def _deduplicate(offers, journal):
             and a.suffix == ".json"
             and b.suffix in (".yaml", ".yml")
             and {
-                k: v for k, v in left.items() if k not in ("source", "version", "lines")
+                k: v for k, v in left.items() if k not in ("source", "version", "lines", "read_text")
             }
             == {
                 k: v
                 for k, v in right.items()
-                if k not in ("source", "version", "lines")
+                if k not in ("source", "version", "lines", "read_text")
             }
         ):
             left["equivalent"] = {k: right[k] for k in ("source", "version", "lines")}
@@ -566,6 +566,18 @@ def declarations(scope):
                         lines=refs,
                         version=hashlib.sha256(f.read_bytes()).hexdigest(),
                     )
+                    # Preserve the declared read semantics separately from implementation
+                    # observations. Descriptions never confer write authority.
+                    for key in ("description", "summary"):
+                        wording = ops["get"].get(key)
+                        if (isinstance(wording, str) and 3 <= len(wording.strip()) <= 900
+                                and safe(wording) and "\n" not in wording and "\r" not in wording
+                                and key in _mapping(mapping["get"][1])):
+                            first = _mapping(mapping["get"][1])[key][0]
+                            if (wording in lines[first - 1] and safe(lines[first - 1])
+                                    and len(lines[first - 1]) < 1200):
+                                offer["read_text"] = dict(key=key, quote=wording, line=first)
+                                break
                     offers.append(offer)
                 except (
                     KeyError,
@@ -885,6 +897,7 @@ async def plan(scope, target, state, model, save):
                 path=option["path"],
                 method=option.get("write", "POST"),
                 operation=option.get("summary"),
+                listing=(option.get("read_text") or {}).get("quote"),
                 fields=list(option["options"]),
                 actors=x["actors"],
                 reader_refs=x["reader_refs"],

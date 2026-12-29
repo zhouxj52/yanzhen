@@ -685,6 +685,12 @@ class Job:
                     )
                 except Exception as exc:
                     self.gap("collection-plan", type(exc).__name__, kind="planning")
+                from . import peer
+
+                try:
+                    await peer.plan(self, progress)
+                except Exception as exc:
+                    self.gap("peer-plan", type(exc).__name__, kind="planning")
                 from .interactive import plan as plan_interactions
                 from . import linked_views
 
@@ -1256,9 +1262,25 @@ class Job:
                 await command_flow.run(self, lambda: save(self.state))
             except Exception as exc:
                 self.gap("command", type(exc).__name__, kind="execution")
+        comparison = self.auto and self.state["plan"]["automation"].get("peer_comparison", {}).get("cases")
+        if comparison:
+            from . import peer
+
+            try:
+                await peer.begin(self, lambda: save(self.state))
+            except Exception as exc:
+                self.gap("peer-setup", type(exc).__name__, kind="environment")
         try:
             await self.frozen_business()
         finally:
+            if comparison:
+                try:
+                    if not asyncio.current_task().cancelling():
+                        await peer.finish(self, lambda: save(self.state))
+                except Exception as exc:
+                    self.gap("peer-readback", type(exc).__name__, kind="execution")
+                finally:
+                    self.peer_session = None
             if (self.auto and not asyncio.current_task().cancelling()
                 and self.state.get("plan",{}).get("automation",{}).get("publication",{}).get("contract")):
                 from . import syndication

@@ -2066,6 +2066,7 @@ class Sandbox:
         from ..verifyagent.sessions import expire
 
         expire(getattr(self, "target_id", None))
+        self.registration_subject = None
         self.sessions.clear()
         getattr(self, "headers", {}).clear()
         MANAGED_ORIGINS.discard(self.origin)

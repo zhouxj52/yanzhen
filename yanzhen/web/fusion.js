@@ -771,6 +771,39 @@ function recoveryPanel(s) {
         }).join("")+(!f.rounds?.length?'<p>'+esc(f.error||"未取得可执行动作")+'</p>':"")+'</div>';
     }).join("")+'<p class="muted">操作记录仅说明观测到的状态，不计入通过用例。</p>');
   }
+  const peer=s.automation?.peer_comparison;
+  if(peer){
+    const report=s.peer_result;
+    const labels={
+      planned:"等待执行", preparing:"正在准备第二个账号", prepared:"核对列表中",
+      unavailable:"第二账号未能独立验证", no_plan:"未选定对照样本", unbound:"原用例未绑定",
+      pending:"进行中", parent_unavailable:"原用例缺少创建回执", incomplete:"响应不完整",
+      not_in_peer_responses:"仅创建者的两次响应含新记录",
+      also_in_peer_responses:"两人均两次读到新记录", control_mismatch:"初始状态或反例不符",
+      owner_mismatch:"创建者未稳定读回同一记录", peer_mismatch:"第二账号的结果不一致"
+    };
+    const samples=(peer.rounds||[]).flatMap(batch=>(batch.decision?.comparisons||[]).filter(x=>
+      batch.selected?.includes(x.case)).map(x=>{
+        const source=batch.request?.resources?.find(y=>y.case===x.case);
+        const observed=report?.samples?.find(y=>y.case===x.case);
+        const status=s.interruption || ["interrupted","cancelled"].includes(s.status)?"已中断":
+          labels[observed?.state] || labels[report?.state] || labels[peer.state] || "尚未核实";
+        const steps=(observed?.events||[]).map(e=>'<p>'+esc([
+          {before:"写入前",after:"写入后",again:"再次读取"}[e.phase],
+          e.actor==="peer"?"第二账号":"创建者",e.status&&"HTTP "+e.status,
+          e.sample?"匹配 "+e.sample.hits+" / "+e.sample.length+" 条":e.reason||e.error,
+          e.sample?.controls?"未提交标记异常出现":null
+        ].filter(Boolean).join(" · "))+'</p>').join("");
+        return '<details><summary>'+esc([x.case,source?.path,status].filter(Boolean).join(" · "))+
+          '</summary><p>假设　'+esc(x.hypothesis)+'</p><p>反例　'+esc(x.counterexample)+'</p>'+
+          (observed?.consistent_with_hypothesis===false?'<p>实际结果与假设不符，需核实业务规则。</p>':'')+
+          (source?'<p class="muted">'+esc(source.source+" · 第 "+source.line+" 行 · "+source.read)+'</p>':'')+
+          steps+details("用例与读回记录",{source,choice:x,observed})+'</details>';
+      })).join("");
+    html+=card("同级账号对照",'<div class="basis">'+(samples||'<p>'+esc(labels[peer.state]||"正在设计")+'</p>')+
+      '<p class="muted">只比较本次返回的列表。两个普通账号的差异不能单独证明权限规则。</p>'+
+      details("身份准备与模型记录",{plan:peer,registration:report?.onboarding})+'</div>');
+  }
   const rolePlan=s.automation?.role_collection;
   if(rolePlan){
     const res=s.role_collection_result, sample=rolePlan.selection, actors={
@@ -1622,7 +1655,7 @@ function modelActivity(s) {
     assemble_environment:"规划部署", autonomous_business:"选择业务操作", continue_business:"设计后续样本",
     transfer_plan:"规划跨角色操作", visibility_plan:"规划可见性对照", documented_readback:"选择接口对照",
     next_observation:"分析页面", interaction:"规划交互", broadcast_journey:"规划视频验证",
-    linked_view_plan:"设计列表与详情核对", role_collection_plan:"规划跨角色列表核对"};
+    linked_view_plan:"设计列表与详情核对", role_collection_plan:"规划跨角色列表核对", peer_comparison:"设计同级账号对照"};
   const old = s.model_interruption, live = s.model_activity || [];
   const batches = [s.model, s.environment_model, s.adaptive?.usage, s.pilot?.usage,
     s.scenario_execution?.usage, ...(s.live_decisions || []).map(d=>d.usage)];

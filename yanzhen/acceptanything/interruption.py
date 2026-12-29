@@ -45,6 +45,7 @@ def unresolved(state):
         "broadcast_result",
         "pairs_result",
         "role_collection_result",
+        "peer_result",
         "lookup_result",
         "live_decisions",
         "adaptive",

@@ -343,7 +343,11 @@ async def connect(ctx, origin, evidence, network):
         try:
             policy.validate(req.url)
             require(local(origin, req.url), "非当前实例")
-            if network.get("phase") == "first_run" and req.method not in {"GET", "OPTIONS", "HEAD"}:
+            if "replay_registration" in network and req.method not in {"GET", "OPTIONS", "HEAD"}:
+                from .peer import authorize_once
+
+                authorize_once(network, req)
+            elif network.get("phase") == "first_run" and req.method not in {"GET", "OPTIONS", "HEAD"}:
                 from .preferences import authorizes
                 permit = network.get("setup_form")
                 require(permit and req.redirected_from is None and authorizes(permit, req),
@@ -391,7 +395,7 @@ async def connect(ctx, origin, evidence, network):
             await route.abort("blockedbyclient")
 
     async def socket(ws):
-        if network.get("phase") in {"preferences", "fixture"}:
+        if "replay_registration" in network or network.get("phase") in {"preferences", "fixture"}:
             await ws.close()
             return
         addr = urlsplit(ws.url)
@@ -837,6 +841,10 @@ async def drive(page, origin, values, evidence, network):
                 completed=False,
             )
             evidence["steps"].append(stage)
+            if "replay_registration" in network:
+                from .peer import guard_form
+
+                guard_form(network, stage)
             for field, binding in fields:
                 c = form.locator("input,textarea,select").nth(field["n"])
                 if binding == "sqlite":
@@ -1024,7 +1032,7 @@ async def browser_binding(source, origin, bearers):
         return BrowserSession.capture([], bearer, storage_binding=(origin, items[0]))
 
 
-async def verify(browser, source, origin, values, evidence, *, landing="/", check_avatar=False, observed=()):
+async def verify(browser, source, origin, values, evidence, *, landing="/", check_avatar=False, observed=(), read_only=False):
     landing = landing_path(origin, origin + landing)
     evidence["comparison_path"] = landing
     jar = BrowserSession.capture(await source.cookies()).records
@@ -1043,6 +1051,8 @@ async def verify(browser, source, origin, values, evidence, *, landing="/", chec
             if actor == "member":
                 await context.add_cookies(list(jar))
             session = {"phase": "confirm", "member": actor == "member"}
+            if read_only:
+                session["replay_registration"] = {}
             page = await connect(context, origin, evidence, session)
             res = await page.goto(
                 origin + landing, wait_until="domcontentloaded", timeout=14000
@@ -1254,6 +1264,9 @@ async def prepare(sb, *, entry="/", on_verified=None, setup_planner=None):
                                        landing=landing, observed=network.get("bearers", ()))
                     if jar:
                         sb.sessions[role] = jar
+                        if role == "member" and "method" not in evidence:
+                            # Kept only in memory. A second independent account must be distinct.
+                            sb.registration_subject = digest(values["account"])
                         state = sb.info.setdefault(
                             "state", dict(framework="web", roles=[], paths=[])
                         )
