@@ -4042,6 +4042,101 @@ ROW_GUIDE = (
 )
 
 
+ROW_FIELDS_GUIDE = (
+    "created_list 的 check_fields 来自已核对的表单提交，限保留的数值默认项或按表单约束填写的数字。"
+    "writer_checks 是创建者两次新会话复读的结果。"
+    "另一身份打开同一列表时，list_read.fields 核对唯一标记同行、同名表头下显示的数字。"
+    "same 表示该次显示与提交相同，different 表示不同；其他值表示未能核实。"
+    "字段不可见不代表权限不足；不同也可能来自单位换算或格式化，需要另查独立依据。"
+)
+
+
+def list_expected(row):
+    """Return field -> digest of the submitted canonical decimal, excluding all other fields."""
+    act = row.get("action") or {}
+    if act.get("source") != "structured_form" or not act.get("inputs"):
+        return {}
+    receipt = row.get("structured_fields") or {}
+    values = receipt.get("values", [])
+    if (
+        receipt.get("shape") != act["shape"]
+        or receipt.get("actor") != row["actor"]
+        or receipt.get("marker") != digest(row["marker"])
+        or len(values) != len(act["inputs"])
+    ):
+        return {}
+    return {
+        item["field"]: digest(item["value"])
+        for i, item in enumerate(act["inputs"])
+        if (
+            item.get("type") == "number"
+            or (
+                act.get("composer") == 1
+                and item.get("type") == "retained"
+                and item.get("format") == "number"
+            )
+        )
+        and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,48}", item["field"])
+        and re.fullmatch(r"[1-9][0-9]{0,3}", item["value"])
+        and int(item["value"]) <= 1440
+        and values[i] == digest([item["field"], item["value"]])
+    }
+
+
+def list_field_valid(obs, expected):
+    if not expected:
+        return "fields" not in obs
+    fields = obs.get("fields")
+    if type(fields) is not list or len(fields) != len(expected):
+        return False
+    # JSON maps are unordered. Match using the exact field set, including case.
+    pending = set(expected)
+    used = set()
+    for item in fields:
+        if type(item) is not dict or not isinstance(item.get("field"), str):
+            return False
+        name = item["field"]
+        if name not in pending:
+            return False
+        pending.remove(name)
+        state = item.get("state")
+        if state in ("missing", "ambiguous", "unaligned", "unresolved"):
+            if set(item) != {"field", "state"} or (state == "unresolved") != (
+                obs["outcome"] != "seen"
+            ):
+                return False
+            continue
+        keys = {"field", "state", "column", "marker_column", "width", "header"}
+        if (
+            obs["outcome"] != "seen"
+            or type(item.get("column")) is not int
+            or type(item.get("width")) is not int
+            or type(item.get("marker_column")) is not int
+            or not 1 <= item["marker_column"] <= item["width"]
+            or item["marker_column"] == item["column"]
+            or not 1 <= item["column"] <= item["width"]
+            or item["width"] < 2
+            or item["column"] in used
+            or item.get("header") != digest(re.sub(r"[-_]", " ", name.lower()))
+        ):
+            return False
+        used.add(item["column"])
+        if state == "not_decimal":
+            if set(item) != keys:
+                return False
+        elif (
+            set(item) != keys | {"observed"}
+            or not isinstance(item["observed"], str)
+            or not re.fullmatch(r"[a-f0-9]{64}", item["observed"])
+            or state != ("same" if item["observed"] == expected[name] else "different")
+        ):
+            return False
+    return (
+        not pending
+        and len({(x["width"], x["marker_column"]) for x in fields if "width" in x}) <= 1
+    )
+
+
 def list_path(action, path):
     if (
         action.get("kind") != "create"
@@ -4109,7 +4204,12 @@ def list_receipt_valid(row):
     if not list_candidate(row):
         return False
     rec = row.get("list_probe")
-    if not isinstance(rec, dict) or set(rec) != {
+    if not isinstance(rec, dict):
+        return False
+    expected = list_expected(row) if "check_fields" in rec else {}
+    if expected and rec["check_fields"] != expected:
+        return False
+    if set(rec) != ({"check_fields"} if expected else set()) | {
         "path",
         "actor",
         "slot",
@@ -4155,7 +4255,11 @@ def list_receipt_valid(row):
                 in ("navigation", "restricted", "unstable", "error", "timeout")
             )
         if not (
-            set(obs) == base | {"rows", "matches", "visible", "status"}
+            set(obs)
+            == base
+            | {"rows", "matches", "visible", "status"}
+            | ({"fields"} if expected else set())
+            and list_field_valid(obs, expected)
             and type(obs["status"]) is int
             and obs["status"] == 200
             and type(obs["rows"]) is int
@@ -4192,7 +4296,15 @@ def list_options(records, actor):
             continue
         slot = row["action"]["slot"]
         paths.add(path)
+        extra = {}
+        rec = row["list_probe"]
+        if rec.get("check_fields"):
+            extra["check_fields"] = dict(rec["check_fields"])
+            extra["writer_checks"] = [
+                {x["field"]: x["state"] for x in obs["fields"]} for obs in rec["reads"]
+            ]
         yield {
+            **extra,
             "kind": "open",
             "source": "created_list",
             "path": path,
@@ -4212,7 +4324,10 @@ def list_readable(action, after, status):
 
 
 def list_item_valid(action, actor, proof, marker, control=None):
-    if not isinstance(proof, dict) or set(proof) != {
+    expected = action.get("check_fields", {})
+    if not isinstance(proof, dict) or set(proof) != (
+        {"fields"} if expected else set()
+    ) | {
         "actor",
         "path",
         "slot",
@@ -4244,6 +4359,7 @@ def list_item_valid(action, actor, proof, marker, control=None):
         )
         and max(proof["matches"]) <= proof["rows"]
         and proof["outcome"] == list_outcome(proof)
+        and list_field_valid(proof, expected)
     )
 
 
@@ -4278,6 +4394,9 @@ def review_list(policy, step, prior):
         check(list_redirect(step),"列表地址与创建回执不一致")
         if list_candidate(step) or "list_probe" in step:
             check(list_receipt_valid(step),"创建后复查列表的观察记录不一致")
+            expected=list_expected(step) if policy.get("row_fields_version")==1 else {}
+            check(step["list_probe"].get("check_fields",{})==expected,
+                  "列表复查字段与授权及已核对的表单载荷不一致")
     if options:
         writes=[r for r in prior if list_confirmed(r)]
         allowed=list(list_options(writes,step["actor"]))
@@ -4723,6 +4842,11 @@ def verify_pilot_inputs(policy, discovery, j):
               and policy.get("location_version")==policy.get("pathway_version")==policy.get("record_version")==policy.get("submission_version")==1
               and (not j.get("instructions") or ROW_GUIDE in j["instructions"]),
               "列表复查缺少授权")
+    if "row_fields_version" in policy:
+        check(type(policy["row_fields_version"]) is int and policy["row_fields_version"]==1
+              and policy.get("composer_version")==policy.get("row_version")==1
+              and (not j.get("instructions") or ROW_FIELDS_GUIDE in j["instructions"]),
+              "列表字段复查缺少已授权默认值及列表观测")
     if "composer_version" in policy:
         check(type(policy["composer_version"]) is int and policy["composer_version"]==1
               and policy.get("pathway_version")==policy.get("submission_version")==policy.get("structured_version")==1
@@ -8546,7 +8670,124 @@ def pair_final(initial, reads, path):
     )
 
 
+def pair_outcomes(initial, visits, selected):
+    """Prove coverage separately for every missing path, including silent clients."""
+    if (
+        type(initial) is not dict
+        or selected not in initial
+        or type(visits) is not list
+        or len(visits) != 2
+        or not all(type(v) is dict and v.keys() == initial.keys() for v in visits)
+        or not all(
+            pair_valid_reads(row, "initial", path) for path, row in initial.items()
+        )
+        or len({row["contexts"] for row in initial.values()}) != 1
+    ):
+        raise ValueError("服务组合缺少完整的原始路径或两轮独立读取")
+    for visit in visits:
+        if not visit.get(selected):
+            raise ValueError("主路径未读回")
+        for path, row in visit.items():
+            if row is None:
+                continue
+            if not (
+                type(row) is dict
+                and set(row) == {"http", "path", "contexts", "phase", "reads"}
+                and row["phase"] == "paired"
+                and row["path"] == path
+                and row["contexts"] == visit[selected]["contexts"]
+                and type(row["http"]) is int
+                and row["http"] == 200
+                and type(row["reads"]) is list
+                and row["reads"]
+            ):
+                raise ValueError("跨路径观测没有来自同一轮浏览器会话")
+            for event in row["reads"]:
+                if not (
+                    type(event) is dict
+                    and set(event) == {"digest", "kind", "status", "size"}
+                    and type(event["status"]) is int
+                    and 100 <= event["status"] < 600
+                    and type(event["size"]) is int
+                    and event["size"] >= 0
+                    and isinstance(event["digest"], str)
+                    and re.fullmatch("[a-f0-9]{64}", event["digest"])
+                    and event["kind"]
+                    in ("missing", "unknown", "html", "object", "array")
+                    and (
+                        event["kind"] == "unknown"
+                        or event["kind"] == "missing"
+                        and event["status"] in (404, 405, 502, 503, 504)
+                        or event["kind"] in ("object", "array", "html")
+                        and event["status"] == 200
+                    )
+                ):
+                    raise ValueError("接口回读格式或状态不符")
+    outcomes = {}
+    for path in sorted(initial):
+        reads = [visit[path] for visit in visits]
+        if None in reads:
+            outcomes[path] = "not_observed"
+        elif pair_final(initial[path], reads, path):
+            outcomes[path] = "restored"
+        else:
+            outcomes[path] = "unverified"
+    if outcomes[selected] != "restored":
+        raise ValueError("主路径未在两个独立会话中恢复")
+    return outcomes
+
+
+def pair_issues(outcomes):
+    return [
+        "组合启动后接口未核实 "
+        + path
+        + (
+            "，至少一次会话未观测到响应"
+            if state == "not_observed"
+            else "，两次响应未形成一致证据"
+        )
+        for path, state in sorted(outcomes.items())
+        if state != "restored"
+    ]
+
+
 # END UI PAIR
+
+
+# BEGIN MULTI-PATH PAIR REVIEW
+def verify_pair_paths(row, probe):
+    """Protocol comes from the observed input bound to the deployment call."""
+    obs = row["observed"]
+    if "pair_protocol" not in obs:
+        check("pair_visits" not in row and "pair_outcomes" not in row, "历史服务组合缺少多接口授权")
+        return
+    visits = row.get("pair_visits")
+    initial = obs["missing"]
+    check(type(obs["pair_protocol"]) is int and obs["pair_protocol"] == 2
+          and type(visits) is list and len(visits) <= 2 and probe in initial
+          and all(type(v) is dict and v.keys() == initial.keys() for v in visits)
+          and all(pair_valid_reads(r, "initial", p) for p,r in initial.items())
+          and len({r["contexts"] for r in initial.values()}) == 1
+          and digest(row["pair_reads"]) == digest([v[probe] for v in visits if v[probe] is not None]),
+          "缺少原始请求、选中接口或逐次观测范围不符")
+    if row["state"] == "blocked":
+        check("pair_outcomes" not in row, "未采用的候选不得确认服务恢复")
+        return
+    check(pair_outcomes(initial, visits, probe) == row.get("pair_outcomes"),
+          "接口恢复范围与两次独立读取不符")
+
+
+def verify_pair_gaps(state, paired):
+    if paired and "pair_protocol" in paired[0]["observed"]:
+        trials = paired[0]
+        action = numbered(trials["options"], trials["selection"]["choice"])
+        verify_pair_paths(trials, action["probe"])
+        expected = pair_issues(trials["pair_outcomes"])
+        actual = [g.get("reason") for g in state.get("gaps", [])
+                  if g.get("source") == "environment" and g.get("kind") == "environment"
+                  and str(g.get("reason", "")).startswith("组合启动后接口未核实 ")]
+        check(sorted(actual) == sorted(expected), "未恢复的接口缺少对应环境缺口或数量不符")
+# END MULTI-PATH PAIR REVIEW
 
 
 def verify_pair_receipt(env,row,opt,root=None):
@@ -8574,6 +8815,7 @@ def verify_pair_receipt(env,row,opt,root=None):
           "前后端声明不符合组合要求")
     if root is not None:
         check(digest(pair_ui(root,rel))==digest(ui),"界面声明和源码不符")
+    verify_pair_paths(row,probe)
     check_web_entry(env,row,backend,root,paired=True)
     trial=row["trial"]
     if row["state"]=="blocked":
@@ -9600,6 +9842,7 @@ def verify_recovery(s, p):
             and numbered(r["options"],r["selection"]["choice"])["kind"]=="pair_frontend"]
     check(len(paired)==int((env.get("recovered") or {}).get("kind")=="pair_frontend"),
           "服务组合缺少唯一模型选择")
+    verify_pair_gaps(s,paired)
     check(len(published)==int(replaced_application(env) is not None),
           "缺少模型选择或原部署回执")
     prepared=[row["landing"]["path"] for row in history if "landing" in row and row.get("state")=="seeded"

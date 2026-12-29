@@ -135,7 +135,7 @@ def mandate(discovery, target, *, detailed=False, pathways=False):
         **({"sample_version": 1, "location_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
         **({"structured_version": 1, "submission_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"agenda_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
-        **({"composer_version": 1, "row_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
+        **({"composer_version": 1, "row_version": 1, "row_fields_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
         **({"visible_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
         **({"pathway_version": 1,"form_profile_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"turn_window_s": 900} if detailed and discovery.get("blueprints") else {}),
@@ -542,7 +542,10 @@ class Explorer:
         require("row_version" not in policy or (type(policy["row_version"]) is int
                 and policy.get("location_version")==policy.get("pathway_version")==policy.get("submission_version")==policy.get("record_version")==1),
                 "列表复查缺少授权")
-        for version in ("row_version","composer_version","visible_version","form_profile_version","submission_version","location_version","sample_version","structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
+        require("row_fields_version" not in policy or (type(policy["row_fields_version"]) is int
+                and policy["row_fields_version"]==policy.get("composer_version")==policy.get("row_version")==1),
+                "行内字段核对缺少授权")
+        for version in ("row_fields_version","row_version","composer_version","visible_version","form_profile_version","submission_version","location_version","sample_version","structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
             if version not in policy:
                 current.pop(version, None)
         if "record_version" not in policy:
@@ -1484,6 +1487,8 @@ class Explorer:
                         prompt["instruction"] += default_form.COMPOSER_GUIDE
                     if self.policy.get("row_version")==1:
                         prompt["instruction"] += row_readback.ROW_GUIDE
+                    if self.policy.get("row_fields_version")==1:
+                        prompt["instruction"] += row_readback.ROW_FIELDS_GUIDE
                     if self.feedback:
                         prompt["instruction"] = prompt["instruction"].replace("evidence.writes 只代表写入已受理。", "evidence.writes 只表示操作取得响应。")
                         prompt["instruction"] += form_feedback.GUIDE

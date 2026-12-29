@@ -18,6 +18,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from playwright.async_api import Error as BrowserError
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from ..verifyagent.executor import ToolExecutor
@@ -170,6 +171,87 @@ def pair_final(initial, reads, path):
     )
 
 
+def pair_outcomes(initial, visits, selected):
+    """Prove coverage separately for every missing path, including silent clients."""
+    if (
+        type(initial) is not dict
+        or selected not in initial
+        or type(visits) is not list
+        or len(visits) != 2
+        or not all(type(v) is dict and v.keys() == initial.keys() for v in visits)
+        or not all(
+            pair_valid_reads(row, "initial", path) for path, row in initial.items()
+        )
+        or len({row["contexts"] for row in initial.values()}) != 1
+    ):
+        raise ValueError("服务组合缺少完整的原始路径或两轮独立读取")
+    for visit in visits:
+        if not visit.get(selected):
+            raise ValueError("主路径未读回")
+        for path, row in visit.items():
+            if row is None:
+                continue
+            if not (
+                type(row) is dict
+                and set(row) == {"http", "path", "contexts", "phase", "reads"}
+                and row["phase"] == "paired"
+                and row["path"] == path
+                and row["contexts"] == visit[selected]["contexts"]
+                and type(row["http"]) is int
+                and row["http"] == 200
+                and type(row["reads"]) is list
+                and row["reads"]
+            ):
+                raise ValueError("跨路径观测没有来自同一轮浏览器会话")
+            for event in row["reads"]:
+                if not (
+                    type(event) is dict
+                    and set(event) == {"digest", "kind", "status", "size"}
+                    and type(event["status"]) is int
+                    and 100 <= event["status"] < 600
+                    and type(event["size"]) is int
+                    and event["size"] >= 0
+                    and isinstance(event["digest"], str)
+                    and re.fullmatch("[a-f0-9]{64}", event["digest"])
+                    and event["kind"]
+                    in ("missing", "unknown", "html", "object", "array")
+                    and (
+                        event["kind"] == "unknown"
+                        or event["kind"] == "missing"
+                        and event["status"] in (404, 405, 502, 503, 504)
+                        or event["kind"] in ("object", "array", "html")
+                        and event["status"] == 200
+                    )
+                ):
+                    raise ValueError("接口回读格式或状态不符")
+    outcomes = {}
+    for path in sorted(initial):
+        reads = [visit[path] for visit in visits]
+        if None in reads:
+            outcomes[path] = "not_observed"
+        elif pair_final(initial[path], reads, path):
+            outcomes[path] = "restored"
+        else:
+            outcomes[path] = "unverified"
+    if outcomes[selected] != "restored":
+        raise ValueError("主路径未在两个独立会话中恢复")
+    return outcomes
+
+
+def pair_issues(outcomes):
+    return [
+        "组合启动后接口未核实 "
+        + path
+        + (
+            "，至少一次会话未观测到响应"
+            if state == "not_observed"
+            else "，两次响应未形成一致证据"
+        )
+        for path, state in sorted(outcomes.items())
+        if state != "restored"
+    ]
+
+
 # END UI PAIR
 
 
@@ -273,6 +355,11 @@ async def observe(sb, *, selected=None):
         async def record_response(self, response, action_id, contract_id):
             captured.append(response)
 
+    allowed = (
+        ({selected} if isinstance(selected, str) else set(selected))
+        if selected
+        else None
+    )
     captured = []
     tool = Probe(target, run, TargetPolicy(target))
     tool.bindings = True
@@ -305,7 +392,7 @@ async def observe(sb, *, selected=None):
                     and not parts.fragment
                     and pair_path(parts.path)
                     and safe(parts.path)
-                    and (not selected or parts.path == selected)
+                    and (allowed is None or parts.path in allowed)
                 ):
                     received.append((parts.path, response))
             require(
@@ -330,7 +417,15 @@ async def observe(sb, *, selected=None):
                 media = (
                     r.headers.get("content-type", "").partition(";")[0].strip().lower()
                 )
-                body = await r.body()
+                try:
+                    body = await r.body()
+                except BrowserError:
+                    # A failed secondary response must neither hide another path's
+                    # success nor let an earlier response for this path count alone.
+                    answers[path] = None
+                    continue
+                if checks is None:
+                    continue
                 checks["reads"].append(
                     {
                         "status": r.status,
@@ -339,7 +434,7 @@ async def observe(sb, *, selected=None):
                         "kind": response_kind(body, r.status, media),
                     }
                 )
-        return answers
+        return {p: r for p, r in answers.items() if r is not None}
     finally:
         await tool.close()
 
@@ -365,12 +460,13 @@ async def trial(sb, row, option, thread, save):
     ready = sb.info["ready"]
     fresh = Sandbox(uuid.uuid4().hex, copy.deepcopy(sb.project))
     start = time.monotonic()
-    initial = row["observed"]["missing"][option["probe"]]
+    required = row["observed"]["missing"]
+    initial = required[option["probe"]]
     record = row["trial"] = {
         "started": now(),
         "dep_start": len(sb.info["dependencies"]),
     }
-    row.update(before=copy.deepcopy(sb.info["services"]), pair_reads=[])
+    row.update(before=copy.deepcopy(sb.info["services"]), pair_reads=[], pair_visits=[])
     try:
         require(
             await thread(ui_entry, sb) == option["ui"]
@@ -385,7 +481,8 @@ async def trial(sb, row, option, thread, save):
             "前后端未同时就绪",
         )
         for _ in range(2):
-            witness = await observe(fresh, selected=option["probe"])
+            witness = await observe(fresh, selected=required.keys())
+            row["pair_visits"].append({path: witness.get(path) for path in required})
             if option["probe"] in witness:
                 row["pair_reads"].append(witness[option["probe"]])
             save()
@@ -393,11 +490,12 @@ async def trial(sb, row, option, thread, save):
             pair_final(initial, row["pair_reads"], option["probe"]),
             "两次全新会话没有独立读回",
         )
+        outcomes = pair_outcomes(required, row["pair_visits"], option["probe"])
         live = await thread(fresh.liveness)
         require(live == row["processes"] and not fresh.issues, "试运行进程状态变化")
-        row.update(state="ready", response=fresh.info["ready"])
         fresh.info["recovered"] = {"kind": "pair_frontend", "parity": "unverified"}
         adopt(sb, fresh, reason="pair_frontend")
+        row.update(state="ready", response=fresh.info["ready"], pair_outcomes=outcomes)
         return True
     except Exception as exc:  # noqa: BLE001 - keep the original deployment on trial failure
         row.update(state="blocked", error=type(exc).__name__)
@@ -449,6 +547,7 @@ async def recover(sb, model, thread, save):
         attempts = []
         while known:
             previous = {
+                "pair_protocol": 2,
                 "snapshot": sb.info["snapshot"],
                 "ready": sb.info["ready"],
                 "missing": evidence,
@@ -459,6 +558,8 @@ async def recover(sb, model, thread, save):
                 return
             row = history[-1]
             if await trial(sb, row, pick, thread, save):
+                # Adopt the usable service without clearing unrelated interface gaps.
+                sb.issues.extend(pair_issues(row["pair_outcomes"]))
                 sb.issues.remove(gap)
                 save()
                 return

@@ -102,6 +102,7 @@ async def attempt(body=FORM, *, submit=False, legacy=False, listing=None):
     d = {"draft_version": 2, "blueprints": [{"id": "D", "refs": ["req"], "flow": FLOW}]}
     policy = pilot.mandate(d, target, detailed=True, pathways=True)
     if legacy:
+        policy.pop("row_fields_version")
         policy.pop("composer_version")
     ctl = pilot.Explorer(target, d, policy, None, lambda: None, lambda: None)
     try:
@@ -297,6 +298,7 @@ def test_persisted_row_in_two_fresh_browsers(listed_write):
         "visible": [1, 0],
         "matches": [1, 0],
         "outcome": "seen",
+        "fields": [{"field": "capacity", "state": "unaligned"}],
     }
     review["review_list"](policy, peer, [row])
     for patch in [

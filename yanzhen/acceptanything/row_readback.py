@@ -21,6 +21,101 @@ ROW_GUIDE = (
 )
 
 
+ROW_FIELDS_GUIDE = (
+    "created_list 的 check_fields 来自已核对的表单提交，限保留的数值默认项或按表单约束填写的数字。"
+    "writer_checks 是创建者两次新会话复读的结果。"
+    "另一身份打开同一列表时，list_read.fields 核对唯一标记同行、同名表头下显示的数字。"
+    "same 表示该次显示与提交相同，different 表示不同；其他值表示未能核实。"
+    "字段不可见不代表权限不足；不同也可能来自单位换算或格式化，需要另查独立依据。"
+)
+
+
+def list_expected(row):
+    """Return field -> digest of the submitted canonical decimal, excluding all other fields."""
+    act = row.get("action") or {}
+    if act.get("source") != "structured_form" or not act.get("inputs"):
+        return {}
+    receipt = row.get("structured_fields") or {}
+    values = receipt.get("values", [])
+    if (
+        receipt.get("shape") != act["shape"]
+        or receipt.get("actor") != row["actor"]
+        or receipt.get("marker") != digest(row["marker"])
+        or len(values) != len(act["inputs"])
+    ):
+        return {}
+    return {
+        item["field"]: digest(item["value"])
+        for i, item in enumerate(act["inputs"])
+        if (
+            item.get("type") == "number"
+            or (
+                act.get("composer") == 1
+                and item.get("type") == "retained"
+                and item.get("format") == "number"
+            )
+        )
+        and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,48}", item["field"])
+        and re.fullmatch(r"[1-9][0-9]{0,3}", item["value"])
+        and int(item["value"]) <= 1440
+        and values[i] == digest([item["field"], item["value"]])
+    }
+
+
+def list_field_valid(obs, expected):
+    if not expected:
+        return "fields" not in obs
+    fields = obs.get("fields")
+    if type(fields) is not list or len(fields) != len(expected):
+        return False
+    # JSON maps are unordered. Match using the exact field set, including case.
+    pending = set(expected)
+    used = set()
+    for item in fields:
+        if type(item) is not dict or not isinstance(item.get("field"), str):
+            return False
+        name = item["field"]
+        if name not in pending:
+            return False
+        pending.remove(name)
+        state = item.get("state")
+        if state in ("missing", "ambiguous", "unaligned", "unresolved"):
+            if set(item) != {"field", "state"} or (state == "unresolved") != (
+                obs["outcome"] != "seen"
+            ):
+                return False
+            continue
+        keys = {"field", "state", "column", "marker_column", "width", "header"}
+        if (
+            obs["outcome"] != "seen"
+            or type(item.get("column")) is not int
+            or type(item.get("width")) is not int
+            or type(item.get("marker_column")) is not int
+            or not 1 <= item["marker_column"] <= item["width"]
+            or item["marker_column"] == item["column"]
+            or not 1 <= item["column"] <= item["width"]
+            or item["width"] < 2
+            or item["column"] in used
+            or item.get("header") != digest(re.sub(r"[-_]", " ", name.lower()))
+        ):
+            return False
+        used.add(item["column"])
+        if state == "not_decimal":
+            if set(item) != keys:
+                return False
+        elif (
+            set(item) != keys | {"observed"}
+            or not isinstance(item["observed"], str)
+            or not re.fullmatch(r"[a-f0-9]{64}", item["observed"])
+            or state != ("same" if item["observed"] == expected[name] else "different")
+        ):
+            return False
+    return (
+        not pending
+        and len({(x["width"], x["marker_column"]) for x in fields if "width" in x}) <= 1
+    )
+
+
 def list_path(action, path):
     if (
         action.get("kind") != "create"
@@ -88,7 +183,12 @@ def list_receipt_valid(row):
     if not list_candidate(row):
         return False
     rec = row.get("list_probe")
-    if not isinstance(rec, dict) or set(rec) != {
+    if not isinstance(rec, dict):
+        return False
+    expected = list_expected(row) if "check_fields" in rec else {}
+    if expected and rec["check_fields"] != expected:
+        return False
+    if set(rec) != ({"check_fields"} if expected else set()) | {
         "path",
         "actor",
         "slot",
@@ -134,7 +234,11 @@ def list_receipt_valid(row):
                 in ("navigation", "restricted", "unstable", "error", "timeout")
             )
         if not (
-            set(obs) == base | {"rows", "matches", "visible", "status"}
+            set(obs)
+            == base
+            | {"rows", "matches", "visible", "status"}
+            | ({"fields"} if expected else set())
+            and list_field_valid(obs, expected)
             and type(obs["status"]) is int
             and obs["status"] == 200
             and type(obs["rows"]) is int
@@ -171,7 +275,15 @@ def list_options(records, actor):
             continue
         slot = row["action"]["slot"]
         paths.add(path)
+        extra = {}
+        rec = row["list_probe"]
+        if rec.get("check_fields"):
+            extra["check_fields"] = dict(rec["check_fields"])
+            extra["writer_checks"] = [
+                {x["field"]: x["state"] for x in obs["fields"]} for obs in rec["reads"]
+            ]
         yield {
+            **extra,
             "kind": "open",
             "source": "created_list",
             "path": path,
@@ -191,7 +303,10 @@ def list_readable(action, after, status):
 
 
 def list_item_valid(action, actor, proof, marker, control=None):
-    if not isinstance(proof, dict) or set(proof) != {
+    expected = action.get("check_fields", {})
+    if not isinstance(proof, dict) or set(proof) != (
+        {"fields"} if expected else set()
+    ) | {
         "actor",
         "path",
         "slot",
@@ -223,6 +338,7 @@ def list_item_valid(action, actor, proof, marker, control=None):
         )
         and max(proof["matches"]) <= proof["rows"]
         and proof["outcome"] == list_outcome(proof)
+        and list_field_valid(proof, expected)
     )
 
 
@@ -266,15 +382,63 @@ def redirect(client, action, response):
         return
 
 
-ROW_COUNTS = """marks=>{
+ROW_COUNTS = r"""({marks,fields})=>{
  const show=e=> e.getClientRects().length && e.checkVisibility({visibilityProperty:true,opacityProperty:true})
     && !e.closest('nav,aside,header,footer,dialog,[hidden],[aria-hidden=true],[role=navigation],[role=alert],[role=status],[aria-live],[role=dialog],.toast,.alert,.flash,.messages');
  const rows=[...document.querySelectorAll('tbody tr,[role=row],main li,[role=main] li')].filter(show);
  const labels=rows.map(r=>[r,...r.querySelectorAll('td,th,a,[role=cell],[role=gridcell]')].filter(show).map(e=>e.innerText?.trim()));
  const body=document.body.innerText;
- return {rows:rows.length, matches:marks.map(m=>labels.filter(c=>c.includes(m)).length),
+ const result={rows:rows.length, matches:marks.map(m=>labels.filter(c=>c.includes(m)).length),
  visible:marks.map(m=>body.split(m).length-1), busy:[...document.querySelectorAll('[aria-busy=true],[role=progressbar]')].some(show)};
+ if (!fields.length) return result;
+ const [positive,control]=result.matches, [total,other]=result.visible;
+ const row=rows[labels.findIndex(c=>c.includes(marks[0]))];
+ const table=row?.closest('table');
+ const canon=s=>s.trim().toLowerCase().replace(/[-_]/g,' ').replace(/\s+/g,' ');
+ const grid=r=>[...r.cells].every(c=>c.rowSpan===1 && c.colSpan===1 &&
+       !c.hasAttribute('headers')&&!c.querySelector('table'));
+ result.fields=fields.map(field=>{
+   if (positive!==1||control!==0||total!==1||other!==0)return {field,state:'unresolved'};
+   if (!row||row.tagName!=='TR'||row.parentElement?.tagName!=='TBODY'||
+       !table||table.tHead?.rows.length!==1||!show(table.tHead.rows[0])||
+       !grid(table.tHead.rows[0])||!grid(row)||
+       [...row.parentElement.rows].some(r=>r!==row&&[...r.cells].some(c=>c.rowSpan!==1)))
+     return {field,state:'unaligned'};
+   const headers=[...table.tHead.rows[0].cells], cells=[...row.cells];
+   if(cells.length<2||cells.length!==headers.length||
+      headers.some(h=>h.tagName!=='TH'||(h.scope&&h.scope!=='col')))
+      return {field,state:'unaligned'};
+   const marked=cells.filter(c=>show(c)&&c.innerText.includes(marks[0]));
+   if (marked.length!==1||marked[0].querySelector('[role=alert],[role=status],[aria-live],.toast,.alert,.flash,.messages'))
+       return {field,state:'unaligned'};
+   const header=canon(field);
+   const matches=headers.filter(h=>show(h)&&canon(h.innerText)===header);
+   if (!matches.length) return {field,state:'missing'};
+   if (matches.length!==1 || fields.filter(k=>canon(k)===header).length!==1)return {field,state:'ambiguous'};
+   const i=headers.indexOf(matches[0]), cell=cells[i];
+   if(!show(cell)||cell.tagName!=='TD'||cell.querySelector('input,textarea,select,button,form,[role=alert],[role=status],[aria-live]')||
+        cell.innerText.includes(marks[0]))return {field,state:'unaligned'};
+   const data={field,header,column:i+1,marker_column:cells.indexOf(marked[0])+1,width:headers.length}, raw=cell.innerText.trim();
+   // No strings from unrelated columns or arbitrary page content leave the browser.
+   return /^(0|[1-9][0-9]{0,3})$/.test(raw)?{...data,raw}:{...data,state:'not_decimal'};
+ });
+ return result;
 }"""
+
+
+async def row_counts(page, marker, control, expected):
+    data = await page.evaluate(
+        ROW_COUNTS, {"marks": [marker, control], "fields": list(expected)}
+    )
+    for item in data.get("fields", []):
+        if "header" in item:
+            item["header"] = digest(item["header"])
+        if "raw" in item:
+            item["observed"] = digest(item.pop("raw"))
+            item["state"] = (
+                "same" if item["observed"] == expected[item["field"]] else "different"
+            )
+    return data
 
 
 async def read_item(client, page, action, actor, marker, control=None):
@@ -282,7 +446,7 @@ async def read_item(client, page, action, actor, marker, control=None):
     if marker == control:
         raise ValueError("对照与已有对象重合")
     blocked = len(client.blocks)
-    counts = await page.evaluate(ROW_COUNTS, [marker, control])
+    counts = await row_counts(page, marker, control, action.get("check_fields", {}))
     if (
         counts.pop("busy")
         or page.url != client.policy.validate(action["path"])
@@ -334,7 +498,10 @@ async def observe(explorer, row, control, base):
             or await page.locator("input[type=password]:visible").count()
         ):
             return dict(base, reason="restricted")
-        counts = await page.evaluate(ROW_COUNTS, [row["marker"], control])
+        fields = (
+            list_expected(row) if explorer.policy.get("row_fields_version") == 1 else {}
+        )
+        counts = await row_counts(page, row["marker"], control, fields)
         if counts.pop("busy") or page.url != url or client.inflight or client.blocks:
             return dict(base, reason="unstable")
         return dict(base, status=200, outcome=list_outcome(counts), **counts)
@@ -361,6 +528,10 @@ async def witness(explorer, row, page):
         "control": digest(control),
         "reads": [],
     }
+    if explorer.policy.get("row_fields_version") == 1 and (
+        fields := list_expected(row)
+    ):
+        rec["check_fields"] = fields
     for _ in range(2):
         explorer.lease()
         base = {

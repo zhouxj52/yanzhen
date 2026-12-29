@@ -1303,6 +1303,12 @@ function draftTraces(s) {
     if (formNote(r)) notes.push(formNote(r));
     if (done && r.after?.list_read) notes.push("另一身份复查 · "+(r.after.list_read.outcome==="seen"?"行内唯一匹配":"未确认记录"));
     if (done && r.list_probe) notes.push("列表复查 "+r.list_probe.reads.filter(o=>o.outcome==="seen").length+" / 2 次匹配");
+    if (done) {
+      const labels={same:"一致",different:"与提交值不同，待复核",missing:"未显示",ambiguous:"列名不唯一",unaligned:"列未对齐",not_decimal:"格式待复核",unresolved:"无法定位"};
+      const show=(who,rows)=>{for (const x of rows||[]) notes.push(who+" · "+x.field+" "+(labels[x.state]||"未核实"));};
+      (r.list_probe?.reads||[]).forEach((x,i)=>show("创建者第 "+(i+1)+" 次",x.fields));
+      show("另一身份",r.after?.list_read?.fields);
+    }
     if (done && r.location_reads) notes.push("对象复查 "+r.location_reads.filter(o=>o.outcome==="same").length+" / 2 次匹配");
     if (done && r.after?.sample) notes.push(sampleNote(r));
     if (done && read) notes.push(read.slot + " · 页面命中 " + read.matches + " 次");
