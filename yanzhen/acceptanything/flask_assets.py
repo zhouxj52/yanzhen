@@ -1,0 +1,757 @@
+"""Deliver declared Flask-WebpackExt assets independently of the native build.
+
+The Python and Node halves run in different offline workers. Only verified JSON
+moves between them. No application import, hook or package code runs on the host.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import re
+import subprocess
+import tarfile
+import tempfile
+from pathlib import Path
+
+import esprima
+
+from ..verifyagent.source_runner import docker, workspace
+from . import assets, build_cache
+from .build_progress import Watch
+from .formats import require
+from .npm_workspace import unique
+
+FILE = r"[a-zA-Z_][\w-]*(?:/[a-zA-Z_][\w-]*)*"
+JSON_FILE = r"[A-Za-z0-9_-]+\.json"
+BASE = Path("/tmp/project")
+
+
+def digest(blob):
+    return hashlib.sha256(blob).hexdigest()
+
+
+def inside(root, path):
+    return path.resolve().is_relative_to(
+        root.resolve()
+    ) and path.resolve() == root.resolve() / path.relative_to(root)
+
+
+def descendants(node):
+    if isinstance(node, dict):
+        yield node
+        for value in node.values():
+            yield from descendants(value)
+    elif isinstance(node, list):
+        for child in node:
+            yield from descendants(child)
+
+
+def properties(node):
+    return {
+        prop["key"].get("name", prop["key"].get("value")): prop["value"]
+        for prop in node.get("properties", [])
+        if prop["type"] == "Property" and not prop.get("computed")
+    }
+
+
+def chain(node):
+    parts = []
+    while node.get("type") == "MemberExpression" and not node.get("computed"):
+        parts.append(node["property"]["name"])
+        node = node["object"]
+    if node.get("type") == "Identifier":
+        return [node["name"], *reversed(parts)]
+    return []
+
+
+def javascript(root, config):
+    """Read the JSON configuration and the static manifest's output fields."""
+
+    def parse(path):
+        require(inside(root, path) and path.is_file(), "Webpack 配置不在快照中")
+        # Esprima's Python port predates import.meta. It isn't a path source.
+        return esprima.parseModule(
+            path.read_text().replace("import.meta.url", "__import_meta_url")
+        ).toDict()
+
+    entry = parse(config)
+    files = [config]
+    for imp in entry["body"]:
+        if imp["type"] == "ImportDeclaration":
+            src = imp["source"]["value"]
+            if re.fullmatch(r"\./" + FILE + r"\.[cm]?js", src):
+                files.append(root / src)
+    reads = []
+    for n in descendants(entry):
+        if (
+            n.get("type") == "CallExpression"
+            and chain(n["callee"]) in (["readFileSync"], ["fs", "readFileSync"])
+            and n["arguments"]
+        ):
+            name = n["arguments"][0].get("value")
+            if isinstance(name, str) and re.fullmatch(r"\./" + JSON_FILE, name):
+                reads.append(name[2:])
+    (config_name,) = reads
+    options = []
+    for file in files:
+        tree = entry if file == config else parse(file)
+        if not any(
+            n.get("source", {}).get("value") == "webpack-manifest-plugin"
+            for n in tree["body"]
+        ):
+            continue
+        paths = []
+        plugins = []
+        for node in descendants(tree):
+            if node.get("type") == "ObjectExpression" and (
+                output := properties(node).get("output")
+            ):
+                attrs = properties(output)
+                if "path" in attrs and "publicPath" in attrs:
+                    paths.append((chain(attrs["path"]), chain(attrs["publicPath"])))
+            if node.get("type") == "NewExpression" and chain(node["callee"]) == [
+                "WebpackManifestPlugin"
+            ]:
+                attrs = properties(node["arguments"][0])
+                plugins.append((attrs["fileName"]["value"], chain(attrs["publicPath"])))
+        ((dest, url),) = paths
+        ((name, public),) = plugins
+        require(
+            re.fullmatch(JSON_FILE, name)
+            and url == public
+            and len(dest) > 1
+            and dest[:-1] == url[:-1],
+            "Webpack 未声明一致的清单位置",
+        )
+        options.append(
+            {
+                "config": config_name,
+                "manifest": name,
+                "output": dest[1:],
+                "prefix": url[1:],
+            }
+        )
+    (result,) = options
+    return result, files
+
+
+def assignments(fn):
+    return {
+        node.targets[0].id: node.value
+        for node in fn.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+    }
+
+
+def called(tree, name):
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == name
+    ]
+
+
+def webpack_flags(args, variables, functions):
+    """Resolve only production builds. Never replay a shell, npx or arbitrary flags."""
+    command = [getattr(n, "value", None) for n in args[:2]]
+    if command == ["npx", "webpack"]:
+        tail = args[2:]
+    elif command and command[0] in ("webpack", "./node_modules/.bin/webpack"):
+        tail = args[1:]
+    else:
+        return
+    if len(tail) == 1 and isinstance(tail[0], ast.Starred):
+        item = variables.get(ast.unparse(tail[0].value))
+        if isinstance(item, ast.Call) and (fn := functions.get(ast.unparse(item.func))):
+            lists = [
+                n
+                for n in ast.walk(fn)
+                if isinstance(n, ast.List)
+                and any(getattr(arg, "value", None) == "--mode" for arg in n.elts)
+            ]
+            if len(lists) != 1:
+                return
+            item = lists[0]
+        if not isinstance(item, ast.List):
+            return
+        tail = item.elts
+    flags = []
+    for arg in tail:
+        if isinstance(arg, ast.IfExp) and {
+            getattr(opt, "value", None) for opt in (arg.body, arg.orelse)
+        } == {"production", "development"}:
+            flags.append("production")
+        elif isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            flags.append(arg.value)
+        else:
+            return
+    if "--mode" in flags:
+        pos = flags.index("--mode")
+        if flags[pos : pos + 2] != ["--mode", "production"]:
+            return
+        extra = flags[:pos] + flags[pos + 2 :]
+    elif "--mode=production" in flags:
+        extra = [a for a in flags if a != "--mode=production"]
+    else:
+        return
+    if len(set(flags)) == len(flags) and set(extra) <= {"--profile", "--progress"}:
+        return flags
+
+
+def emission(args, variables, data):
+    if (
+        len(args) < 4
+        or ast.unparse(args[0]) != "sys.executable"
+        or getattr(args[2], "value", None) != "--output"
+    ):
+        return
+    path = getattr(args[1], "value", None)
+    if not isinstance(path, str) or not re.fullmatch(FILE + r"\.py", path):
+        return
+    value = variables.get(ast.unparse(args[3]), args[3])
+    fields = []
+    while isinstance(value, ast.Subscript):
+        fields.insert(0, ast.literal_eval(value.slice))
+        value = value.value
+    if fields and isinstance(value, ast.Name) and value.id == data.id:
+        return path, fields
+
+
+def config_dump(fn, variables, config):
+    for stmt in fn.body:
+        if not isinstance(stmt, ast.With) or len(stmt.items) != 1:
+            continue
+        context = stmt.items[0]
+        op = context.context_expr
+        if (
+            not isinstance(op, ast.Call)
+            or ast.unparse(op.func) != "open"
+            or not op.args
+        ):
+            continue
+        path = variables.get(ast.unparse(op.args[0]), op.args[0])
+        if getattr(path, "value", None) != config or not isinstance(
+            context.optional_vars, ast.Name
+        ):
+            continue
+        for call in called(stmt, "json.dump"):
+            if (
+                len(call.args) == 2
+                and isinstance(call.args[0], ast.Name)
+                and ast.unparse(call.args[1]) == context.optional_vars.id
+            ):
+                yield call.args[0], call.lineno
+
+
+def pipeline(root, config_name):
+    """Bind a JSON producer, its URL export and the production webpack invocation."""
+    options = []
+    for file in root.rglob("*.py"):
+        if not inside(root, file) or not re.fullmatch(
+            FILE + r"\.py", file.relative_to(root).as_posix()
+        ):
+            continue
+        blob = file.read_bytes()
+        if config_name.encode() not in blob or b"webpack" not in blob:
+            continue
+        tree = ast.parse(blob)
+        functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        for fn in functions.values():
+            variables = assignments(fn)
+            calls = called(fn, "subprocess.check_call")
+            for data, start in config_dump(fn, variables, config_name):
+                constructor = variables.get(data.id)
+                if (
+                    not isinstance(constructor, ast.Call)
+                    or not isinstance(constructor.func, ast.Name)
+                    or constructor.keywords
+                ):
+                    continue
+                producer = functions.get(constructor.func.id)
+                if (
+                    not producer
+                    or len(producer.args.args) != len(producer.args.defaults)
+                    or producer.args.kwonlyargs
+                ):
+                    continue
+                if constructor.args and not (
+                    len(constructor.args) == len(producer.args.defaults) == 1
+                    and ast.literal_eval(producer.args.defaults[0]) == "/"
+                ):
+                    continue
+                exports = []
+                builds = []
+                for step in calls:
+                    if (
+                        not step.args
+                        or not isinstance(step.args[0], ast.List)
+                        or step.keywords
+                    ):
+                        continue
+                    args = step.args[0].elts
+                    if result := emission(args, variables, data):
+                        exports.append((step.lineno, *result))
+                    if flags := webpack_flags(args, variables, functions):
+                        builds.append((step.lineno, flags))
+                if (
+                    len(builds) == len(exports) == 1
+                    and start < exports[0][0] < builds[0][0]
+                ):
+                    _, path, fields = exports[0]
+                    options.append(
+                        {
+                            "generator": file.relative_to(root).as_posix(),
+                            "factory": producer.name,
+                            "emitter": path,
+                            "map_field": fields,
+                            "flags": builds[0][1],
+                        }
+                    )
+    (option,) = options
+    emitter = root / option["emitter"]
+    require(inside(root, emitter), "路由导出入口越界")
+    tree = ast.parse(emitter.read_bytes())
+    require(
+        any(
+            isinstance(n, ast.Attribute) and n.attr == "url_map" for n in ast.walk(tree)
+        ),
+        "缺少路由来源",
+    )
+    # A Git-less snapshot may use only a flag explicitly guarding Git reads.
+    switches = []
+    for stmt in ast.walk(tree):
+        if not isinstance(stmt, ast.If) or stmt.orelse:
+            continue
+        m = re.fullmatch(
+            r"not os\.environ\.get\('([A-Z_]*NO_GIT)'\)", ast.unparse(stmt.test)
+        )
+        if m and any(
+            isinstance(n, ast.List)
+            and n.elts
+            and getattr(n.elts[0], "value", None) == "git"
+            for n in ast.walk(stmt)
+        ):
+            switches.append(m[1])
+    require(len(switches) <= 1, "无法唯一确定无 Git 模式")
+    option["switches"] = switches
+    return option, tree
+
+
+def endpoint(root, tree, manifest):
+    """The URL exporter must import the factory declaring this Flask static root."""
+    options = []
+    for imp in ast.walk(tree):
+        if not isinstance(imp, ast.ImportFrom) or imp.level or not imp.module:
+            continue
+        file = root.joinpath(*imp.module.split(".")).with_suffix(".py")
+        if (
+            not inside(root, file)
+            or not file.is_file()
+            or b"WEBPACKEXT_MANIFEST_PATH" not in file.read_bytes()
+        ):
+            continue
+        app = ast.parse(file.read_bytes())
+        settings = [
+            n.value
+            for n in ast.walk(app)
+            if isinstance(n, ast.Assign)
+            and len(n.targets) == 1
+            and isinstance(n.targets[0], ast.Subscript)
+            and isinstance(n.targets[0].value, ast.Attribute)
+            and n.targets[0].value.attr == "config"
+            and getattr(n.targets[0].slice, "value", None) == "WEBPACKEXT_MANIFEST_PATH"
+        ]
+        (path,) = settings
+        if isinstance(path, ast.Call) and ast.unparse(path.func) in (
+            "os.path.join",
+            "path.join",
+        ):
+            value = "/".join(ast.literal_eval(arg) for arg in path.args)
+        else:
+            value = ast.literal_eval(path)
+        require(
+            re.fullmatch(FILE + "/" + re.escape(manifest), value),
+            "Flask 清单路径未绑定",
+        )
+        for alias in imp.names:
+            if not called(tree, alias.asname or alias.name):
+                continue
+            for fn in app.body:
+                if not isinstance(fn, ast.FunctionDef) or fn.name != alias.name:
+                    continue
+                for node in ast.walk(fn):
+                    if (
+                        not isinstance(node, ast.Call)
+                        or not ast.unparse(node.func).endswith("Flask")
+                        or not node.args
+                    ):
+                        continue
+                    module = ast.literal_eval(node.args[0])
+                    (static,) = [
+                        ast.literal_eval(arg.value)
+                        for arg in node.keywords
+                        if arg.arg == "static_folder"
+                    ]
+                    require(
+                        re.fullmatch(r"\w+(?:\.\w+)*", module)
+                        and re.fullmatch(FILE, static),
+                        "静态目录未绑定",
+                    )
+                    dest = (
+                        root.joinpath(*module.split(".")) / static / Path(value).parent
+                    )
+                    require(
+                        inside(root, dest)
+                        and dest.parent.is_dir()
+                        and not dest.exists()
+                        and not dest.is_symlink(),
+                        "静态目标不可写入或已有内容",
+                    )
+                    options.append((file, dest.relative_to(root).as_posix()))
+    (item,) = options
+    return item
+
+
+def declared(root):
+    (config,) = [
+        p for p in root.glob("webpack.config.*") if p.suffix in (".js", ".cjs", ".mjs")
+    ]
+    package, lock = root / "package.json", root / "package-lock.json"
+    require(
+        all(inside(root, f) and f.is_file() for f in (package, lock)),
+        "npm 根包无法绑定",
+    )
+    table = json.loads(lock.read_bytes(), object_pairs_hook=unique)["packages"]
+    require(
+        all(
+            "node_modules/" + k in table
+            for k in ("webpack", "webpack-cli", "webpack-manifest-plugin")
+        ),
+        "Webpack 工具链未锁定",
+    )
+    schema, files = javascript(root, config)
+    build, tree = pipeline(root, schema["config"])
+    app, output = endpoint(root, tree, schema["manifest"])
+    sources = [
+        package,
+        lock,
+        *files,
+        root / build["generator"],
+        root / build["emitter"],
+        app,
+    ]
+    return dict(
+        protocol="flask-webpack/v1",
+        **schema,
+        **build,
+        destination=output,
+        sources={
+            f.relative_to(root).as_posix(): digest(f.read_bytes()) for f in sources
+        },
+    )
+
+
+def lookup(data, fields):
+    for field in fields:
+        require(
+            isinstance(field, str) and isinstance(data, dict) and field in data,
+            "缺少声明的构建字段",
+        )
+        data = data[field]
+    return data
+
+
+def inputs(root, schema, data):
+    require(
+        lookup(data, schema["output"]) == str(BASE / schema["destination"]),
+        "构建输出与 Flask 静态目录不匹配",
+    )
+    prefix = lookup(data, schema["prefix"])
+    require(
+        isinstance(prefix, str) and re.fullmatch(r"/(?:[\w-]+/)+", prefix),
+        "构建前缀不是本地静态目录",
+    )
+    output = Path(lookup(data, schema["map_field"]))
+    require(
+        output.parent == BASE
+        and re.fullmatch(JSON_FILE, output.name)
+        and output.name != schema["config"],
+        "路由文件路径不明确",
+    )
+    for path in (output.name, schema["config"]):
+        require(
+            not (root / path).exists() and not (root / path).is_symlink(),
+            "生成的输入将覆盖源码",
+        )
+    return prefix, output.name
+
+
+# Runs only inside separate read-only, nonnetworked throw-away containers.
+GENERATE = """
+import json, pathlib, runpy, sys
+data=runpy.run_path(sys.argv[1])[sys.argv[2]]()
+with pathlib.Path(sys.argv[3]).open('x') as f:
+    json.dump(data, f, allow_nan=False)
+"""
+READ = """
+import os,sys,pathlib
+f=pathlib.Path(sys.argv[1])
+if not f.is_file() or f.is_symlink() or f.resolve().parent!=pathlib.Path('/tmp/project'):
+    sys.exit(1)
+sys.stdout.buffer.write(f.read_bytes())
+"""
+
+
+def run_step(row, phase, args, *command, watch=None):
+    from .runtime import diagnostic
+
+    row["phase"] = phase
+    proc = docker(
+        *args,
+        "sh",
+        "-c",
+        '"$@" 2>&1',
+        "invoke",
+        *command,
+        capture=True,
+        check=False,
+        timeout=600 if watch else 180,
+        **({"progress": watch} if watch else {}),
+    )
+    entry = {
+        "phase": phase,
+        "exit_code": proc.returncode,
+        "output_sha256": (watch.output_sha256 if watch else None)
+        or digest(proc.stdout),
+    }
+    row["steps"].append(entry)
+    if watch:
+        entry["build_progress"] = watch.receipt()
+    if proc.returncode:
+        match = re.search(
+            rb"ModuleNotFoundError: No module named '([A-Za-z0-9_.]+)'", proc.stdout
+        )
+        entry["reason"] = (
+            "缺少 Python 模块 " + match[1].decode()
+            if match
+            else diagnostic(proc.stdout)
+        )
+        raise ValueError("Flask 静态资源构建未完成")
+
+
+def generated(handle, name):
+    blob = docker(
+        "exec",
+        "-w",
+        str(BASE),
+        handle,
+        "python",
+        "-I",
+        "-S",
+        "-c",
+        READ,
+        name,
+        capture=True,
+        timeout=60,
+    ).stdout
+    return blob, json.loads(blob, object_pairs_hook=unique)
+
+
+def prepare_json(root, schema, row):
+    with workspace(root, row["python"], compile_tools=True, long_tests=True) as handle:
+        flags = [
+            "-e",
+            "PYTHONPATH=/tmp/project:/tmp/project/src",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
+        ]
+        for key in schema["switches"]:
+            flags += ["-e", key + "=1"]
+        args = ("exec", *flags, "-w", str(BASE), handle)
+        config = schema["config"]
+        run_step(
+            row,
+            "config",
+            args,
+            "python",
+            "-P",
+            "-c",
+            GENERATE,
+            schema["generator"],
+            schema["factory"],
+            config,
+        )
+        raw, data = generated(handle, config)
+        prefix, source = inputs(root, schema, data)
+        run_step(
+            row,
+            "routes",
+            args,
+            "python",
+            "-P",
+            schema["emitter"],
+            "--output",
+            str(BASE / source),
+        )
+        blob, export = generated(handle, source)
+        require(
+            isinstance(export, dict)
+            and isinstance(export.get("rules"), (list, dict))
+            and export["rules"],
+            "没有导出实际路由",
+        )
+        row.update(
+            prefix=prefix,
+            inputs={source: digest(blob), config: digest(raw)},
+            rule_groups=len(export["rules"]),
+        )
+        return {config: raw, source: blob}
+
+
+def compile_assets(root, schema, files, row):
+    with workspace(
+        root,
+        row["node"],
+        compile_tools=True,
+        node_compile=True,
+        large_build=True,
+        watch_build=True,
+        long_tests=True,
+    ) as handle:
+        args = ("exec", "-w", str(BASE), handle)
+        row["phase"] = "dependencies"
+        assets.mount_modules(root, ".", args)
+        with tempfile.TemporaryDirectory() as folder:
+            for name, blob in files.items():
+                path = Path(folder) / name
+                path.write_bytes(blob)
+                path.chmod(0o644)
+                docker("cp", str(path), handle + ":" + str(BASE / name), timeout=60)
+        row["worker_budget"] = build_cache.worker_budget()
+        argv = ("exec", *build_cache.build_env(None, large=True), *args[1:])
+        run_step(
+            row,
+            "webpack",
+            argv,
+            "./node_modules/.bin/webpack",
+            *schema["flags"],
+            watch=Watch(handle, str(BASE)),
+        )
+        row["phase"] = "export"
+        return docker(
+            "exec",
+            handle,
+            "tar",
+            "-cf",
+            "-",
+            "-C",
+            str(BASE / schema["destination"]),
+            ".",
+            capture=True,
+            timeout=180,
+        ).stdout
+
+
+def mount(root, output, schema, row, raw):
+    require(
+        not output.exists() and not output.is_symlink() and "," not in str(output),
+        "交付目录已存在或无效",
+    )
+    target = root / schema["destination"]
+    require(
+        inside(root, target) and not target.exists() and not target.is_symlink(),
+        "静态文件与源码冲突",
+    )
+    with tempfile.TemporaryDirectory(dir=output.parent) as folder:
+        stage = Path(folder)
+        dest = stage / schema["destination"]
+        files = assets.unpack(raw, dest, require_index=False)
+        doc = json.loads(
+            (dest / schema["manifest"]).read_bytes(), object_pairs_hook=unique
+        )
+        require(isinstance(doc, dict) and doc, "Webpack 清单为空")
+        known = {item["path"] for item in files if item["size"]}
+        linked = set()
+        for url in doc.values():
+            require(
+                isinstance(url, str) and url.startswith(row["prefix"]),
+                "清单引用了其他来源的静态资源",
+            )
+            name = url[len(row["prefix"]) :]
+            require(name in known, "清单引用了未交付的静态资源")
+            linked.add(name)
+        require(
+            any(n.endswith((".js", ".mjs", ".css")) for n in linked),
+            "清单未绑定脚本或样式",
+        )
+        for item in files:
+            item["path"] = schema["destination"] + "/" + item["path"]
+        stage.chmod(0o755)
+        stage.rename(output)
+    row.update(files=files, references=len(linked), status="ready", phase="delivered")
+    return [
+        "--mount",
+        f"type=bind,source={output.resolve()},target=/run/yz-static,readonly",
+    ]
+
+
+ERRORS = (
+    ValueError,
+    TypeError,
+    KeyError,
+    SyntaxError,
+    IndexError,
+    AttributeError,
+    RecursionError,
+    RuntimeError,
+    OSError,
+    subprocess.TimeoutExpired,
+    tarfile.TarError,
+    esprima.Error,
+)
+
+
+def prepare(sb):
+    """A static asset failure never blocks app startup or native tests."""
+    root = sb.root
+    try:
+        schema = declared(root)
+    except ERRORS:
+        return []
+    row = sb.info["flask_assets"] = {
+        "status": "blocked",
+        "phase": "bindings",
+        "steps": [],
+        "declaration": schema,
+    }
+    try:
+        base = Path(sb.temp.name).resolve()
+        require(root.resolve() == base / "source", "构建仅允许在临时验收空间执行")
+        node = sb.node_images.get(".")
+        py = sb.flask_image
+        require(
+            all(
+                isinstance(i, str) and re.fullmatch("sha256:[0-9a-f]{64}", i)
+                for i in (node, py)
+            ),
+            "缺少已验证的 Python 或 npm 镜像",
+        )
+        row.update(node=node, python=py)
+        generated_inputs = prepare_json(root, schema, row)
+        raw = compile_assets(root, schema, generated_inputs, row)
+        row["phase"] = "manifest"
+        require(schema == declared(root), "生成期间构建声明已变化")
+        return mount(root, base / "flask-static", schema, row, raw)
+    except ERRORS as exc:
+        row["reason"] = (
+            str(exc)
+            if type(exc) is ValueError
+            and re.fullmatch(r"[\u4e00-\u9fff A-Za-z_-]+", str(exc))
+            else type(exc).__name__
+        )
+        sb.issues.append("Flask 静态资源未交付 " + row["phase"])
+        return []

@@ -1,0 +1,283 @@
+"""Synthetic Flask build declarations, offline worker protocol and transfer failures."""
+
+from __future__ import annotations
+
+import io
+import json
+import tarfile
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from yanzhen.acceptanything import flask_assets as fa
+
+IMAGE = "sha256:" + "c" * 64
+PYTHON = "sha256:" + "b" * 64
+JS = """
+import {readFileSync} from 'fs';
+import {WebpackManifestPlugin} from 'webpack-manifest-plugin';
+const cfg = JSON.parse(readFileSync('./project-inputs.json'));
+export default {
+    output: { path:cfg.locations.directory, publicPath:cfg.locations.url },
+    plugins: [new WebpackManifestPlugin({fileName:'web.json',publicPath:cfg.locations.url})],
+};
+"""
+PY = """
+import subprocess,sys,json
+def get_settings(base='/'):
+    raise AssertionError('Never run on the host')
+def generate():
+    filename = 'project-inputs.json'
+    inputs = get_settings()
+    with open(filename,'w') as stream:
+        json.dump(inputs,stream)
+    target = inputs['links']
+    subprocess.check_call([sys.executable, 'tools/export.py', '--output', target])
+    subprocess.check_call(['./node_modules/.bin/webpack','--mode','production'])
+"""
+EXPORT = """
+import os
+from sample.site import factory
+if not os.environ.get('TOOL_NO_GIT'):
+    subprocess.check_call(['git','status'])
+def export():
+    return factory().url_map
+"""
+FLASK = """
+from flask import Flask
+
+def factory():
+    app = Flask('sample', static_folder='files')
+    app.config['WEBPACKEXT_MANIFEST_PATH']='assets/web.json'
+    return app
+"""
+DATA = {
+    "locations": {"directory": "/tmp/project/sample/files/assets", "url": "/compiled/"},
+    "links": "/tmp/project/routes.json",
+}
+DEST = "sample/files/assets"
+
+
+def sample(base):
+    root = base / "source"
+    (root / "sample/files").mkdir(parents=True)
+    (root / "tools").mkdir()
+    (root / "tools/compile.py").write_text(PY)
+    (root / "tools/export.py").write_text(EXPORT)
+    (root / "sample/site.py").write_text(FLASK)
+    (root / "webpack.config.mjs").write_text(JS)
+    (root / "package.json").write_text("{}")
+    packages = {
+        "node_modules/" + name: {}
+        for name in ("webpack", "webpack-cli", "webpack-manifest-plugin")
+    }
+    (root / "package-lock.json").write_text(json.dumps({"packages": packages}))
+    return SimpleNamespace(
+        root=root,
+        temp=SimpleNamespace(name=str(base)),
+        node_images={".": IMAGE},
+        flask_image=PYTHON,
+        info={},
+        issues=[],
+    )
+
+
+def test_static_binding_uses_real_declarations(tmp_path):
+    sb = sample(tmp_path)
+    selection = fa.declared(sb.root)
+    assert selection["output"] == ["locations", "directory"]
+    assert selection["map_field"] == ["links"]
+    assert selection["flags"] == ["--mode", "production"]
+    assert selection["destination"] == DEST
+    assert selection["switches"] == ["TOOL_NO_GIT"]
+    assert fa.inputs(sb.root, selection, DATA) == ("/compiled/", "routes.json")
+    assert selection["sources"]["tools/compile.py"] == fa.digest(PY.encode())
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "link",
+        "ambiguous",
+        "other",
+        "broken",
+        "command",
+        "watch",
+        "map",
+        "input",
+        "duplicate",
+        "existing",
+        "unbound",
+        "missing",
+    ],
+)
+def test_no_guess_when_sources_are_unbound(tmp_path, issue):
+    sb = sample(tmp_path)
+    root = sb.root
+    if issue == "link":
+        (root / "sample/files").rename(tmp_path / "other")
+        (root / "sample/files").symlink_to(tmp_path / "other", target_is_directory=True)
+    elif issue == "ambiguous":
+        (root / "webpack.config.js").write_text(JS)
+    elif issue == "other":
+        (root / "sample/site.py").write_text(
+            FLASK.replace("web.json", "different.json")
+        )
+    elif issue == "broken":
+        (root / "tools/export.py").write_text("this is not python!")
+    elif issue == "command":
+        (root / "tools/compile.py").write_text(PY.replace("'--mode'", "'--env'"))
+    elif issue == "watch":
+        (root / "tools/compile.py").write_text(
+            PY.replace("'production'", "'production','--watch'")
+        )
+    elif issue == "map":
+        (root / "tools/export.py").write_text(EXPORT.replace(".url_map", ".other"))
+    elif issue == "input":
+        (root / "tools/compile.py").write_text(
+            PY.replace("open(filename,", "open('other.json',")
+        )
+    elif issue == "duplicate":
+        (root / "tools/duplicate.py").write_text(PY)
+    elif issue == "existing":
+        (root / DEST).mkdir()
+    elif issue == "unbound":
+        (root / "tools/compile.py").write_text(
+            PY.replace("tools/export.py", "../tools/export.py")
+        )
+    elif issue == "missing":
+        (root / "package-lock.json").unlink()
+    assert fa.prepare(sb) == []
+    assert not sb.info and not sb.issues
+
+
+@pytest.mark.parametrize("fault", ["url", "map", "existing", "other"])
+def test_pregenerated_inputs_do_not_overwrite(tmp_path, fault):
+    sb = sample(tmp_path)
+    data = json.loads(json.dumps(DATA))
+    if fault == "url":
+        data["locations"]["url"] = "https://example.org/"
+    if fault == "map":
+        data["links"] = "/tmp/project/../routes.json"
+    if fault == "existing":
+        (sb.root / "project-inputs.json").write_text("{}")
+    if fault == "other":
+        data["locations"]["directory"] = "/tmp/project/other"
+    with pytest.raises(ValueError):
+        fa.inputs(sb.root, fa.declared(sb.root), data)
+
+
+def compiled(*, reference="/compiled/bundle.js", extra=None):
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w:") as archive:
+        for name, data in (
+            ("bundle.js", b"pass"),
+            ("web.json", json.dumps({"main": reference}).encode()),
+        ):
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+        if extra:
+            entry = tarfile.TarInfo(extra)
+            entry.type = tarfile.SYMTYPE
+            entry.linkname = "bundle.js"
+            archive.addfile(entry)
+    return stream.getvalue()
+
+
+@pytest.mark.parametrize(
+    "fault", ["external", "traversal", "missing", "extra", "conflict"]
+)
+def test_transfer_rejects_unverified_manifest_atomically(tmp_path, fault):
+    sb = sample(tmp_path)
+    doc = fa.declared(sb.root)
+    raw = compiled()
+    if fault == "external":
+        raw = compiled(reference="https://example.org/file.js")
+    if fault == "traversal":
+        raw = compiled(reference="/compiled/../bundle.js")
+    if fault == "missing":
+        raw = compiled(reference="/compiled/missing.css")
+    if fault == "extra":
+        raw = compiled(extra="link.js")
+    if fault == "conflict":
+        (sb.root / DEST).mkdir()
+    with pytest.raises(ValueError):
+        fa.mount(sb.root, tmp_path / "out", doc, {"prefix": "/compiled/"}, raw)
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    "fault", ["", "export", "webpack", "rules", "python", "manifest"]
+)
+def test_prepare_isolated_workers_and_preserve_failure(tmp_path, monkeypatch, fault):
+    sb = sample(tmp_path)
+    if fault == "python":
+        sb.flask_image = None
+    workers = []
+
+    @contextmanager
+    def worker(root, image, **kw):
+        assert root == sb.root
+        assert "private_network" not in kw and "loopback" not in kw
+        workers.append(image)
+        yield "stage-" + str(len(workers))
+
+    def run(*args, **opts):
+        if args[0] == "cp":
+            assert Path(args[1]).name in ("routes.json", "project-inputs.json")
+            assert args[2].startswith("stage-2:/tmp/project/")
+            return SimpleNamespace(returncode=0)
+        assert args[0] == "exec"
+        result = b""
+        code = 0
+        if "stage-1" in args:
+            if "-I" in args:
+                data = (
+                    DATA
+                    if args[-1] == "project-inputs.json"
+                    else {"rules": [] if fault == "rules" else ["/u"]}
+                )
+                result = json.dumps(data).encode()
+            else:
+                assert "TOOL_NO_GIT=1" in args
+                if "tools/export.py" in args and fault == "export":
+                    code = 1
+                    result = b"ModuleNotFoundError: No module named 'serializer'\nprivate token"
+        elif "tar" in args:
+            result = (
+                compiled(reference="/compiled/missing.js")
+                if fault == "manifest"
+                else compiled()
+            )
+        else:
+            assert "./node_modules/.bin/webpack" in args
+            assert "production" in args and "npx" not in args
+            assert "progress" in opts
+            code = int(fault == "webpack")
+        return SimpleNamespace(stdout=result, returncode=code)
+
+    monkeypatch.setattr(fa, "workspace", worker)
+    monkeypatch.setattr(fa, "docker", run)
+    monkeypatch.setattr(fa.assets, "mount_modules", lambda *_: None)
+    args = fa.prepare(sb)
+    row = sb.info["flask_assets"]
+    assert not (sb.root / DEST).exists()
+    assert "private token" not in json.dumps(row)
+    if fault:
+        assert not args and row["status"] == "blocked" and sb.issues
+        assert not (tmp_path / "flask-static").exists()
+        if fault == "export":
+            assert row["steps"][-1]["reason"] == "缺少 Python 模块 serializer"
+        if fault in {"export", "rules"}:
+            assert workers == [PYTHON]
+    else:
+        assert workers == [PYTHON, IMAGE]
+        assert args == [
+            "--mount",
+            f"type=bind,source={tmp_path.resolve()}/flask-static,target=/run/yz-static,readonly",
+        ]
+        assert row["status"] == "ready" and row["references"] == 1
+        assert (tmp_path / "flask-static" / DEST / "bundle.js").read_bytes() == b"pass"
