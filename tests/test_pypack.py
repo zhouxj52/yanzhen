@@ -751,3 +751,26 @@ def test_conditional_async_provider_uses_installed_metadata(sample, monkeypatch)
     for metadata in [{}, {"pytest-asyncio": ["pytest_asyncio.plugin"]}]:
         args = package.bind_plugins(request, opts, json.dumps([metadata, local]))
         assert args.count("pytest_asyncio.plugin") == int(bool(metadata))
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "from flask import Flask\nFlask = service\napp = Flask(__name__)",
+        "from flask import Flask\ndef Flask(name): pass\napp = Flask(__name__)",
+        "from flask import Flask\ndef create_app(Flask=None): return Flask(__name__)",
+        "from flask import Flask\ndef create_app():\n Flask = service\n return Flask(__name__)",
+        "from other import Flask\nfrom flask import Flask\napp=Flask(__name__)",
+        "from flask import Flask\ndef create_app():\n from other import Flask\n return Flask(__name__)",
+    ],
+)
+def test_do_not_assume_shadowed_flask_constructor(tmp_path, code):
+    write(tmp_path, "store.py", code)
+    assert flask_entry(tmp_path) is None
+
+
+def test_declared_flask_factory_cannot_be_substituted_by_parameter(sample):
+    write(sample, "engine/web/main.py", APP.replace("debug=False", "Workshop=None"))
+    diagnostics = []
+    assert flask_entry(sample, diagnostics) is None
+    assert "无参" in diagnostics[0]

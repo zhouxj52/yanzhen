@@ -30,13 +30,18 @@ def _ref(expr):
     return ""
 
 
-def _imports(body, package):
+def _imports(body, package, *, enclosing=None, arguments=None):
+    """An imported alias is evidence only while its binding is unambiguous."""
     result = {}
+
+    def record(name, target):
+        result[name] = target if result.get(name, target) == target else None
+
     for node in body:
         if isinstance(node, ast.Import):
             for item in node.names:
                 key = item.asname or item.name.split(".")[0]
-                result[key] = item.name if item.asname else key
+                record(key, item.name if item.asname else key)
         elif isinstance(node, ast.ImportFrom):
             prefix = node.module or ""
             if node.level:
@@ -47,7 +52,29 @@ def _imports(body, package):
                     parts[: len(parts) - node.level + 1] + ([prefix] if prefix else [])
                 )
             for item in node.names:
-                result[item.asname or item.name] = prefix + "." + item.name
+                record(item.asname or item.name, prefix + "." + item.name)
+    result = {**(enclosing or {}), **result}
+    # Avoid following a stale import after a direct assignment or local
+    # replacement. A function argument shadows even a same-named local class.
+    for node in body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names = [node.name]
+        else:
+            targets = node.targets if isinstance(node, ast.Assign) else [_assign(node)]
+            names = [target.id for target in targets if isinstance(target, ast.Name)]
+        for name in names:
+            if name in result or arguments is not None:
+                result[name] = None
+    if arguments is not None:
+        for arg in (
+            *arguments.posonlyargs,
+            *arguments.args,
+            *arguments.kwonlyargs,
+            arguments.vararg,
+            arguments.kwarg,
+        ):
+            if arg:
+                result[arg.arg] = None
     return result
 
 
@@ -56,7 +83,8 @@ def _bind(expr, module, imports):
     if not ref:
         return ""
     name, dot, attr = ref.partition(".")
-    return imports.get(name, module + "." + name) + dot + attr
+    target = imports.get(name, module + "." + name)
+    return target + dot + attr if target else ""
 
 
 def _no_args(fn):
@@ -141,7 +169,7 @@ class FlaskTree:
         module, fn, imports, package = self.lookup(ref)
         if not _no_args(fn) or not fn.body or not isinstance(fn.body[-1], ast.Return):
             return None
-        imports = {**imports, **_imports(fn.body, package)}
+        imports = _imports(fn.body, package, enclosing=imports, arguments=fn.args)
         result = fn.body[-1].value
         if isinstance(result, ast.Name):
             values = [s.value for s in fn.body if _ref(_assign(s)) == result.id]
