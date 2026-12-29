@@ -7741,6 +7741,96 @@ def verify_embedded(env,report,source):
                         (Path(source)/row["source"]).read_text()),"缺少嵌入资源声明")
 
 
+def verify_go_vite(p, root=None):
+    """Check service-only bundle handoff. A prepared bundle is not a passing test."""
+    env = (p.get("automation") or {}).get("environment") or {}
+    project = p.get("project") or {}
+    prepared = {}
+    for row in env.get("static_builds", []):
+        if "go_vite" not in row:
+            continue
+        spec = row["go_vite"]
+        runner, work = spec["runner"], spec["workdir"]
+        tag, source, out = spec["tag"], spec["source"], spec["output"]
+        assets, patterns = spec["assets"], spec["patterns"]
+        files, inputs = spec["sources"], spec["inputs"]
+        commands = {
+            "package-lock.json": ["npm", "--offline", "--no-audit", "run", "build"],
+            "pnpm-lock.yaml": ["pnpm", "--config.verify-deps-before-run=false", "run", "build"],
+            "yarn.lock": ["yarn", "--offline", "--non-interactive", "run", "build"],
+        }
+        locks = [key for key in commands if str(Path(work)/key) in files]
+        check(spec["protocol"] == "go-vite/v1" and runner.startswith("npm-build")
+              and project["workdirs"][runner] == work == row["workdir"]
+              and project["runners"][runner] == row["image"] and row["image"]
+              and len(locks)==1 and row["command"] == commands[locks[0]]
+              and spec["config"] in files and str(Path(work)/"package.json") in files
+              and row["output"] == out == str(Path(source).parent)
+              and source.endswith(".go") and not source.endswith("_test.go") and source in files
+              and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", tag)
+              and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", assets)
+              and re.fullmatch(r"\./[\w./-]+", spec["entry"]) and ".." not in Path(spec["entry"]).parts
+              and Path(out).is_relative_to(spec["module"])
+              and inputs and inputs == sorted(set(inputs))
+              and all(str(Path(spec["root"])/item) in files and not Path(item).is_absolute() for item in inputs)
+              and ".vite/manifest.json" in patterns and all(name==".vite/manifest.json"
+                   or re.fullmatch(re.escape(assets)+r"/\*(?:\.[\w]+)?", name) for name in patterns),
+              "Go 服务嵌入来源、入口或前端构建与声明不符")
+        verify_attested_paths(files, root)
+        definitions = [file for file in files if Path(file).parent == Path(spec["module"])
+                       and Path(file).name in ("Makefile", "Dockerfile", "Containerfile")]
+        check(len(definitions)==1, "Go 构建声明缺失或存在歧义")
+        if root is not None:
+            raw = (Path(root)/source).read_text(errors="replace")
+            expected = sorted({part for line in re.findall(r"(?m)^//go:embed[ \t]+([^\n]+)", raw)
+                               for part in line.split()})
+            recipe = (Path(root)/definitions[0]).read_text(errors="replace").replace("\\\n", " ")
+            check(expected==patterns and re.search(r"(?m)^//go:build[ \t]+"+tag+r"[ \t]*$",raw)
+                  and re.search(r"(?m)^(?:\t+@?|[ \t]*(?i:RUN)[ \t]+)(?:CGO_ENABLED=[01][ \t]+)?go[ \t]+build\b"
+                                r"[^\n]*[ \t]-tags(?:=|[ \t]+)['\"]?"+tag+r"['\"]?(?=[ \t])",recipe),
+                  "Go 编译标签、嵌入模式与源码不符")
+        if row.get("state") == "blocked":
+            check(not row.get("files") and not row.get("entries"), "构建未交付却存在产物")
+            continue
+        paths = {f["path"]:f for f in row["files"]}
+        entries = row["entries"]
+        shims = {x["file"] for x in entries.values() if x["css"] and x["file"].endswith((".js",".mjs"))}
+        check(row["state"] == "ready" and row["phase"] == "delivered"
+              and type(row["exit_code"]) is int and row["exit_code"] == 0
+              and re.fullmatch("[a-f0-9]{64}",row["output_sha256"])
+              and all(type(r["exit_code"]) is int and r["exit_code"]==0 for r in row["preparation"])
+              and len(paths)==len(row["files"]) and ".vite/manifest.json" in paths
+              and all(re.fullmatch("[a-f0-9]{64}", item["sha256"]) and type(item["size"]) is int
+                      and (item["size"]>0 or item["size"]==0 and name in shims)
+                      and (name==".vite/manifest.json" or
+                      re.fullmatch(re.escape(assets)+r"/[a-zA-Z0-9_][a-zA-Z0-9_.-]*", name))
+                      and any(Path(name).match(pattern) for pattern in patterns) for name,item in paths.items())
+              and all(any(Path(name).match(pattern) for name in paths) for pattern in patterns)
+              and sorted(entries)==inputs
+              and all(v["file"] in paths and v["file"].endswith((".js",".mjs",".css"))
+                      and isinstance(v["css"],list) and all(c in paths and c.endswith(".css") and paths[c]["size"]>0
+                      for c in v["css"]) for v in entries.values()),
+              "Go 前端交付不完整或没有成功的构建回执")
+        check(digest(row) not in prepared,"Go 前端回执重复")
+        listing = "".join(name+"\n" for name in sorted(paths))
+        prepared[digest(row)] = dict(spec,expected=sha(listing.encode()))
+    for service in env.get("services", []):
+        if "go_vite" not in service:
+            check(not (env.get("ready") and service.get("image")==project.get("runners",{}).get("go-test")
+                      and any(service.get("entry")=="go build "+spec["entry"]
+                              and project.get("workdirs",{}).get("go-test")==spec["module"]
+                              for spec in prepared.values())),
+                  "Go 服务缺少已交付前端的引用")
+            continue
+        ref = service["go_vite"]
+        spec = prepared.get(ref["build"])
+        check(spec and ref["tag"]==spec["tag"] and service["source_readonly"] is True
+              and project["workdirs"]["go-test"]==spec["module"]
+              and ref["output"]==spec["output"] and ref["expected_embed_sha256"]==spec["expected"]
+              and service["entry"]=="go build "+spec["entry"] and service["stages"]==["compile","serve"],
+              "Go 服务引用了其他入口或未经核实的前端构建")
+
+
 def verify_gateway_origin(p, root=None):
     env = (p.get("automation") or {}).get("environment") or {}
     chosen = []
@@ -7804,6 +7894,7 @@ def verify_time_install(p,root=None):
     project=p.get("project") or {}
     verify_materials(environment,project,root)
     verify_gateway_origin(p,root)
+    verify_go_vite(p,root)
     for dep in environment.get("dependencies",[]):
         if dep.get("source")!="npm-at-commit":
             continue
@@ -9748,6 +9839,13 @@ def verify_recovery_trial(env, row, action):
               and listener["declared_port"]==action["port"]==app["port"] and app["port"] in details["ports"]
               and {"wildcard","specific"}.intersection(listener["scope"]), "应用监听与网关证据不符")
         if details["tools"]:
+            if app["image"] == action["base"]:
+                check(details["cgo"] is False and set(details["tools"]) <= {"git","bash","tzdata"}
+                      and any(r.get("reuse")=="terminal" and r.get("image")==app["image"]
+                              and any(layer.get("stack")=="terminal" and layer.get("files")==["Dockerfile.go-tools"]
+                                      and layer.get("image")==app["image"] and layer.get("source") in ("built","cached")
+                                      and layer["manifest"]==r["terminal_manifest"] for layer in deps[:start])
+                              for r in deps[start:end]), "复用的终端工具与本轮镜像不符")
             check(any(r.get("source")=="service_toolchain" and r["base"]==action["base"] and r["state"]=="ready"
                       and r["image"]==app["image"] and r["packages"]==details["tools"] and r["cgo"]==details["cgo"]
                       for r in deps[start:end]), "启动工具链与服务镜像不同")

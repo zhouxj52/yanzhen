@@ -1613,6 +1613,10 @@ class Sandbox:
         from .runtime import container_recipes
 
         declarations = container_recipes(origin)
+        from .service_profiles import declared_cgo
+
+        if declared_cgo(declarations) == "0":
+            env["CGO_ENABLED"] = "0"
         if origin != path:
             from .service_bindings import go_local_password
 
@@ -1655,11 +1659,18 @@ class Sandbox:
         from .runtime import link_flags
 
         from .assets import embedded_assets
+        from .go_web_assets import check_command, supply
 
+        go_assets = None
         embedded = embedded_assets(self, path)
         if embedded:
             self.info["embedded"] = embedded
             self.info["embed_protocol"] = 1
+        else:
+            # This tag belongs only to this binary. It cannot certify an
+            # untagged go test invocation or an unrelated frontend build.
+            go_assets = supply(self, path, target)
+            embedded = go_assets
         metadata = link_flags(path, self.project["provenance"])
         flags = "-s -w" + "".join(" -X " + k + "=" + v for k, v in metadata.items())
         from .configuration import declaration as ini_overlay
@@ -1709,7 +1720,9 @@ class Sandbox:
                 setup
                 + "echo compile > /tmp/.yz-stage; go build -v "
                 + ("-tags " + embedded["tag"] + " " if embedded and embedded["tag"] else "")
-                + '-ldflags="$2" -p=2 -mod=readonly -o /tmp/app "$1" 2>/tmp/.yz-compile && shift 2 && cd /tmp && echo serve > /tmp/.yz-stage && exec /tmp/app "$@" || { tail -n 20 /tmp/.yz-compile >&2; exit 1; }',
+                + '-ldflags="$2" -p=2 -mod=readonly -o /tmp/app "$1" 2>/tmp/.yz-compile && '
+                + check_command(go_assets)
+                + 'shift 2 && cd /tmp && echo serve > /tmp/.yz-stage && exec /tmp/app "$@" || { tail -n 20 /tmp/.yz-compile >&2; exit 1; }',
                 "launch",
                 target,
                 flags,
@@ -1729,6 +1742,8 @@ class Sandbox:
             metadata=metadata,
             arguments=extra,
         )
+        if go_assets:
+            self.info["services"][-1]["go_vite"] = go_assets
 
     def gateway(self, *, observed_api=None):
         from .exploration import path_ok

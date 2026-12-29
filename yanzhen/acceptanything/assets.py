@@ -507,9 +507,14 @@ def build_env(*, workspace_copy=False):
     return env
 
 
-def frontend_assets(sb, rel, image, angular=None, *, vite=None, delivery=None):
+def frontend_assets(sb, rel, image, angular=None, *, vite=None, delivery=None, go_vite=None):
     from . import build_cache
-    if delivery:
+    if go_vite:
+        from . import go_web_assets
+
+        require(rel == go_vite["workdir"] and not (angular or vite or delivery), "前端交付来源冲突")
+        dest, cmd = go_vite["output"], build_command(sb.root, rel)
+    elif delivery:
         from . import web_delivery
         backend = delivery["sources"][0]["path"]
         folder = sb.root / backend
@@ -533,8 +538,12 @@ def frontend_assets(sb, rel, image, angular=None, *, vite=None, delivery=None):
         row.update(vite=vite)
     if delivery:
         row.update(delivery=delivery)
+    if go_vite:
+        row.update(go_vite=go_vite)
     sb.info.setdefault("static_builds", []).append(row)
     try:
+        if go_vite:
+            go_web_assets.prepare(sb, go_vite, image)
         with build_cache.prepare(sb.root/rel) as (mount, cache), workspace(
             sb.root,
             image,
@@ -600,11 +609,14 @@ def frontend_assets(sb, rel, image, angular=None, *, vite=None, delivery=None):
                 "-",
                 "-C",
                 "/tmp/project/" + (delivery["build_output"] if delivery else dest),
-                ".",
+                *((go_web_assets.MANIFEST, go_vite["assets"]) if go_vite else (".",)),
                 capture=True,
                 timeout=60,
             ).stdout
-            row["files"] = unpack(raw, sb.root / dest, require_index=not vite, vite=bool(vite),template=bool(delivery))
+            if go_vite:
+                row["files"], row["entries"] = go_web_assets.transfer(raw, sb.root / dest, go_vite)
+            else:
+                row["files"] = unpack(raw, sb.root / dest, require_index=not vite, vite=bool(vite),template=bool(delivery))
             if vite or delivery:
                 for f in row["files"]:
                     f["path"] = dest+"/"+f["path"]
@@ -631,8 +643,15 @@ def embedded_assets(sb, backend):
         if not runner.startswith("npm-build"):
             continue
         image = sb.project["runners"].get(runner)
-        output = output_path(sb.root, rel)
-        if not image or not output:
+        if not image:
+            continue
+        try:
+            output = output_path(sb.root, rel)
+        except (ValueError, AttributeError, OSError, RecursionError):
+            # A separately reported docs or workspace task must not prevent
+            # discovery of a different locked web bundle for this Go service.
+            continue
+        if not output:
             continue
         assets = sb.root / output
         if not assets.is_relative_to(backend):
