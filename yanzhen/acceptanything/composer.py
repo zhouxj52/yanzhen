@@ -28,7 +28,7 @@ def unique(pairs):
     return data
 
 
-def _locked_distribution(pkg):
+def _locked_distribution(pkg, *, match_source=False):
     """Use Composer’s expanded cache key, but only fetch by locked commit."""
     dist = pkg.get("dist") or {}
     source = pkg.get("source") or {}
@@ -52,6 +52,14 @@ def _locked_distribution(pkg):
     )
     if github:
         require(github[3] == ref, problem)
+        if match_source:
+            repository = f"https://github.com/{github[1]}/{github[2]}"
+            require(
+                source.get("type") == "git"
+                and source.get("reference") == ref
+                and source.get("url") in (repository, repository + ".git"),
+                problem,
+            )
         target = f"https://codeload.github.com/{github[1]}/{github[2]}/legacy.zip/{ref}"
         return url, target, ref, checksum
     forge = re.fullmatch(
@@ -133,6 +141,50 @@ def passive_plugin(pkg, framework, development, declared):
         and isinstance(extra.get("class"),str) and extra["class"].strip()
         and isinstance(pkg.get("require"),dict) and "composer-plugin-api" in pkg["require"]
     )
+
+
+def _passive_component(pkg, *, dev):
+    """Recognize namespaced bridge libraries and dev extensions, never installers."""
+    kind = pkg.get("type", "")
+    bridge = re.fullmatch(r"symfony-([a-z][a-z0-9]*(?:-[a-z0-9]+)*)-bridge", kind)
+    if bridge:
+        parent = "symfony/" + bridge[1]
+    elif dev and kind == "rector-extension":
+        parent = "rector/rector"
+    else:
+        return False
+    requires = pkg.get("require")
+    extra = pkg.get("extra", {})
+    autoload = pkg.get("autoload")
+    source, dist = pkg.get("source"), pkg.get("dist")
+    if not all(isinstance(v, dict) for v in (requires, extra, autoload, source, dist)):
+        return False
+    if (
+        not isinstance(requires.get(parent), str)
+        or not requires[parent].strip()
+        or "composer-plugin-api" in requires
+        or any(key == "class" or key.startswith(("installer-", "plugin-")) for key in extra)
+        or pkg.get("scripts")
+        or pkg.get("bin")
+        or not isinstance(autoload.get("psr-4"), dict)
+        or not autoload["psr-4"]
+        or set(autoload) - {"psr-4", "exclude-from-classmap"}
+        or not isinstance(dist.get("url"), str)
+    ):
+        return False
+    for paths in autoload["psr-4"].values():
+        entries = paths if isinstance(paths, list) else [paths]
+        if not entries or any(
+            not isinstance(p, str)
+            or p.startswith("/")
+            or "\\" in p
+            or ":" in p
+            or not p.isprintable()
+            or ".." in PurePosixPath(p).parts
+            for p in entries
+        ):
+            return False
+    return True
 
 
 def inspect(root, *, framework=False, development=False):
@@ -242,19 +294,33 @@ def inspect(root, *, framework=False, development=False):
         require(
             re.fullmatch(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*", name)
             and name not in packages
-            and not p.get("target-dir")
-            and p.get("type", "library") in kinds,
-            "Composer 仅支持固定的普通库",
+            and not p.get("target-dir"),
+            "Composer 包名重复、无效或指定了安装目标",
         )
+        kind = p.get("type", "library")
+        component = kind not in kinds
+        if component:
+            dev = framework and index >= len(lock["packages"])
+            require(
+                _passive_component(p, dev=dev),
+                "Composer 缺少按普通库离线还原的依据 " + name,
+            )
         if p.get("type") == "metapackage":
             require(not p.get("dist") and not p.get("source"), "元包来源不明确")
             packages[name] = None
             continue
-        packages[name] = _locked_distribution(p)
+        packages[name] = _locked_distribution(p, match_source=component)
+    # Check declarations before any download, including transitively required
+    # extensions. Only Composer in the offline image decides compatibility.
+    _extension_sources(spec, lock, development=development)
     php = str(spec.get("require", {}).get("php", ""))
     m = re.fullmatch(r"(?:[~^]|>=)?\s*8\.(\d)(?:\.\d+|\.\*)?", php)
     series = "8" + m[1] if m and not php.startswith(("^", ">=")) else "85"
     require(series in ("83", "84", "85"), "当前没有匹配的 PHP 运行时")
+    if framework:
+        versions, _ = _supported_series(spec, lock, development=development)
+        if versions and series not in versions:
+            series = versions[0]
     return vendor, series, packages
 
 
@@ -370,32 +436,46 @@ def obtain_files(directory, packages):
         )
 
 
-def runtimes(root):
-    """Use upper bounds to rank fallbacks. Composer still verifies the actual platform."""
-    spec = json.loads((root / "composer.json").read_bytes(), object_pairs_hook=unique)
-    lock = json.loads((root / "composer.lock").read_bytes(), object_pairs_hook=unique)
-    _, default, _ = inspect(root)
+def _supported_series(spec, lock, *, development=False):
+    """Rank only unambiguous series constraints. Composer still verifies every requirement."""
     declarations = [spec, *lock["packages"]]
+    if development:
+        declarations.extend(
+            [{"require": spec.get("require-dev", {})}, *lock.get("packages-dev", [])]
+        )
     versions = ["85", "84", "83"]
     evidence = []
     for pkg in declarations:
         constraint = pkg.get("require", {}).get("php", "")
         if not isinstance(constraint, str) or any(ch in constraint for ch in "|,()"):
             continue
+        strict = re.fullmatch(r"(?:8\.([0-9])(?:\.(?:[0-9]+|\*))?|~8\.([0-9])\.[0-9]+)", constraint)
+        if strict:
+            versions = [v for v in versions if v == "8" + (strict[1] or strict[2])]
+            evidence.append(constraint)
         for sign, major, minor in re.findall(
             r"(?:^|\s)(<|>=)(\d)\.(\d)(?:\.0)?(?=\s|$)", constraint
         ):
             bound = major + minor
-            versions = [
-                v for v in versions if ((v < bound) if sign == "<" else (v >= bound))
-            ]
+            versions = [v for v in versions if ((v < bound) if sign == "<" else (v >= bound))]
             evidence.append(sign + major + "." + minor)
+    return versions, sorted(set(evidence))
+
+
+def runtimes(root, *, only_if_incompatible=False):
+    """Migration approval can include a better series when the default is ruled out."""
+    spec = json.loads((root / "composer.json").read_bytes(), object_pairs_hook=unique)
+    lock = json.loads((root / "composer.lock").read_bytes(), object_pairs_hook=unique)
+    _, default, _ = inspect(root)
+    versions, evidence = _supported_series(spec, lock)
+    if only_if_incompatible and default in versions:
+        return []
     return [
         {
             "kind": "composer_runtime",
             "series": v,
             "default": default,
-            "bounds": sorted(set(evidence)),
+            "bounds": evidence,
             "source": hashlib.sha256((root / "composer.lock").read_bytes()).hexdigest(),
         }
         for v in versions
@@ -411,19 +491,31 @@ NATIVE_EXTENSIONS = frozenset({
 })
 
 
-def development_extensions(root):
-    spec = json.loads((root / "composer.json").read_bytes())
-    lock = json.loads((root / "composer.lock").read_bytes())
-    constraints=[("composer.json",spec.get(key,{})) for key in ("require","require-dev")]
-    constraints.extend(("composer.lock",lib.get("require",{}))
-                       for kind in ("packages","packages-dev") for lib in lock.get(kind,[]))
-    result={}
-    for path,requirements in constraints:
-        require(isinstance(requirements,dict),"PHP 扩展声明格式无效")
-        for name in requirements:
+def _extension_sources(spec, lock, *, development):
+    """Map only trusted OS suffixes to the manifests requiring them, by scope."""
+    constraints = [("composer.json", spec.get("require", {}))]
+    groups = ["packages"]
+    if development:
+        constraints.append(("composer.json", spec.get("require-dev", {})))
+        groups.append("packages-dev")
+    constraints.extend(
+        ("composer.lock", pkg.get("require", {})) for group in groups for pkg in lock.get(group, [])
+    )
+    result = {}
+    for path, requirements in constraints:
+        require(isinstance(requirements, dict), "PHP 依赖声明格式无效")
+        for name, version in requirements.items():
+            if name == "php" or name.startswith("ext-"):
+                require(isinstance(version, str) and version.strip(), "PHP 或扩展版本约束无效")
             if name.startswith("ext-") and name[4:] in NATIVE_EXTENSIONS:
-                result.setdefault(name,set()).add(path)
-    return {k:sorted(v)for k,v in sorted(result.items())}
+                result.setdefault(name, set()).add(path)
+    return {k: sorted(v) for k, v in sorted(result.items())}
+
+
+def development_extensions(root):
+    spec = json.loads((root / "composer.json").read_bytes(), object_pairs_hook=unique)
+    lock = json.loads((root / "composer.lock").read_bytes(), object_pairs_hook=unique)
+    return _extension_sources(spec, lock, development=True)
 
 
 def replay(root, record, *, runtime=None, framework=False, development=False):
@@ -464,12 +556,15 @@ def replay(root, record, *, runtime=None, framework=False, development=False):
         event.update(
             locked_php=profile["php"], runtime_check="check-platform-reqs --no-dev"
         )
+    declaration = json.loads((root / "composer.json").read_bytes(), object_pairs_hook=unique)
+    required = _extension_sources(declaration, lock, development=development)
+    if required:
+        event["declared_extensions"] = required
     base, tag = obtain("composer:2", ["mirror.gcr.io/library/composer:2"])
     from . import php_platform
 
     event["base"] = base
     platform = php_platform.contract(root, series)
-    required = development_extensions(root) if development else {}
     toolchain = php_platform.glibc(root, platform, event, required, tag)
     spec = (ROOT / "scripts" / "fusion-runner" / "Dockerfile.composer").read_text()
     if toolchain:
@@ -483,19 +578,17 @@ def replay(root, record, *, runtime=None, framework=False, development=False):
 COPY --chown=65534:65534 cache/ /opt/replay/
 RUN --network=none php /usr/bin/composer --no-plugins --no-scripts install --no-progress --no-dev --no-interaction --no-autoloader --prefer-dist && php /usr/bin/composer --no-plugins --no-scripts check-platform-reqs --no-dev && rm -rf /opt/replay/files
 """
+    extra = {"php$SERIES-" + name[4:] for name in required}
     if framework:
         require(runtime is None and vendor == "vendor", "依赖安装方式不匹配")
-        recipe = recipe.replace('"php$SERIES-exif"', '"php$SERIES-exif" "php$SERIES-xsl"')
+        extra.add("php$SERIES-xsl")
         if development:
             # Reconstruct the supported package set from locked requirements,
             # CI and optional dependencies corroborated by the deployment.
             recipe = recipe.replace(" --no-dev", "")
-            extra=["icu-data-full"]
+            extra.add("icu-data-full")
             corroborated = php_platform.supplement(root, platform, NATIVE_EXTENSIONS)
-            extra.extend("php$SERIES-" + name for name in corroborated if name != "xsl")
-            if required:
-                extra.extend("php$SERIES-"+name[4:] for name in required if name!="ext-xsl")
-                event["declared_extensions"]=required
+            extra.update("php$SERIES-" + name for name in corroborated)
             sources=[]
             for yml in sorted((root/".github/workflows").glob("*.y*ml")):
                 if yml.is_symlink() or not yml.is_file():continue
@@ -503,17 +596,18 @@ RUN --network=none php /usr/bin/composer --no-plugins --no-scripts install --no-
                     if found:=re.fullmatch(r"\s*extensions:\s*([\w,-]+(?:\s+[\w,-]+)*)\s*",line):
                         names=[x.strip() for x in found[1].split(",")]
                         if "ldap" in names:
-                            extra.append("php$SERIES-ldap")
+                            extra.add("php$SERIES-ldap")
                             sources.append(dict(path=yml.relative_to(root).as_posix(),
                                                 sha256=hashlib.sha256(yml.read_bytes()).hexdigest()))
-            extra=sorted(set(extra))
-            recipe=recipe.replace('"php$SERIES-exif"', '"php$SERIES-exif" '+" ".join('"'+v+'"' for v in extra))
             event.update(ci_extensions=sources)
-            if not toolchain:
-                event["native_packages"] = extra
             event["runtime_check"] = "check-platform-reqs"
         event["framework"] = ("laravel" if "laravel/framework" in packages
                               else "symfony" if "symfony/runtime" in packages else "composer")
+    if extra and not toolchain:
+        anchor = '"php$SERIES-exif"'
+        require(recipe.count(anchor) == 1, "PHP 解释器扩展安装位置不明确")
+        event["native_packages"] = sorted(extra)
+        recipe = recipe.replace(anchor, anchor + " " + " ".join(f'"{item}"' for item in sorted(extra)))
     event["recipe"] = hashlib.sha256(recipe.encode()).hexdigest()
     if toolchain:
         event["interpreter"] = base

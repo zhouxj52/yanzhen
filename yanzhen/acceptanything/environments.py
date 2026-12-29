@@ -914,6 +914,17 @@ def launch(sb, image, rel, module, *, release=None):
 
 def php_entry(root):
     """Do not expose the checkout when the front controller is in a public directory."""
+    main_entry = root / "index.php"
+    if main_entry.is_symlink():
+        return None
+    if all((root / name).is_file() for name in ("artisan", "bootstrap/app.php", "composer.json")):
+        from .php_runtime import public_landing
+
+        # A framework's checkout is never a fallback document root.
+        if (root / "public").is_symlink() or (root / "public/index.php").is_symlink():
+            return None
+        if main_entry.exists():
+            return "public" if public_landing(root) else None
     main = read(root / "index.php")
     redirects = re.findall(
         r"""(?i)\bheader\s*\(\s*['"]location:\s*/?([A-Za-z0-9_-]+)/['"]""", main
@@ -993,6 +1004,8 @@ def serve_php(sb, *, runtime=None, profile=None):
     proposals = php_runtime.options(sb.root)
     if profile is not None:
         require(profile in proposals, "PHP 启动依据已改变")
+        require(runtime is None or runtime == profile.get("runtime"), "解释器与迁移审批不符")
+        runtime = profile.get("runtime")
     elif proposals:
         raise ValueError("PHP 应用声明了数据库和迁移，需要选择隔离初始化方式")
 

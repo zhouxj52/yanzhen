@@ -5,10 +5,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-from pathlib import Path
 import re
 import secrets
 import tempfile
+from html.parser import HTMLParser
+from pathlib import Path
 
 from ..verifyagent.schema import digest
 from . import composer
@@ -39,6 +40,104 @@ def _connection(template: str, database: str):
     return name
 
 
+class _LandingPage(HTMLParser):
+    """Collect static document redirects without running PHP or browser code."""
+
+    def __init__(self):
+        super().__init__()
+        self.targets = []
+        self.ambiguous = False
+        self.in_script = False
+
+    def handle_starttag(self, tag, attrs):
+        fields = dict(attrs)
+        if tag == "script":
+            self.in_script = True
+        if (
+            tag in {"base", "template", "noscript", "textarea"}
+            or (tag == "script" and "src" in fields)
+            or any(k.startswith("on") for k in fields)
+        ):
+            self.ambiguous = True
+        if tag == "meta" and len(fields) != len(attrs):
+            self.ambiguous = True
+        if tag == "meta" and str(fields.get("http-equiv", "")).lower() == "refresh":
+            match = re.fullmatch(
+                r"\s*\d+\s*;\s*(?i:url)\s*=\s*(\S+)\s*", fields.get("content") or ""
+            )
+            if not match:
+                self.ambiguous = True
+            else:
+                self.targets.append(match[1])
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self.in_script = False
+
+    def handle_data(self, data):
+        if not self.in_script:
+            return
+        # A secondary client redirect may agree with the meta refresh. It
+        # cannot independently select a root or override the static target.
+        data = data.strip()
+        delayed = re.fullmatch(
+            r"(?s)setTimeout\s*\(\s*function\s*\(\s*\)\s*\{(.*?)\}\s*,\s*\d+\s*\)\s*;?",
+            data,
+        )
+        if delayed:
+            data = delayed[1].strip()
+        if not re.fullmatch(
+            r"""(?:window\s*\.\s*)?location(?:\s*\.\s*href)?\s*=\s*(['"])(?:\./|/)?public/?\1\s*;?""",
+            data,
+        ):
+            self.ambiguous = True
+
+
+def public_landing(root: Path):
+    """A second index is admissible only as a literal redirect to the public tree."""
+    main, public = root / "index.php", root / "public/index.php"
+    if any(p.is_symlink() or not p.is_file() for p in (main, public)) or public.parent.is_symlink():
+        return False
+    try:
+        body = main.read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeError):
+        return False
+    if body.startswith("<?"):
+        # Only read the literal HTML payload or a fixed Location header. No
+        # includes, dynamic destinations, interpolation, or PHP execution.
+        body = re.sub(r"(?i)^<\?php\s+", "", body, count=1)
+        while body.startswith(("/*", "//")):
+            _, marker, rest = body.partition("*/" if body.startswith("/*") else "\n")
+            if not marker:
+                return False
+            body = rest.lstrip()
+        body = re.sub(r"(?i)^declare\s*\(\s*strict_types\s*=\s*1\s*\)\s*;\s*", "", body, count=1)
+        if re.fullmatch(
+            r"""(?i)header\s*\(\s*(['"])location:\s*(?:\./|/)?(?-i:public)/?\1\s*\)\s*;"""
+            r"\s*(?:exit\s*(?:\(\s*\))?\s*;\s*)?(?:\?>)?",
+            body,
+        ):
+            return True
+        echo = re.fullmatch(r"(?is)echo\s+(['\"])(.*?)\1\s*;\s*(?:\?>)?", body)
+        if not echo or echo[1] in echo[2] or (echo[1] == '"' and "$" in echo[2]):
+            return False
+        body = echo[2]
+    if "<?" in body:
+        return False
+    page = _LandingPage()
+    try:
+        page.feed(body)
+        page.close()
+    except (ValueError, AssertionError):
+        return False
+    return (
+        not page.ambiguous
+        and not page.in_script
+        and len(page.targets) == 1
+        and bool(re.fullmatch(r"(?:\./|/)?public/?", page.targets[0]))
+    )
+
+
 def options(root: Path):
     """Keep invalid inputs local to this option, without suppressing other runtimes."""
     if not (root / "artisan").is_file():
@@ -52,11 +151,19 @@ def options(root: Path):
             "public/index.php",
             ".env.example",
         )
-        if any(
-            (root / name).exists() or (root / name).is_symlink()
-            for name in (".env", "index.php", "bootstrap/cache/config.php")
+        if (
+            any(
+                (root / name).exists() or (root / name).is_symlink()
+                for name in (".env", "bootstrap/cache/config.php")
+            )
+            or (root / "public").is_symlink()
         ):
             return []
+        landing = root / "index.php"
+        if landing.exists() or landing.is_symlink():
+            if not public_landing(root):
+                return []
+            required += ("index.php",)
         dbfiles = [
             p
             for p in (
@@ -94,6 +201,7 @@ def options(root: Path):
             f.relative_to(root).as_posix(): hashlib.sha256(f.read_bytes()).hexdigest()
             for f in files
         }
+        preferred = composer.runtimes(root, only_if_incompatible=True)
         return [
             dict(
                 kind="artisan_migrate",
@@ -104,6 +212,7 @@ def options(root: Path):
                 entry="public/index.php",
                 template=".env.example",
                 source=digest(evidence),
+                **({"runtime": preferred[0]} if preferred else {}),
             )
         ]
     except (KeyError, TypeError, ValueError, OSError, AttributeError):
