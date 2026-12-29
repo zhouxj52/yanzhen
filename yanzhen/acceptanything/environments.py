@@ -1050,11 +1050,15 @@ def serve_php(sb, *, runtime=None, profile=None):
                 configs.append(path)
     require(len(configs) <= 1, "存在多个数据库配置模板")
     extras = []
+    frontend = None
     if profile:
         require(not configs and vendor == "vendor", "PHP 多种初始化方式冲突")
         name = ""
         php_runtime.prepare(sb, profile, extras)
+        before = len(sb.info.get("static_builds", []))
         install = "echo install > /tmp/.yz-stage; " + install + php_runtime.bundle(sb, extras) + php_runtime.SETUP
+        if len(sb.info.get("static_builds", [])) > before:
+            frontend = sb.info["static_builds"][-1]
     elif configs:
         sample = configs[0]
         name = sample.name.replace("-sample.php", ".php")
@@ -1111,7 +1115,8 @@ def serve_php(sb, *, runtime=None, profile=None):
     sb.primary = ("application", 8080)
     sb.info["services"][-1].update(entry=str(Path(entry) / "index.php"), port=8080)
     if profile:
-        sb.info["services"][-1]["stages"] = ["install","migrate","serve"]
+        service = sb.info["services"][-1]
+        service["stages"] = ["install","migrate","serve"]
     try:
         sb.gateway()
     except Exception:
@@ -1122,7 +1127,10 @@ def serve_php(sb, *, runtime=None, profile=None):
         if profile:
             sb.pending_overlay = None
     if profile:
+        from .laravel_vite import confirm
+
         sb.info["php_initialization"]["state"] = "service_responded"
+        confirm(sb, service, frontend)
     state = dict(framework="php", roles=[], paths=[])
     sb.info["state"] = state
     if configs:

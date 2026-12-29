@@ -360,6 +360,11 @@ def bundle(sb, extras):
     from .assets import build_command, mount_modules
     from ..verifyagent.source_runner import workspace, docker
 
+    from .laravel_vite import stage
+
+    result = stage(sb, extras)
+    if result is not None:
+        return result
     image = sb.project.get("runners", {}).get("npm-build")
     if (
         not image
