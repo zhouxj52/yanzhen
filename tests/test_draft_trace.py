@@ -318,3 +318,186 @@ def test_draft_groups_use_persisted_rows_at_390px():
             assert not errors
         finally:
             browser.close()
+
+
+def replay_case(surface="read_api", same=False):
+    s = state()
+    p = s["plan"]
+    p["draft_trace_version"] = 2
+    j = s["pilot"]
+    s["digest"] = j["parent"] = digest(p)
+    path = "/examples"
+    writer = j["steps"][2]
+    writer.update(
+        action={"kind": "create_api", "slot": "R1"},
+        actor="member",
+        marker="qa-" + "1" * 16,
+    )
+    read = j["steps"][5]
+    who = "member" if same else "reader"
+    read.update(
+        actor=who,
+        action={"kind": surface, "slot": "R1"},
+        after={"counts": {"R1": 1}, "path": path},
+    )
+    edge = {
+        "slot": "R1",
+        "write": 3,
+        "read": 6,
+        "writer": "member",
+        "reader": who,
+        "cross_session": not same,
+        "count": 1,
+    }
+    j["readbacks"] = [edge]
+    trial = {
+        "edge": deepcopy(edge),
+        "control": "qa-" + "0" * 16,
+        "path": path,
+        "channel": "api" if surface == "read_api" else "browser",
+        "state": "reobserved",
+    }
+    counts = {"R1": 1, "absent": 0}
+    if surface == "read_api":
+        obs = [{"http": 200, "payload_digest": "a" * 64, "api_counts": counts}]
+    else:
+        obs = [{"actor": who, "path": path, "counts": counts}]
+        if surface == "search":
+            for value, n in [(writer["marker"], 1), (trial["control"], 0), ("", 1)]:
+                obs.append(
+                    {
+                        "actor": who,
+                        "path": path,
+                        "counts": {"R1": n, "absent": 0},
+                        "query": value,
+                    }
+                )
+    trial["observations"] = obs
+    j["replays"] = [trial]
+    s["draft_trace"] = draft_evidence(s, p)
+    return s
+
+
+@pytest.mark.parametrize("surface", ["read_api", "open", "home", "reload", "search"])
+@pytest.mark.parametrize("same", [True, False])
+def test_fresh_read_origin_only(surface, same):
+    s = replay_case(surface, same)
+    r = s["draft_trace"]["rows"]
+    assert r[6]["progress"] == "readback"
+    assert r[6]["evidence"] == [
+        {"channel": "pilot_replay", "source": 1, "acted": True, "readback": True}
+    ]
+    assert r[8]["progress"] != "readback"
+    review["verify_replays"](s["pilot"])
+    review["check_draft_trace"](s, s["plan"])
+    p = s["plan"]
+    p["draft_trace_version"] = 1
+    s["pilot"]["parent"] = digest(p)
+    assert draft_evidence(s, p)["rows"][6]["progress"] == "attempt"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "index",
+        "owner",
+        "other",
+        "bool",
+        "count",
+        "path",
+        "control",
+        "failed",
+        "not_found",
+        "counterexample",
+        "missing",
+        "orphan",
+        "plan",
+        "sent",
+        "responded",
+        "unlinked",
+        "search",
+        "selector",
+        "swapped",
+        "status",
+        "marker",
+        "role",
+        "same_probe",
+    ],
+)
+def test_replay_cannot_upgrade_unrelated_or_incomplete(bad):
+    s = replay_case(
+        "search" if bad in ("search", "selector", "swapped", "role") else "read_api"
+    )
+    j = s["pilot"]
+    t = j["replays"][0]
+    ed = t["edge"]
+    w, r = j["steps"][2], j["steps"][5]
+    obs = t["observations"]
+    if bad == "index":
+        ed["write"] = 0
+    if bad == "owner":
+        w["actor"] = "anonymous"
+    if bad == "other":
+        w["goal"] = "no_such_draft"
+    if bad == "bool":
+        obs[0]["api_counts"]["R1"] = True
+    if bad == "count":
+        r["after"]["counts"]["R1"] = 2
+    if bad == "path":
+        t["path"] = "/other"
+    if bad == "control":
+        obs[0]["api_counts"]["absent"] = 1
+    if bad == "failed":
+        t["state"] = "review"
+    if bad == "not_found":
+        obs[0]["api_counts"]["R1"] = 0
+    if bad == "counterexample":
+        obs[0]["api_counts"].pop("absent")
+    if bad == "missing":
+        t.pop("observations")
+    if bad == "orphan":
+        j.pop("readbacks")
+    if bad == "plan":
+        j["parent"] = "0" * 64
+    if bad == "sent":
+        w["status"] = "blocked"
+    if bad == "responded":
+        r["status"] = "blocked"
+    if bad == "unlinked":
+        w["action"]["slot"] = "R2"
+    if bad == "search":
+        obs[-1]["counts"]["R1"] = 0
+    if bad == "selector":
+        obs[2]["query"] = "different"
+    if bad == "swapped":
+        obs.reverse()
+    if bad == "status":
+        obs[0]["http"] = 404
+    if bad == "marker":
+        t["control"] = w["marker"]
+    if bad == "role":
+        obs[0]["actor"] = "member"
+    if bad == "same_probe":
+        ed["cross_session"] = False
+    assert draft_evidence(s, s["plan"])["rows"][6]["progress"] != "readback"
+    with pytest.raises(ValueError):
+        review["check_draft_trace"](s, s["plan"])
+
+
+def test_replay_link_ui():
+    s = replay_case("read_api")
+    with sync_playwright() as pw:
+        b = pw.chromium.launch()
+        try:
+            tab = b.new_page()
+            tab.add_script_tag(
+                content=(web / "fusion.js").read_text().strip().removesuffix("init();")
+            )
+            out = tab.evaluate(
+                "s=>draftTraces(s,s.automation.discovery).map(t=>t.timeline.filter(r=>r.record?.replay))",
+                s,
+            )
+            assert len(out[6]) == 1 and sum(map(len, out)) == 1
+            assert out[6][0]["record"]["reader"]["call"] == 6
+        finally:
+            b.close()

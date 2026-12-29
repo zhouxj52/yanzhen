@@ -8,6 +8,81 @@ from .row_readback import list_confirmed
 
 
 # BEGIN DRAFT TRACE
+def replay_writer(pilot, trial):
+    """Only the initiating draft owns the marker, even after a batch switch."""
+    edge = trial.get("edge") or {}
+    steps = pilot.get("steps", [])
+    w, r = edge.get("write"), edge.get("read")
+    if (
+        type(w) is not int
+        or type(r) is not int
+        or not 1 <= w < r <= len(steps)
+        or trial.get("state") != "reobserved"
+        or edge not in pilot.get("readbacks", [])
+    ):
+        return None
+    writer, reader = steps[w - 1], steps[r - 1]
+    act = writer.get("action") or {}
+    read = reader.get("action") or {}
+    after = reader.get("after") or {}
+    slot = act.get("slot")
+    channel = "api" if read.get("kind") == "read_api" else "browser"
+    if (
+        not slot
+        or slot != edge.get("slot")
+        or writer.get("status") != "executed"
+        or reader.get("status") != "executed"
+        or not writer.get("marker")
+        or act.get("kind") not in ("create", "create_api")
+        or read.get("kind") not in ("open", "read_api", "reload", "home", "search")
+        or writer.get("actor") != edge.get("writer")
+        or reader.get("actor") != edge.get("reader")
+        or edge.get("cross_session") is not (writer["actor"] != reader["actor"])
+        or trial.get("channel") != channel
+        or not trial.get("path")
+        or trial["path"] != after.get("path")
+        or not trial.get("control")
+        or trial["control"] == writer["marker"]
+        or type(edge.get("count")) is not int
+        or edge["count"] != 1
+        or digest((after.get("counts") or {}).get(slot)) != digest(1)
+    ):
+        return None
+    obs = trial.get("observations", [])
+    search = read["kind"] == "search" and read.get("slot") == slot
+    if len(obs) != (4 if search else 1):
+        return None
+    if channel == "api":
+        if obs[0].get("http") != 200 or not obs[0].get("payload_digest"):
+            return None
+    elif (
+        any(
+            x.get("path") != trial["path"] or x.get("actor") != reader["actor"]
+            for x in obs
+        )
+        or (
+            search
+            and [x.get("query") for x in obs[1:]]
+            != [writer["marker"], trial["control"], ""]
+        )
+        or (
+            read.get("source") == "created_list"
+            and (
+                not list_confirmed(writer)
+                or read.get("ref") != slot
+                or any(
+                    (x.get("list_read") or {}).get("outcome") != "seen"
+                    for x in [after, obs[0]]
+                )
+            )
+        )
+    ):
+        return None
+    actual = [x.get("api_counts" if channel == "api" else "counts") for x in obs]
+    expected = [{slot: n, "absent": 0} for n in ([1, 1, 0, 1] if search else [1])]
+    return writer.get("goal") if digest(actual) == digest(expected) else None
+
+
 def draft_evidence(s, p):
     """Join explicit goal ids only. Scope, progress and evidence are orthogonal."""
     a = p["automation"]
@@ -119,6 +194,13 @@ def draft_evidence(s, p):
                     "readback": bool(readback),
                 }
             )
+
+    version = p.get("draft_trace_version", 1)
+    if version == 2 and pilot.get("parent") == parent:
+        for i, trial in enumerate(pilot.get("replays", []), 1):
+            goal = replay_writer(pilot, trial)
+            if goal:
+                attach(goal, "pilot_replay", i, True, True)
 
     groups = {}
     for group in s.get("coverage", []):
@@ -292,7 +374,7 @@ def draft_evidence(s, p):
             progress = "design"
         row.update(progress=progress, context=reason, attribution=attribution)
     return {
-        "version": 1,
+        "version": version,
         "parent": parent,
         "scope": "draft_observations_only",
         "rows": list(rows.values()),

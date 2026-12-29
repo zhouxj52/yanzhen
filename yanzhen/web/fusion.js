@@ -1200,7 +1200,7 @@ function draftTraces(s) {
   const closed = !interrupted && s.workflow_state === "COMPLETED" && s.sha256 &&
     ["completed", "blocked"].includes(s.status);
   const reviewIndex=s.draft_trace;
-  if(closed && reviewIndex?.version===1 && reviewIndex.parent===s.digest &&
+  if(closed && [1,2].includes(reviewIndex?.version) && reviewIndex.version===s.plan?.draft_trace_version && reviewIndex.parent===s.digest &&
      reviewIndex.rows?.length===entries.length && reviewIndex.rows.every((r,i)=>r.id===entries[i].draft.id)){
     reviewIndex.rows.forEach((r,i)=>{entries[i].progress=r;});
   }
@@ -1325,6 +1325,15 @@ function draftTraces(s) {
       (t.observations || []).map(o => actorLabel(o.actor) + " HTTP " + o.status + " 命中 " + o.matches).join(" → ") +
         (t.state === "control_missing" ? "。404 无法单独证明访问被拒。" : ""),
       t, false, t.observations?.length);
+  }
+  for (const t of entries) for (const link of t.progress?.evidence || []) {
+    if(link.channel!=="pilot_replay" || !link.readback) continue;
+    const replay=pilot.replays?.[link.source-1], edge=replay?.edge;
+    const writer=steps[edge?.write-1], reader=steps[edge?.read-1];
+    if(!edge || replay.state!=="reobserved" || !reader || writer?.goal!==t.draft.id) continue;
+    append(t.draft.id, "新会话复读 · "+(edge.cross_session?"另一身份":"同一身份"),
+      "第 "+writer.call+" 步写入 → 第 "+reader.call+" 步读回 · "+actorLabel(edge.reader)+" · "+replay.path+
+      " · 原标记唯一匹配，对照未命中", {writer,reader,replay},true,true);
   }
   const planned=new Map();
   for (const b of s.pilot?.batches||[]) {

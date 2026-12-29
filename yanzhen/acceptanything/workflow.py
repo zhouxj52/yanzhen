@@ -1042,7 +1042,7 @@ class Job:
             plan["batches"] = b.discovery.get("batches", []) if b else []
             plan["feedback_version"] = 3
             if plan["automation"].get("discovery",{}).get("blueprints"):
-                plan["draft_trace_version"]=1
+                plan["draft_trace_version"]=2
             if (
                 self.target
                 and self.sandbox
@@ -1677,7 +1677,7 @@ class Job:
                         self.gap(
                             r["id"], "必验要求未完成 " + r["status"], kind="obligation"
                         )
-        if self.state["plan"].get("draft_trace_version")==1:
+        if self.state["plan"].get("draft_trace_version") in (1,2):
             from .draft_trace import draft_evidence
 
             self.state["draft_trace"]=draft_evidence(self.state,self.state["plan"])
