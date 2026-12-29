@@ -382,3 +382,139 @@ def test_offline_mirror_uses_existing_cache_key(tmp_path, monkeypatch):
     assert sorted(p.name for p in (tmp_path / "proxy").rglob("*") if p.is_file()) == [
         NEW + "." + kind for kind in ("info", "mod", "zip")
     ]
+
+
+@pytest.fixture(scope="module")
+def check_receipt():
+    import runpy
+
+    return runpy.run_path("skills/yanzhen-acceptance-review/scripts/review_fusion.py")[
+        "verify_materials"
+    ]
+
+
+def evidence(files, verification, modules):
+    from yanzhen.verifyagent.schema import digest
+
+    row = {
+        "source": "go-integrity",
+        "stack": "go",
+        "state": "verified",
+        "protocol": 1,
+        "duration_ms": 1,
+        "mod_sha256": gm.fingerprint(files["go.mod"]),
+        "lock": gm.fingerprint(files["go.sum"]),
+        "listing": digest(modules),
+        "modules": len(modules),
+        "image": IMAGE,
+        "network": "none",
+        "log_sha256": "a" * 64,
+        "exit_code": 0,
+        "replacement_check": verification,
+    }
+    dep = {
+        "source": "cached",
+        "image": IMAGE,
+        "stack": "go",
+        "files": ["go.mod", "go.sum"],
+    }
+    return {"dependencies": [row, dep]}
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "swap_zip",
+        "missing_verified",
+        "duplicate",
+        "bool",
+        "path",
+        "version",
+        "toolchain",
+        "private",
+        "overlap",
+        "old",
+        "drop",
+        "source_rule",
+        "source_lock",
+        "source_local",
+        "reordered",
+    ],
+)
+def test_independent_replacement_review(tmp_path, check_receipt, fault):
+    files = fixture("replace(\n" + RULE + "\n)")
+    write(tmp_path, files)
+    receipt = {
+        "protocol": 1,
+        "rules": [[SOURCE, OLD, OLD, DEST, NEW]],
+        "verified": [[DEST, *module()[2]]],
+        "unchanged": [],
+    }
+    project = {"provenance": {"anonymous": True}}
+    env = evidence(files, receipt, gm.locked(files))
+    row = env["dependencies"][0]
+    check_receipt(env, project)
+    check_receipt(env, project, tmp_path)
+    if fault == "swap_zip":
+        receipt["verified"][0][2] = receipt["verified"][0][3]
+    if fault == "missing_verified":
+        receipt["unchanged"] = receipt.pop("verified")
+        receipt["verified"] = []
+    if fault == "duplicate":
+        receipt["rules"] *= 2
+    if fault == "bool":
+        receipt["protocol"] = True
+    if fault == "path":
+        receipt["rules"][0][0] = "../local"
+    if fault == "version":
+        receipt["rules"][0][4] = OLD
+    if fault == "toolchain":
+        receipt["rules"][0][0] = "golang.org/toolchain"
+    if fault == "private":
+        project["provenance"]["anonymous"] = False
+    if fault == "overlap":
+        receipt["unchanged"] = [[SOURCE, *module(SOURCE, OLD)[2]]]
+    if fault == "old":
+        receipt["rules"][0][2] = "v1.2.0"
+    if fault == "drop":
+        row.pop("replacement_check")
+    if fault == "source_rule":
+        files["go.mod"] = files["go.mod"].replace(
+            RULE.encode(), f"{SOURCE} => {DEST} {NEW}".encode()
+        )
+    if fault == "source_lock":
+        files["go.sum"] = files["go.sum"].splitlines()[0]
+    if fault == "source_local":
+        files["go.mod"] += f"replace {DEST} => ../local\n".encode()
+    if fault == "reordered":
+        env["dependencies"].reverse()
+    if fault.startswith("source_"):
+        write(tmp_path, files)
+        row.update(
+            mod_sha256=gm.fingerprint(files["go.mod"]),
+            lock=gm.fingerprint(files["go.sum"]),
+        )
+    with pytest.raises(ValueError):
+        check_receipt(env, project, tmp_path)
+    if fault != "drop" and not fault.startswith("source_"):
+        with pytest.raises(ValueError):
+            check_receipt(env, project)
+
+
+def test_nonmatching_selector_is_not_a_download(tmp_path, check_receipt):
+    previous = "v1.0.0"
+    files = fixture(
+        f"replace {SOURCE} {previous} => {SOURCE} {NEW}", name=SOURCE, version=OLD
+    )
+    write(tmp_path, files)
+    modules = gm.locked(files)
+    proof = gm.verify_replaced([], files, modules)["replacement_check"]
+    assert proof["verified"] == [] and proof["unchanged"] == [
+        [SOURCE, *modules[SOURCE]]
+    ]
+    env = evidence(files, proof, modules)
+    project = {"provenance": {"anonymous": True}}
+    check_receipt(env, project, tmp_path)
+    proof["rules"][0][2] = OLD
+    with pytest.raises(ValueError):
+        check_receipt(env, project, tmp_path)

@@ -7199,6 +7199,145 @@ def verify_materials(env, project, root=None):
     def integer(value):
         return type(value) is int and value>=0
 
+    def check_pin(name, version):
+        check(isinstance(name,str) and isinstance(version,str), "Go 模块类型无效")
+        host, *parts = name.split("/")
+        check(re.fullmatch(r"(?!-)[a-z0-9-]+(?:\.[a-z0-9-]+)+",host)
+              and not host.endswith((".internal",".local",".localhost"))
+              and not re.fullmatch("[.0-9]+",host)
+              and name != "golang.org/toolchain"
+              and all(re.fullmatch("[A-Za-z0-9_~-][A-Za-z0-9_.~-]*",p) and not p.endswith(".") for p in parts),
+              "Go 替换模块不是远程路径")
+        m=re.fullmatch(r"v(0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-([A-Za-z0-9.-]+))?(\+incompatible)?",version)
+        check(m and all(x and (not x.isdigit() or x=="0" or not x.startswith("0"))
+                        for x in (m[2] or "0").split(".")), "Go 替换模块版本没有锁定")
+        if host == "gopkg.in":
+            tag=re.search(r"\.v(0|[1-9][0-9]*)(?:-unstable)?$",name)
+            match=tag and (tag[1]==m[1] or tag[1]=="1" and version.startswith("v0.0.0-"))
+        elif re.search(r"/v[0-9.]+$",name):
+            match=m[1] not in ("0","1") and name.endswith("/v"+m[1])
+        else:
+            match=m[1] in ("0","1") or m[3]
+        check(match,"Go 替换模块主版本和路径不符")
+
+    def check_replacements(row):
+        # Without a source snapshot check consistency only. Source-bound review
+        # independently parses each rule and both sums below.
+        receipt=row["replacement_check"]
+        check(isinstance(receipt,dict) and set(receipt)=={"protocol","rules","verified","unchanged"}
+              and type(receipt["protocol"]) is int and receipt["protocol"]==1
+              and isinstance(receipt["rules"],list) and receipt["rules"]
+              and isinstance(receipt["verified"],list) and isinstance(receipt["unchanged"],list)
+              and (project.get("provenance") or {}).get("anonymous") is True,
+              "Go 替换复核协议或公开来源无效")
+        selected={}
+        active=[]
+        for rule in receipt["rules"]:
+            check(isinstance(rule,list) and len(rule)==5, "Go 替换记录结构不正确")
+            source, requested, old, target, new = rule
+            check_pin(source,requested)
+            check_pin(target,new)
+            if old is not None:
+                check_pin(source,old)
+            check(source not in selected, "Go 重复替换同一模块")
+            selected[source]=requested
+            if old is None or old==requested:
+                active.append([target,new])
+            else:
+                check(source==target,"Go 非匹配版本不允许变更模块路径")
+        listed={}
+        for item in receipt["verified"]+receipt["unchanged"]:
+            check(isinstance(item,list) and len(item)==4, "Go 模块摘要记录不完整")
+            name,version,package,manifest=item
+            check_pin(name,version)
+            check(name not in listed and all(isinstance(h,str) and re.fullmatch(r"h1:[A-Za-z0-9+/]{43}=",h)
+                                            for h in (package,manifest)), "Go 模块重复或锁摘要有误")
+            listed[name]=[version,package,manifest]
+        unchanged={name:version for name,version,_,_ in receipt["unchanged"]}
+        check([it[:2] for it in receipt["verified"]]==active
+              and len(listed)==row["modules"] and digest(listed)==row["listing"],
+              "Go 逐模块清单或替换缓存复核范围不符")
+        for source,requested,old,target,new in receipt["rules"]:
+            if old is not None and old!=requested:
+                check(unchanged.get(source)==requested,"Go 旧版本规则改变了当前版本")
+            else:
+                check(source not in unchanged and (target==source or target not in selected),
+                      "Go 替换项存在链式或多重绑定")
+
+    def snapshot_modules(mod, lock, row):
+        # The verifier is a separate stdlib-only distribution. Rebuild the
+        # selected set from submitted bytes, never from the runner's listing.
+        pairs={}
+        for text in lock.decode().splitlines():
+            if not text.strip():
+                continue
+            parts=text.split()
+            check(len(parts)==3 and tuple(parts[:2]) not in pairs and
+                  re.fullmatch(r"h1:[A-Za-z0-9+/]{43}=",parts[2]),"Go 锁文件内容有误")
+            pairs[tuple(parts[:2])]=parts[2]
+        requirements={}
+        replacements={}
+        block=""
+        prior_replacements=0
+        main=None
+        go=None
+        excluded=False
+        for text in mod.decode().splitlines():
+            line=text.split("//",1)[0].strip()
+            if not line:
+                continue
+            check('"' not in line and chr(96) not in line,"Go 模块声明含不支持的引号")
+            if line==")":
+                check(block and (block!="replace" or len(replacements)>prior_replacements),
+                      "Go 声明分组有误")
+                block=""
+                continue
+            if not block and line.endswith("("):
+                block=line[:-1].strip()
+                check(block in ("require","replace","tool","godebug","exclude","retract"),"不支持的 Go 声明组")
+                prior_replacements=len(replacements)
+                excluded |= block=="exclude"
+                continue
+            fields=line.split()
+            key=block or fields.pop(0)
+            if key=="replace":
+                check(len(fields) in (4,5) and fields[-3]=="=>" and fields[0] not in replacements,
+                      "Go 替换目标不明确")
+                replacements[fields[0]]=[fields[1] if len(fields)==5 else None,*fields[-2:]]
+            elif key=="require":
+                check(len(fields)==2 and fields[0] not in requirements, "重复或无效的 Go 模块声明")
+                requirements[fields[0]]=fields[1]
+            elif key=="module":
+                check(not main and len(fields)==1,"Go 主模块声明冲突")
+                main=fields[0]
+            elif key=="go":
+                check(not go and len(fields)==1,"Go 版本冲突")
+                go=fields[0]
+            elif key=="exclude":
+                excluded=True
+            else:
+                check(key in ("tool","retract","godebug"), "不支持的 Go 声明")
+        check(not block and bool(replacements)==("replacement_check" in row),
+              "Go 替换凭证与源码不一致")
+        if replacements:
+            version=re.fullmatch(r"1\.([0-9]{1,3})(?:\.[0-9]+)?",go or "")
+            check(version and int(version[1])>=17 and main and not excluded
+                  and main not in requirements and replacements.keys()<=requirements.keys(),
+                  "Go 模块版本、依赖或替换声明冲突")
+            expected=[[k,v,*replacements[k]] for k,v in requirements.items() if k in replacements]
+            check(expected==row["replacement_check"]["rules"],"Go 替换规则与源码不一致")
+        listed={}
+        for name,version in requirements.items():
+            if name in replacements:
+                old,target,new=replacements[name]
+                if old is None or old==version:
+                    name,version=target,new
+            check(name!=main and name not in listed and (name,version) in pairs
+                  and (name,version+"/go.mod") in pairs,"Go 生效模块没有唯一的双重锁定")
+            listed[name]=[version,pairs[name,version],pairs[name,version+"/go.mod"]]
+        check(len(listed)==row["modules"] and digest(listed)==row["listing"],
+              "Go 镜像逐模块复核与快照不一致")
+
     client=project.get("db_clients")
     if client is not None:
         check(client in records and client["source"]=="native-db-tools" and client["state"]=="ready"
@@ -7207,6 +7346,9 @@ def verify_materials(env, project, root=None):
               "数据库客户端未绑定本次原生套件")
     for index,row in enumerate(records):
         kind=row.get("source")
+        if "replacement_check" in row:
+            check(kind=="go-integrity" and row.get("state")=="verified",
+                  "Go 替换复核记录未绑定成功的离线校验")
         if kind=="native-db-tools":
             check(row["protocol"]==1 and row["stack"]=="php" and row["provider"]=="mysql:8.0"
                   and row["scope"]=="native-only" and row["commands"]==["mysql","mysqldump"]
@@ -7272,6 +7414,8 @@ def verify_materials(env, project, root=None):
               and any(x.get("source") in ("built","cached") and x.get("image")==row["image"]
                       and x.get("stack")=="go" and set(x["files"])=={"go.mod","go.sum"}
                       for x in records[index+1:]),"没有对应的依赖镜像")
+        if "replacement_check" in row:
+            check_replacements(row)
         if root is not None:
             folder=Path(root).resolve(strict=True)
             located=False
@@ -7280,24 +7424,12 @@ def verify_materials(env, project, root=None):
                     continue
                 mod=path.read_bytes()
                 lock=path.with_name("go.sum")
-                if (sha(mod)!=row["mod_sha256"] or not lock.is_file() or lock.is_symlink()
-                    or sha(lock.read_bytes())!=row["lock"]):
+                if sha(mod)!=row["mod_sha256"] or not lock.is_file() or lock.is_symlink():
                     continue
-                pairs={(n,v):s for n,v,s in (line.split() for line in lock.read_text().splitlines() if line.strip())}
-                listed={}
-                current=""
-                for text in mod.decode().splitlines():
-                    parts=text.split("//",1)[0].split()
-                    if not parts:continue
-                    if parts==[")"]:
-                        current=""
-                    elif parts[-1]=="(":
-                        current=parts[0]
-                    elif current=="require" or parts[0]=="require":
-                        name,version=parts if current else parts[1:]
-                        listed[name]=[version,pairs[name,version],pairs[name,version+"/go.mod"]]
-                check(len(listed)==row["modules"] and digest(listed)==row["listing"],
-                      "Go 镜像逐模块复核与快照不一致")
+                lock_bytes=lock.read_bytes()
+                if sha(lock_bytes)!=row["lock"]:
+                    continue
+                snapshot_modules(mod,lock_bytes,row)
                 located=True
                 break
             check(located, "找不到复核所对应的 Go 声明与锁")
