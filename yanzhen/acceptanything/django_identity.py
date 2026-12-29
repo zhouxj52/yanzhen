@@ -240,6 +240,34 @@ def fixture_differential(views, actor, start):
 # END IDENTITY ENTRANCES
 
 
+def form_scope(content):
+    """Inspect the server response only. Ignore inert templates and unopened dialogs.
+
+    Do not infer visibility from CSS classes, JS, aria-hidden, a disabled
+    control or dialog.open='false' (presence of the attribute means open).
+    Never fill a password or retry a verification request.
+    """
+    from bs4 import BeautifulSoup
+
+    doc = BeautifulSoup(content, "html.parser")
+    fields = {"main": 0, "dialog": 0, "template": 0}
+    prompt = False
+    for node in doc.find_all(["title", "h1", "h2", "h3", "h4", "input"]):
+        kind = "main"
+        for parent in node.parents:
+            if parent.name == "template":
+                kind = "template"
+                break
+            if parent.name == "dialog" and not parent.has_attr("open"):
+                kind = "dialog"
+        if node.name == "input":
+            if str(node.get("type", "")).strip().casefold() == "password":
+                fields[kind] += 1
+        elif kind == "main" and PROMPT.search(node.get_text(" ", strip=True)[:200]):
+            prompt = True
+    return {"prompt": prompt, "login": bool(fields["main"]), "password_scope": fields}
+
+
 def landing(sb, actor, jar, start="/"):
     """Use a bound entry and the same cookie holder, without retaining its values."""
     from .sandbox import MANAGED_ORIGINS
@@ -263,29 +291,15 @@ def landing(sb, actor, jar, start="/"):
             res = client.get(current)
             if not res.is_redirect:
                 path = urlsplit(current).path
-                from bs4 import BeautifulSoup
-
-                headings = BeautifulSoup(res.content, "html.parser").select(
-                    "title,h1,h2,h3,h4"
-                )
                 return {
                     "actor": actor,
                     "start": start,
                     "status": res.status_code,
-                    "prompt": any(
-                        PROMPT.search(h.get_text(" ", strip=True)[:200])
-                        for h in headings
-                    ),
+                    **form_scope(res.content),
                     "gate": bool(GATE.search(path)),
                     "path": path,
                     "body_sha256": django_samples.sha(res.content),
                     "hops": len(seen),
-                    "login": bool(
-                        re.search(
-                            rb"""(?i)<input\b[^>]*\btype\s*=\s*["']?password\b""",
-                            res.content,
-                        )
-                    ),
                 }
             dest = urlsplit(urljoin(current, res.headers["location"]))
             require(

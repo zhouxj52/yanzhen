@@ -7346,15 +7346,24 @@ def verify_fixture(env,row,opt):
     version2="entry" in obs or "start" in before or "identity_probes" in env
     start=before.get("start","/")
     extra={"start"} if version2 else set()
+    scoped="password_scope" in before
+    if scoped:
+        check(version2,"身份控件摘要缺少入口版本")
+        extra.add("password_scope")
     if version2:
         entries=identity_entries(env)
         check(start in entries and digest(obs["entry"])==digest(entries[start]) and before["start"]==start
               and env["identity_probes"] and digest(env["identity_probes"][-1])==digest(before),
               "身份观察未绑定已核实的业务入口")
-    def valid(view):
+    def valid(view,expected=start):
         path=view["path"]
+        if scoped:
+            fields=view["password_scope"]
+            check(set(fields)=={"main","dialog","template"}
+                  and all(type(x) is int and x>=0 for x in fields.values())
+                  and view["login"] is bool(fields["main"]),"密码框状态与页面结构不符")
         check(set(view)=={"status","gate","actor","hops","body_sha256","path","login","prompt"}|extra
-              and view.get("start","/")==start and type(view["prompt"]) is bool
+              and view.get("start","/")==expected and type(view["prompt"]) is bool
               and (path=="/" or re.fullmatch(r"/(?:[a-zA-Z][a-zA-Z0-9_-]{0,22}/)*[a-zA-Z][a-zA-Z0-9_-]{0,22}/?",path))
               and 100<=view["status"]<=599 and type(view["login"]) is bool
               and positive_id(view["hops"]) and view["hops"]<=10
@@ -7373,6 +7382,8 @@ def verify_fixture(env,row,opt):
                 check(set(prev)=={"error","actor","start"} and re.fullmatch(r"[A-Za-z_]\w{0,99}",prev["error"]),
                       "失败的身份探针不能保留响应正文")
             else:
+                if scoped:
+                    valid(prev,prev["start"])
                 check(not(prev["gate"] and prev["prompt"] and prev["status"]==200 and not prev["login"]),
                       "已核实的邮箱入口被跳过")
     check(state["framework"]=="django" and actor in ("user","owner") and control["subject"]==obs["subject"]

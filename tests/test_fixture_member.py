@@ -135,6 +135,10 @@ async def trial(tmp_path, monkeypatch, mode):
             if mode == "not_mail"
             else "<h2>Please confirm your email</h2>"
         )
+        if mode == "dialog":
+            text += '<dialog><form><input type="password"></form></dialog>'
+        if mode == "open_dialog":
+            text += '<dialog open><input type="password"></dialog>'
         return web.Response(text=text, content_type="text/html")
 
     app = web.Application()
@@ -236,7 +240,7 @@ async def trial(tmp_path, monkeypatch, mode):
             REVIEW["verify_recovery_trial"](sb.info, history[-1], opt)
         if mode in {"nested", "nested_sample"}:
             assert history[-1]["state"] == "fixture_ready"
-        elif mode == "ready":
+        elif mode in ("ready", "dialog"):
             assert (
                 reads == [True, True, False, False, True]
                 and state["fixture_control"]["mail_delivery"] is False
@@ -262,6 +266,7 @@ async def trial(tmp_path, monkeypatch, mode):
         "no_redirect",
         "login",
         "not_mail",
+        "open_dialog",
         "query",
         "outside",
         "same",
@@ -409,3 +414,37 @@ def test_unobserved_entry_cannot_be_visited():
         }
     )
     assert list(entries) == ["/", "/workspace/"]
+
+
+@pytest.mark.parametrize(
+    "fragment,main,dialog,template",
+    [
+        ("<form><input type=password></form>", 1, 0, 0),
+        ("<input disabled type=PASSWORD>", 1, 0, 0),
+        ('<dialog open="false"><input type=password></dialog>', 1, 0, 0),
+        ('<div class="dialog" aria-hidden="true"><input type=password></div>', 1, 0, 0),
+        ("<dialog><input type=password></dialog><input type=password>", 1, 1, 0),
+        ('<template><input type="password"></template>', 0, 0, 1),
+        ('<dialog><input type="password"><input type="password"></dialog>', 0, 2, 0),
+        ('<!-- <input type="password"> -->', 0, 0, 0),
+    ],
+)
+def test_identity_form_controls_are_scoped_to_the_initial_document(
+    fragment, main, dialog, template
+):
+    v = flow.form_scope(("<h1>Please confirm your email</h1>" + fragment).encode())
+    assert v["prompt"] and v["login"] == bool(main)
+    assert v["password_scope"] == {"main": main, "dialog": dialog, "template": template}
+    assert not flow.form_scope(b"<dialog><h2>Confirm your email</h2></dialog>")[
+        "prompt"
+    ]
+
+
+def test_auxiliary_password_dialog_never_proves_user_login(tmp_path, monkeypatch):
+    _, env, calls = asyncio.run(trial(tmp_path, monkeypatch, "dialog"))
+    assert len(calls) == 1 and env["recovery"][0]["state"] == "fixture_ready"
+    row = env["recovery"][0]
+    assert row["landings"][0]["password_scope"]["dialog"] == 1
+    row["landings"][1]["password_scope"]["main"] = 1
+    with pytest.raises(ValueError):
+        REVIEW["verify_fixture"](env, row, row["options"][0])
