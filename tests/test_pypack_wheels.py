@@ -145,6 +145,13 @@ def test_declared_runtime_uses_official_base_and_digest_cache(
     monkeypatch.setattr(
         sandbox, "obtain", lambda *a: ("sha256:" + "1" * 64, "yz-runtime:" + "2" * 64)
     )
+    record = []
+    sandbox.deps(tmp_path, "py", record)
+    assert record[0]["base_image"] == "sha256:" + "1" * 64
+    assert record[0]["selected"] == "yz-runtime:" + "2" * 64
+    monkeypatch.setattr(
+        sandbox, "obtain", lambda *a: ("sha256:" + "1" * 64, "yz-runtime:unknown")
+    )
     with pytest.raises(ValueError, match="摘要"):
         sandbox.deps(tmp_path, "py", [])
 

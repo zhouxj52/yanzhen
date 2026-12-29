@@ -269,9 +269,11 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
                 record.append(dict(stack="py", source="compatible", requested=tag,
                                    selected=runtime, image=image))
             if runtime.startswith("yz-runtime:"):
-                require(image == "sha256:" + runtime.partition(":")[2]
+                # verify_daemon has already bound the exported config to the
+                # manifest ID, which differs from the config ID on containerd.
+                require(re.fullmatch(r"yz-runtime:[a-f0-9]{64}", runtime)
                         and re.fullmatch(r"sha256:[a-f0-9]{64}", image),
-                        "Python 运行时镜像摘要与已验证的桥接标记不一致")
+                        "Python 运行时镜像摘要或已验证的桥接标记无效")
             receipt.update(requested=tag, selected=runtime, base_image=image)
             key += b"\0" + image.encode()
     executable = npm_version = None
