@@ -110,7 +110,7 @@ def lineage(steps, records, actor):
         if (
             row["status"] != "executed"
             or action.get("kind") != "open"
-            or action.get("source") in {"inventory", "created_record","observed_page"}
+            or action.get("source") in {"inventory", "created_record","created_list","observed_page"}
             or not CREATE.search(action["path"])
             or row["http"] != 200
         ):

@@ -23,7 +23,7 @@ from ..verifyagent.planning import ModelClient
 from ..verifyagent.pointers import count_rows
 from ..verifyagent.schema import Probe, Run, Strict, digest, now
 from ..verifyagent.security import PolicyError, TargetPolicy
-from . import agenda, catalog_read, default_form, form_feedback, form_profile, planning_context, structured_forms, visible_sample
+from . import agenda, catalog_read, default_form, form_feedback, form_profile, planning_context, row_readback, structured_forms, visible_sample
 from .entrances import Directory
 from .exploration import path_ok, safe
 from .formats import require
@@ -135,7 +135,7 @@ def mandate(discovery, target, *, detailed=False, pathways=False):
         **({"sample_version": 1, "location_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
         **({"structured_version": 1, "submission_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"agenda_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
-        **({"composer_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
+        **({"composer_version": 1, "row_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
         **({"visible_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
         **({"pathway_version": 1,"form_profile_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"turn_window_s": 900} if detailed and discovery.get("blueprints") else {}),
@@ -249,6 +249,7 @@ def summarize(steps):
             if (
                 not count
                 or name not in writes
+                or not row_readback.list_edge(r,name)
                 or act["kind"] not in ("reload", "open", "read_api", "home", "search")
             ):
                 continue
@@ -532,13 +533,16 @@ class Explorer:
                 "模型批次计划需要已验证的用例和执行记录")
         # Old sealed policies must never silently acquire new tools.
         self.reader = None
-        self.created_records, self.trail = {}, None
+        self.created_records, self.trail, self.created_lists = {}, None, []
         require("visible_version" not in policy or (type(policy["visible_version"]) is int
                 and policy.get("pathway_version")==policy.get("sample_version")==1), "正文复查缺少授权")
         require("composer_version" not in policy or (type(policy["composer_version"]) is int
                 and policy.get("structured_version")==policy.get("pathway_version")==policy.get("submission_version")==1),
                 "默认字段缺少授权")
-        for version in ("composer_version","visible_version","form_profile_version","submission_version","location_version","sample_version","structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
+        require("row_version" not in policy or (type(policy["row_version"]) is int
+                and policy.get("location_version")==policy.get("pathway_version")==policy.get("submission_version")==policy.get("record_version")==1),
+                "列表复查缺少授权")
+        for version in ("row_version","composer_version","visible_version","form_profile_version","submission_version","location_version","sample_version","structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
             if version not in policy:
                 current.pop(version, None)
         if "record_version" not in policy:
@@ -738,6 +742,8 @@ class Explorer:
         if self.policy.get("record_version") == 1:
             from . import related_records
             bound = list(related_records.links(self.created_records, path, self.actor))
+            if self.policy.get("row_version")==1:
+                bound.extend(row_readback.list_options(self.created_lists,self.actor))
             paths = {item["path"] for item in bound}
             opts = [o for o in opts if o["kind"] != "open" or o["path"] not in paths]
             opts.extend(bound)
@@ -975,6 +981,10 @@ class Explorer:
                 r["http"] = result.status
             if act.get("source") == "created_record":
                 require(result and result.status in (200, 401, 403, 404), "独立读回没有明确响应")
+            elif act.get("source")=="created_list":
+                require(self.policy.get("row_version")==1 and result and result.status==200
+                        and result.url==tool.policy.validate(act["path"])==page.url
+                        and not result.request.redirected_from,"列表复查未取得原地址的明确响应")
             else:
                 require(result and 200 <= result.status < 400, "页面未就绪")
         elif kind=="search" and act.get("source")=="simple_query":
@@ -1058,6 +1068,9 @@ class Explorer:
                             from .record_location import redirect
                             if loc := redirect(tool, act, result):
                                 r["redirect_path"]=loc
+                            elif self.policy.get("row_version")==1:
+                                if collection:=row_readback.redirect(tool,act,result):
+                                    r["collection_return"]=collection
                         if structured:
                             r["structured_fields"]=fields
                         if prepared and submitted:
@@ -1133,6 +1146,8 @@ class Explorer:
             if self.policy.get("record_version") == 1:
                 from . import related_records
                 self.created_records = related_records.anchors(j["steps"])
+                if self.policy.get("row_version")==1:
+                    self.created_lists=[s for s in j["steps"] if row_readback.list_confirmed(s)]
                 self.trail = related_records.lineage(j["steps"], self.created_records, self.actor)
             before, menu = await self.snapshot()
             original_url = getattr(self, "last_observed_url", None)
@@ -1467,6 +1482,8 @@ class Explorer:
                     prompt["instruction"] += structured_forms.GUIDE
                     if self.policy.get("composer_version")==1:
                         prompt["instruction"] += default_form.COMPOSER_GUIDE
+                    if self.policy.get("row_version")==1:
+                        prompt["instruction"] += row_readback.ROW_GUIDE
                     if self.feedback:
                         prompt["instruction"] = prompt["instruction"].replace("evidence.writes 只代表写入已受理。", "evidence.writes 只表示操作取得响应。")
                         prompt["instruction"] += form_feedback.GUIDE
@@ -1645,7 +1662,13 @@ class Explorer:
                     self.uncertain.discard(self.destination(act))
                 if act.get("source") == "created_record":
                     row["record_read"] = after["record_read"] = related_records.observation(act, row["http"], after)
+                if act.get("source")=="created_list":
+                    require(row_readback.list_readable(act,after,row.get("http")), "列表未就绪或需要重新登录")
+                    after["list_read"]=await row_readback.read_item(
+                        self.tool,await self.page(),act,row["actor"],self.markers[act["ref"]])
                 row.update(status="executed", after=after)
+                if "collection_return" in row:
+                    await row_readback.witness(self,row,await self.page())
                 if "redirect_path" in row:
                     from .record_location import witness
                     await witness(self,row,await self.page())
@@ -1831,6 +1854,11 @@ class Explorer:
                             "读回页面不可用",
                         )
                         view, menu = await reader.ui_snapshot()
+                        if act.get("source")=="created_list":
+                            require(not response.request.redirected_from and response.url==page.url
+                                    and row_readback.list_readable(act,view,response.status),"复查列表不一致")
+                            view["list_read"]=await row_readback.read_item(
+                                reader.tool,page,act,reader.actor,write["marker"],trial["control"])
                         trial["observations"].append(view)
                         positive = view["counts"]
                         if act["kind"] == "search" and act["slot"] == slot:
@@ -1851,6 +1879,8 @@ class Explorer:
                                 )
                         require(not reader.tool.blocks, "读回含受限请求")
                     stable = positive == {slot: 1, "absent": 0}
+                    if act.get("source")=="created_list":
+                        stable &= view["list_read"]["outcome"]=="seen"
                     if len(trial["observations"]) == 4:
                         stable &= [r["counts"] for r in trial["observations"][1:]] == [
                             {slot: n, "absent": 0} for n in [1, 0, 1]

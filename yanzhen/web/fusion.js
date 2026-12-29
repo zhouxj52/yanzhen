@@ -1122,6 +1122,7 @@ function formNote(row) {
   if (row.action?.kind === "create" && row.authorization) {
     const submitted = row.status === "executed" && row.form_proof?.payload_checked;
     const repeated = submitted && (row.table_probe?.state === "returned" ||
+      (row.list_probe?.reads?.length===2 && row.list_probe.reads.every(o=>o.outcome==="seen")) ||
       (row.location_reads?.length === 2 && row.location_reads.every(o => o.outcome === "same")));
     if (!submitted) parts.push("提交结果未确认");
     else if (!repeated) {
@@ -1300,6 +1301,8 @@ function draftTraces(s) {
       notes.push(v.path+" 已显示，"+(v.denied||[]).length+" 次后台请求受限。仅作入口线索。");
     }
     if (formNote(r)) notes.push(formNote(r));
+    if (done && r.after?.list_read) notes.push("另一身份复查 · "+(r.after.list_read.outcome==="seen"?"行内唯一匹配":"未确认记录"));
+    if (done && r.list_probe) notes.push("列表复查 "+r.list_probe.reads.filter(o=>o.outcome==="seen").length+" / 2 次匹配");
     if (done && r.location_reads) notes.push("对象复查 "+r.location_reads.filter(o=>o.outcome==="same").length+" / 2 次匹配");
     if (done && r.after?.sample) notes.push(sampleNote(r));
     if (done && read) notes.push(read.slot + " · 页面命中 " + read.matches + " 次");
@@ -1545,6 +1548,16 @@ function explorationPanel(s) {
     (r.record_read?'<p>'+esc(r.record_read.slot+" · "+(readStates[r.record_read.state]||"结果未确认")+" · HTTP "+r.record_read.status+" · "+r.record_read.matches+" 个标记")+'</p>':"")+
     (formNote(r)?'<p>'+esc(formNote(r))+'</p>':"")+
     (r.form_proof?.payload_checked?'<p>'+esc("表单字段已核对 · "+r.form_proof.field+" · HTTP "+r.form_proof.status)+'</p>':"")+
+    (r.after?.list_read ? details("另一身份复查列表",[{
+      角色:r.after.list_read.actor,地址:r.after.list_read.path,标记:r.after.list_read.slot,
+      记录命中:r.after.list_read.matches[0],未提交对照命中:r.after.list_read.matches[1],
+      结果:r.after.list_read.outcome==="seen"?"唯一匹配":"未确认"
+    }]) : "")+
+    (r.list_probe ? details("创建后复查列表",r.list_probe.reads.map((o,i)=>({
+      次序:i+1,角色:o.actor,地址:o.path,响应:o.status || "未取得",
+      可见记录行:o.rows ?? "未知",记录命中:o.matches?.[0] ?? "未知",未提交对照命中:o.matches?.[1] ?? "未知",
+      结果:({seen:"唯一匹配",unverified:"未确认",unavailable:"读取受阻"})[o.outcome]
+    }))) : "")+
     (r.location_reads ? details("创建后复查对象",r.location_reads.map((o,i)=>({
       次序:i+1,角色:o.actor,地址:o.path,响应:o.status || "未取得",
       标题比对:({same:"唯一匹配", difference:"不匹配",denied:"未获访问权限",unavailable:"未核实"})[o.outcome]

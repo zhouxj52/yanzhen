@@ -8,6 +8,7 @@ creation at that destination. An uncertain delivery is never replayed.
 from __future__ import annotations
 
 from ..verifyagent.schema import digest
+from .row_readback import list_confirmed
 
 GUIDE = (
     "now.form_signals 是可见表单的形状，不含字段值。missing 是未填必填项，"
@@ -83,6 +84,8 @@ def submission_phase(row):
         return "awaiting_read"
     marker = digest(row["marker"])
     reads = row.get("location_reads") or []
+    if list_confirmed(row):
+        return "fresh_read"
     table = row.get("table_probe") or {}
     if (
         action.get("source") == "prepared_form"

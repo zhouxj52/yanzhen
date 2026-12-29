@@ -4,6 +4,7 @@ from collections import Counter
 
 from ..verifyagent.schema import digest
 from .business_plan import batch_diagnoses
+from .row_readback import list_confirmed
 
 
 # BEGIN DRAFT TRACE
@@ -89,6 +90,7 @@ def draft_evidence(s, p):
         if (
             (step.get("record_read") or {}).get("state") == "observed"
             or (step.get("object_receipt") or {}).get("same") is True
+            or list_confirmed(step)
             or (step.get("table_probe") or {}).get("state") == "returned"
             or (
                 sample.get("state") == "same"

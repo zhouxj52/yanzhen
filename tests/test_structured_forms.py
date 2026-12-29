@@ -84,6 +84,12 @@ async def site(
                 gets.append(req.cookies.get("role"))
             title = writes[0][1]["title"]
             html = "<article><h2>" + title + "</h2></article>"
+            if mode.startswith("rows"):
+                html = f"<main><ul><li>{title}</li></ul></main>"
+                if (mode == "rows-echo" and len(gets) == 4) or (
+                    mode == "rows-late" and len(gets) == 5
+                ):
+                    html = f'<main><p class="toast">{title}</p></main>'
             if mode == "duplicate":
                 html += html
             if mode == "stale" and len(gets) > 1:
@@ -141,7 +147,15 @@ async def site(
                         and v.get("kind") == "switch"
                         and v["actor"] == "reader"
                     )
-                    or (step == 4 and v.get("source") == "created_record")
+                    or (
+                        step == 4
+                        and v.get("source")
+                        == (
+                            "created_list"
+                            if mode.startswith("rows")
+                            else "created_record"
+                        )
+                    )
                 ),
                 0,
             )
@@ -175,6 +189,16 @@ async def site(
             if profile:
                 return before, menu
             return [x for x in menu if x["kind"] == "create"]
+        if mode.startswith("rows"):
+
+            class NoAdvice:
+                async def begin(self, group, journal):
+                    return None
+
+                async def close_batch(self, *args):
+                    pass
+
+            agent.planner = NoAdvice()
         await agent.run(j)
         verify["verify_pilot_inputs"](policy, d, j)
         for i, row in enumerate(j["steps"]):
@@ -466,3 +490,47 @@ def test_no_submit_feedback_on_unverified_receipt():
     legacy.pop("submission_version")
     with pytest.raises((ValueError, AssertionError)):
         verify["review_feedback"](legacy, r, [], set())
+
+
+def test_new_row_offered_to_peer_and_independently_replayed():
+    visits = []
+    policy, j, writes = asyncio.run(
+        site(mode="rows", redirect="/entries", gets=visits, profile=True)
+    )
+    assert len(writes) == 1
+    assert visits == ["author", "author", "author", "other", "other"], (
+        visits,
+        [(r.get("reason"), r.get("status")) for r in j["steps"]],
+    )
+    assert policy["row_version"] == 1
+    assert j["steps"][3]["action"]["source"] == "created_list"
+    assert j["replays"][0]["edge"]["reader"] == "reader"
+    assert j["replays"][0]["edge"]["cross_session"] is True
+    assert j["replays"][0]["state"] == "reobserved"
+    j["readbacks"] = pilot.summarize(j["steps"])
+    verify["verify_replays"](j)
+    control = j["steps"][3]["after"]["list_read"]["control"]
+    obs = j["replays"][0]["observations"][0]["list_read"]
+    assert control != obs["control"]
+    obs["matches"] = [0, 0]
+    with pytest.raises(ValueError):
+        verify["verify_replays"](j)
+
+
+@pytest.mark.parametrize("mode", ["rows-echo", "rows-late"])
+def test_peer_echo_is_not_a_row(mode):
+    visits = []
+    _, j, writes = asyncio.run(
+        site(mode=mode, redirect="/entries", gets=visits, profile=True)
+    )
+    assert len(writes) == 1
+    j["readbacks"] = pilot.summarize(j["steps"])
+    verify["verify_replays"](j)
+    if mode == "rows-echo":
+        assert j["steps"][3]["after"]["counts"] == {"R1": 1}
+        assert not j["readbacks"] and not j["replays"]
+    else:
+        assert j["replays"][0]["state"] == "review"
+        j["replays"][0]["state"] = "reobserved"
+        with pytest.raises(ValueError):
+            verify["verify_replays"](j)

@@ -3895,6 +3895,8 @@ def submission_phase(row):
         return "awaiting_read"
     marker = digest(row["marker"])
     reads = row.get("location_reads") or []
+    if list_confirmed(row):
+        return "fresh_read"
     table = row.get("table_probe") or {}
     if (
         action.get("source") == "prepared_form"
@@ -3923,7 +3925,7 @@ def submission_phase(row):
         )
     ):
         return "fresh_read"
-    if after.get("path") in {before.get("path"),action["path"]} and any(
+    if after.get("path") in {before.get("path"), action["path"]} and any(
         x["flagged"] or x["messages"] for x in after.get("form_signals", [])
     ):
         return "form_feedback"
@@ -4030,6 +4032,268 @@ def valid_profile(view):
 
 
 # END FORM PROFILE
+
+
+# BEGIN ROW PROOF
+ROW_GUIDE = (
+    "创建后若自动回到列表，系统会用两个全新会话分别查找唯一记录和未提交的对照。"
+    "created_list 是另一身份可独立复查该列表的入口。只记录实际可见性，"
+    "列表未出现可能由筛选、分页或身份差异引起，不据此断言权限或验收通过。"
+)
+
+
+def list_path(action, path):
+    if (
+        action.get("kind") != "create"
+        or action.get("source") not in ("structured_form", "blank_form")
+        or not surface_safe(path)
+        or re.search(r"(?i)install|sign.?out", path)
+    ):
+        return False
+    original = action.get("path", "").rstrip("/")
+    return re.sub(r"(?i)/(?:new|create|add)$", "", original) == path.rstrip("/")
+
+
+def list_redirect(row):
+    action = row.get("action") or {}
+    path = row.get("collection_return")
+    proof = row.get("form_proof") or {}
+    return bool(
+        list_path(action, path)
+        and "redirect_path" not in row
+        and "authorization" in row
+        and row.get("http") in (302, 303)
+        and re.fullmatch(r"qa-[0-9a-f]{16}", row.get("marker", ""))
+        and proof.get("payload_checked") is True
+        and proof.get("status") == row["http"]
+        and proof.get("actor") == row.get("actor")
+        and proof.get("marker_sha256") == digest(row["marker"])
+        and proof.get("path") == action.get("path")
+    )
+
+
+def list_candidate(row):
+    after = row.get("after") or {}
+    return bool(
+        list_redirect(row)
+        and row.get("status") == "executed"
+        and after.get("actor") == row["actor"]
+        and after.get("path") == row["collection_return"]
+        and after.get("counts", {}).get(row["action"]["slot"], 0) > 0
+        and not any(after.get(k) for k in ("busy", "identity_prompt", "view_id"))
+        and not (after.get("scene") or {}).get("busy")
+    )
+
+
+def list_binding(row, receipt):
+    return digest(
+        [
+            row["authorization"],
+            row["action"],
+            row["form_proof"],
+            {k: v for k, v in receipt.items() if k != "chain"},
+        ]
+    )
+
+
+def list_outcome(obs):
+    # A flash message, a loose substring or a duplicate row cannot attest a record.
+    return (
+        "seen"
+        if (obs["rows"] > 0 and obs["matches"] == obs["visible"] == [1, 0])
+        else "unverified"
+    )
+
+
+def list_receipt_valid(row):
+    if not list_candidate(row):
+        return False
+    rec = row.get("list_probe")
+    if not isinstance(rec, dict) or set(rec) != {
+        "path",
+        "actor",
+        "slot",
+        "marker",
+        "control",
+        "reads",
+        "chain",
+    }:
+        return False
+    reads = rec["reads"]
+    if not (
+        rec["actor"] == row["actor"]
+        and rec["path"] == row["collection_return"]
+        and rec["slot"] == row["action"]["slot"]
+        and rec["marker"] == digest(row["marker"])
+        and isinstance(rec["control"], str)
+        and re.fullmatch(r"[a-f0-9]{64}", rec["control"])
+        and rec["control"] != rec["marker"]
+        and isinstance(reads, list)
+        and len(reads) in (1, 2)
+        and rec["chain"] == list_binding(row, rec)
+    ):
+        return False
+    contexts = set()
+    for i, obs in enumerate(reads):
+        base = {"actor", "path", "context", "outcome"}
+        if not (
+            isinstance(obs, dict)
+            and base <= obs.keys()
+            and obs["actor"] == rec["actor"]
+            and obs["path"] == rec["path"]
+            and isinstance(obs["context"], str)
+            and re.fullmatch(r"[a-f0-9]{32}", obs["context"])
+            and obs["context"] not in contexts
+        ):
+            return False
+        contexts.add(obs["context"])
+        if obs["outcome"] == "unavailable":
+            return (
+                i == len(reads) - 1
+                and set(obs) == base | {"reason"}
+                and obs["reason"]
+                in ("navigation", "restricted", "unstable", "error", "timeout")
+            )
+        if not (
+            set(obs) == base | {"rows", "matches", "visible", "status"}
+            and type(obs["status"]) is int
+            and obs["status"] == 200
+            and type(obs["rows"]) is int
+            and obs["rows"] >= 0
+            and all(
+                type(obs[k]) is list
+                and len(obs[k]) == 2
+                and all(type(n) is int and n >= 0 for n in obs[k])
+                for k in ("matches", "visible")
+            )
+            and max(obs["matches"]) <= obs["rows"]
+            and obs["outcome"] == list_outcome(obs)
+        ):
+            return False
+        if obs["outcome"] != "seen":
+            return i == len(reads) - 1
+    return len(reads) == 2
+
+
+def list_confirmed(row):
+    return bool(
+        row.get("list_probe")
+        and list_receipt_valid(row)
+        and all(r["outcome"] == "seen" for r in row["list_probe"]["reads"])
+    )
+
+
+def list_options(records, actor):
+    # Only the most recent attested marker for a path needs a menu entry.
+    paths = set()
+    for row in reversed(records):
+        path = row["collection_return"]
+        if row["actor"] == actor or path in paths:
+            continue
+        slot = row["action"]["slot"]
+        paths.add(path)
+        yield {
+            "kind": "open",
+            "source": "created_list",
+            "path": path,
+            "created": row["call"],
+            "ref": slot,
+            "label": "独立复查列表 " + slot,
+        }
+
+
+def list_readable(action, after, status):
+    return bool(
+        status == 200
+        and after.get("path") == action["path"]
+        and not any(after.get(k) for k in ("busy", "identity_prompt", "view_id"))
+        and not (after.get("scene") or {}).get("busy")
+    )
+
+
+def list_item_valid(action, actor, proof, marker, control=None):
+    if not isinstance(proof, dict) or set(proof) != {
+        "actor",
+        "path",
+        "slot",
+        "marker",
+        "control",
+        "matches",
+        "visible",
+        "rows",
+        "outcome",
+    }:
+        return False
+    negative = proof["control"]
+    return bool(
+        proof["actor"] == actor
+        and proof["path"] == action["path"]
+        and proof["slot"] == action["ref"]
+        and proof["marker"] == digest(marker)
+        and isinstance(negative, str)
+        and re.fullmatch("[0-9a-f]{64}", negative)
+        and negative != proof["marker"]
+        and (control is None or negative == digest(control))
+        and type(proof["rows"]) is int
+        and proof["rows"] >= 0
+        and all(
+            type(proof[k]) is list
+            and len(proof[k]) == 2
+            and all(type(n) is int and n >= 0 for n in proof[k])
+            for k in ("matches", "visible")
+        )
+        and max(proof["matches"]) <= proof["rows"]
+        and proof["outcome"] == list_outcome(proof)
+    )
+
+
+def list_edge(row, slot):
+    action = row.get("action") or {}
+    if action.get("source") != "created_list":
+        return True
+    after = row.get("after") or {}
+    return (
+        slot == action["ref"]
+        and after["counts"].get(slot) == 1
+        and (after.get("list_read") or {}).get("outcome") == "seen"
+    )
+
+
+# END ROW PROOF
+
+def review_list(policy, step, prior):
+    options = [x for x in step.get("choices",[]) if x.get("source")=="created_list"]
+    action = step.get("action") or {}
+    after=step.get("after") or {}
+    if "list_read" in after:
+        check(action.get("source")=="created_list" and step.get("status")=="executed",
+              "无列表复查操作的记录")
+    if not (options or action.get("source")=="created_list"
+            or "collection_return" in step or "list_probe" in step):
+        return
+    check(type(policy.get("row_version")) is int and policy["row_version"]==1
+          and policy.get("location_version")==policy.get("record_version")==policy.get("submission_version")==1,
+          "没有复查创建列表的授权")
+    if "collection_return" in step or "list_probe" in step:
+        check(list_redirect(step),"列表地址与创建回执不一致")
+        if list_candidate(step) or "list_probe" in step:
+            check(list_receipt_valid(step),"创建后复查列表的观察记录不一致")
+    if options:
+        writes=[r for r in prior if list_confirmed(r)]
+        allowed=list(list_options(writes,step["actor"]))
+        check(len({o["path"] for o in options})==len(options) and all(
+            type(o["created"]) is int and o in allowed for o in options),
+            "复查列表未绑定到不同身份已核实的写入")
+    if action.get("source")=="created_list":
+        check(action in options and (step.get("status")!="executed"
+              or list_readable(action,step["after"],step.get("http"))),
+              "独立复查列表没有取得原地址的有效响应")
+        if step.get("status")=="executed":
+            source=next(w for w in writes if w["call"]==action["created"])
+            check(step["actor"]==after.get("actor") and list_item_valid(action,step["actor"],
+                  after.get("list_read"),source["marker"]) and
+                  after["list_read"]["control"]!=source["list_probe"]["control"],
+                  "另一身份的列表复查缺乏独立对照")
 
 
 def review_feedback(policy, step, submissions, locked):
@@ -4454,6 +4718,11 @@ def verify_pilot_inputs(policy, discovery, j):
         check(type(policy["submission_version"]) is int and policy["submission_version"]==1
               and policy.get("structured_version")==1 and policy.get("agenda_version")==1,
               "未授权的表单提交反馈")
+    if "row_version" in policy:
+        check(type(policy["row_version"]) is int and policy["row_version"]==1
+              and policy.get("location_version")==policy.get("pathway_version")==policy.get("record_version")==policy.get("submission_version")==1
+              and (not j.get("instructions") or ROW_GUIDE in j["instructions"]),
+              "列表复查缺少授权")
     if "composer_version" in policy:
         check(type(policy["composer_version"]) is int and policy["composer_version"]==1
               and policy.get("pathway_version")==policy.get("submission_version")==policy.get("structured_version")==1
@@ -4841,6 +5110,7 @@ def review_related_records(policy, step, prior):
     version = policy.get("record_version")
     action = step.get("action") or {}
     review_location(policy,step)
+    review_list(policy,step,prior)
     related = [x for x in step["choices"] if x.get("source") in ("new_draft", "created_record")]
     if not related and not step.get("record_read") and not (step.get("after") or {}).get("record_read"):
         return
@@ -4873,7 +5143,7 @@ def review_related_records(policy, step, prior):
                            and (r.get("action") or {}).get("kind") != "switch"), None)
             check(before and owner == step["actor"] and option["arrived"] == before["call"]
                   and before["status"] == "executed" and before["action"]["kind"] == "open"
-                  and before["action"].get("source") not in ("inventory","created_record","observed_page")
+                  and before["action"].get("source") not in ("inventory","created_record","created_list","observed_page")
                   and before["http"] == 200 and before["before"]["path"].rstrip("/") == record
                   and before["action"]["path"].startswith(record + "/")
                   and re.search("(?i)/(?:create|new|add)(?:[-/][a-z][a-z_-]*)?/?$",before["action"]["path"])
@@ -5888,6 +6158,7 @@ def verify_pilot(s, p):
             if (
                 count
                 and slot in writes
+                and list_edge(r,slot)
                 and kind in ("open", "reload", "home", "search", "read_api")
             ):
                 first, writer = writes[slot]
@@ -6032,8 +6303,19 @@ def verify_replays(j):
         expected = [
             {slot: v, "absent": 0} for v in ([1, 1, 0, 1] if len(counts) == 4 else [1])
         ]
+        repeated=counts==expected
+        if act.get("source")=="created_list":
+            written=j["steps"][edge["write"]-1]
+            check(edge["slot"]==act["ref"] and written["call"]==act["created"] and list_confirmed(written)
+                  and list_readable(act,obs[0],200) and list_item_valid(act,edge["reader"],
+                  obs[0].get("list_read"),written["marker"],r["control"])
+                  and digest(r["control"]) not in {written["list_probe"]["control"],read_step["after"]["list_read"]["control"]},
+                  "全新会话未独立复查列表行")
+            repeated &= obs[0]["list_read"]["outcome"]=="seen"
+        else:
+            check(not any("list_read" in x for x in obs),"不应包含列表行复查")
         check(
-            r["state"] == ("reobserved" if counts == expected else "review"),
+            r["state"] == ("reobserved" if repeated else "review"),
             "复读结论不符",
         )
 
@@ -14404,6 +14686,7 @@ def draft_evidence(s, p):
         if (
             (step.get("record_read") or {}).get("state") == "observed"
             or (step.get("object_receipt") or {}).get("same") is True
+            or list_confirmed(step)
             or (step.get("table_probe") or {}).get("state") == "returned"
             or (
                 sample.get("state") == "same"

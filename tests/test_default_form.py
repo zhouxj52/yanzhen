@@ -9,7 +9,7 @@ import pytest
 from aiohttp import web
 
 from yanzhen.acceptanything import default_form as df
-from yanzhen.acceptanything import pilot
+from yanzhen.acceptanything import pilot, row_readback
 from yanzhen.verifyagent.projects import MANAGED_ORIGINS
 from yanzhen.verifyagent.schema import Target, digest
 from yanzhen.verifyagent.sessions import bind, expire
@@ -40,17 +40,41 @@ FLOW = {
 }
 
 
-async def attempt(body=FORM, *, submit=False, legacy=False):
-    writes = []
+async def attempt(body=FORM, *, submit=False, legacy=False, listing=None):
+    writes, sessions = [], []
 
     async def page(req):
         if req.method == "POST":
             writes.append(dict(await req.post()))
+            if listing:
+                raise web.HTTPSeeOther("/lists/groups/")
             raise web.HTTPFound("/lists/groups/29/")
         if req.path == "/":
             html = '<a href="' + PAGE + '">Add group</a>'
         elif req.path == PAGE:
             html = body
+        elif writes and req.path == "/lists/groups/":
+            sessions.append(req.cookies.get("page_seen"))
+            title = writes[-1]["title_en"]
+            row = "<tr><td><a href='/lists/groups/29/'>" + title + "</a></td></tr>"
+            if listing == "stale" and len(sessions) >= 3:
+                row = ""
+            if listing == "duplicate":
+                row += row
+            if listing == "login" and len(sessions) > 1:
+                row = "<input type=password>"
+            if listing == "flash" and len(sessions) > 1:
+                row = "<div role=alert>" + title + "</div>"
+            if listing == "redirect" and len(sessions) > 1:
+                raise web.HTTPFound("/lists/groups/29/")
+            if listing == "denied" and len(sessions) > 1:
+                raise web.HTTPForbidden()
+            response = web.Response(
+                text="<main><table><tbody>" + row + "</tbody></table></main>",
+                content_type="text/html",
+            )
+            response.set_cookie("page_seen", "1")
+            return response
         elif writes and req.path == "/lists/groups/29/":
             html = "<h1>" + writes[-1]["title_en"] + "</h1>"
         else:
@@ -102,6 +126,12 @@ async def attempt(body=FORM, *, submit=False, legacy=False):
             row.update(status="blocked", error=type(exc).__name__)
         else:
             row.update(status="executed")
+            if listing:
+                row["authorization"] = digest(["test", choice])
+                row["call"] = 3
+                row["after"], _ = await ctl.ui_snapshot()
+                await row_readback.witness(ctl, row, p)
+                return writes, policy, row, sessions
         return writes, policy, row
     finally:
         await ctl.tool.close()
@@ -230,3 +260,159 @@ def test_default_types_are_unambiguous():
         ("toggle", "yes"),
     ]:
         assert df.composer_default(field, value) is None
+
+
+@pytest.fixture(scope="module")
+def listed_write():
+    return asyncio.run(attempt(submit=True, listing="normal"))
+
+
+def test_persisted_row_in_two_fresh_browsers(listed_write):
+    writes, policy, row, sessions = listed_write
+    assert len(writes) == 1 and sessions == [None, None, None]
+    assert row_readback.list_confirmed(row), row
+    review["review_list"](policy, row, [])
+    assert (
+        pilot.form_feedback.submission_phase(row)
+        == review["submission_phase"](row)
+        == "fresh_read"
+    )
+    assert not list(row_readback.list_options([row], "editor"))
+    (option,) = row_readback.list_options([row], "reviewer")
+    peer = {
+        "actor": "reviewer",
+        "choices": [option],
+        "action": option,
+        "status": "executed",
+        "http": 200,
+        "after": {"actor": "reviewer", "path": "/lists/groups/"},
+    }
+    proof = peer["after"]["list_read"] = {
+        "actor": "reviewer",
+        "path": option["path"],
+        "slot": option["ref"],
+        "marker": digest(row["marker"]),
+        "control": digest("qa-1234567812345678"),
+        "rows": 1,
+        "visible": [1, 0],
+        "matches": [1, 0],
+        "outcome": "seen",
+    }
+    review["review_list"](policy, peer, [row])
+    for patch in [
+        {"actor": "editor"},
+        {"http": 302},
+        {"after": {"path": "/other/"}},
+        {"after": dict(peer["after"], identity_prompt=True)},
+        {"after": dict(peer["after"], view_id=5)},
+        {
+            "after": dict(
+                peer["after"],
+                list_read=dict(proof, control=row["list_probe"]["control"]),
+            )
+        },
+        {"after": dict(peer["after"], list_read=dict(proof, matches=[0, 0]))},
+        {"after": dict(peer["after"], list_read=dict(proof, actor="editor"))},
+    ]:
+        with pytest.raises(ValueError):
+            review["review_list"](policy, {**peer, **patch}, [row])
+    with pytest.raises(ValueError):
+        review["review_list"](policy, peer, [])
+    with pytest.raises(ValueError):
+        review["review_list"]({}, row, [])
+
+
+@pytest.mark.parametrize(
+    "mode", ["flash", "duplicate", "stale", "login", "denied", "redirect"]
+)
+def test_index_without_stable_unique_match(mode):
+    writes, policy, row, sessions = asyncio.run(attempt(submit=True, listing=mode))
+    assert len(writes) == 1 and sessions == [None] * (3 if mode == "stale" else 2)
+    assert not row_readback.list_confirmed(row)
+    assert row["list_probe"]["reads"][-1]["outcome"] != "seen"
+    assert (
+        pilot.form_feedback.submission_phase(row)
+        == review["submission_phase"](row)
+        == "echo"
+    )
+    review["review_list"](policy, row, [])
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "no_probe",
+        "context",
+        "count",
+        "control",
+        "actor",
+        "path",
+        "status",
+        "visible",
+        "incomplete",
+        "wrong_form",
+        "unrelated",
+        "echo",
+        "body",
+        "source",
+    ],
+)
+def test_resealed_claims_are_checked_independently(listed_write, change):
+    _, policy, original, _ = listed_write
+    row = deepcopy(original)
+    rec = row["list_probe"]
+    a, b = rec["reads"]
+    if change == "no_probe":
+        del row["list_probe"]
+    if change == "context":
+        b["context"] = a["context"]
+    if change == "count":
+        b["matches"][0] = True
+    if change == "control":
+        b["matches"][1] = 1
+    if change == "actor":
+        b["actor"] = "manager"
+    if change == "path":
+        b["path"] = "/another/"
+    if change == "status":
+        b["status"] = 201
+    if change == "visible":
+        a["visible"][0] = 2
+    if change == "incomplete":
+        rec["reads"].pop()
+    if change == "wrong_form":
+        row["form_proof"]["marker_sha256"] = digest("substitute")
+    if change == "unrelated":
+        row["collection_return"] = rec["path"] = "/another/"
+    if change == "echo":
+        rec["control"] = rec["marker"]
+    if change == "body":
+        rec["reads"][1]["text"] = "plaintext"
+    if change == "source":
+        row["action"]["source"] = "other"
+    rec["chain"] = row_readback.list_binding(row, rec)
+    assert not row_readback.list_confirmed(row)
+    with pytest.raises(ValueError):
+        review["review_list"](policy, row, [])
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/lists/",
+        "/lists/groups/private",
+        "/lists/groups/?q=a",
+        "/lists/groups/?",
+        "//lists/groups",
+        "/lists/groups/123/",
+        "/lists/%67roups/",
+        "/lists/groups/../groups/",
+        "/lists/groups/#x",
+        "https://example.org/lists/groups/",
+    ],
+)
+def test_only_the_original_collection_is_a_read_target(path):
+    act = {"source": "blank_form", "kind": "create", "path": PAGE}
+    for test in (review["list_path"], row_readback.list_path):
+        assert test(act, "/lists/groups/") and not test(act, path)
+        assert not test(dict(act, path="/account/groups/new/"), "/account/groups/")
