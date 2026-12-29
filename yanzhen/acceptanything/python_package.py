@@ -557,7 +557,7 @@ def bind_plugins(requested, options, result):
     except (TypeError, AttributeError, json.JSONDecodeError):
         raise ValueError("无法核对已安装的 pytest 插件元数据") from None
     selected = list(options)
-    for plugin in dict.fromkeys([*requested["local"], *modules]):
+    for plugin in dict.fromkeys([*sorted(requested["local"]), *modules]):
         if plugin not in selected:
             selected.extend(["-p", plugin])
     return selected

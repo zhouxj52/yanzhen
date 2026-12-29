@@ -418,10 +418,10 @@ RUN --network=none python -m pip wheel --no-index --no-build-isolation --no-deps
     )
 
 
-def flask_entry(root):
+def flask_entry(root, diagnostics=None):
     from .python_flask import flask_entry as resolve
 
-    return resolve(root)
+    return resolve(root, diagnostics)
 
 
 def inferred_apps(root):

@@ -1271,7 +1271,13 @@ class Sandbox:
                     scripts[name] = (path, rel)
                     continue
                 launch = asgi(path, s)
-                flask_app = None if launch or s.get("command") else flask_entry(path)
+                entry_issues = []
+                flask_app = None if launch or s.get("command") else flask_entry(path, entry_issues)
+                if entry_issues:
+                    self.issues.extend(name + " " + msg for msg in entry_issues)
+                    # A missing web binding does not invalidate the native suite.
+                    python_image(path)
+                    continue
                 if flask_app:
                     launch = (
                         [

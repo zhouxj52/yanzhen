@@ -523,3 +523,44 @@ def test_intake_binds_plugin_declarations_and_rejects_drift(sample, monkeypatch)
     assert "wheel" in unresolved["runners"]
     with pytest.raises(ValueError, match="夹具插件"):
         package.bound_plugins(unresolved, root)
+
+
+def test_declared_group_with_missing_arguments_does_not_launch_decoy(
+    sample, monkeypatch
+):
+    write(sample, "other.py", "from flask import Flask\napp=Flask(__name__)")
+    write(sample, "engine/web/main.py", APP.replace("debug=False", "debug"))
+    diagnostics = []
+    assert flask_entry(sample, diagnostics) is None and "无参" in diagnostics[0]
+    monkeypatch.setattr(sandbox, "deps", lambda *a, **kw: "prepared")
+    sb = SimpleNamespace(
+        root=sample,
+        primary=None,
+        ui=None,
+        issues=[],
+        project={"runners": {"wheel": None, "pytest": None}, "provenance": {}},
+        info={"dependencies": [], "services": []},
+        start=lambda *a, **kw: pytest.fail("wrong target"),
+        library_service=lambda *a, **kw: pytest.fail(
+            "cannot fall back to generic library"
+        ),
+    )
+    with pytest.raises(ValueError, match="未启动"):
+        sandbox.Sandbox.launch_apps(sb, [("main", sample, {})])
+    assert "无参" in sb.issues[0]
+    assert sb.project["runners"] == {"wheel": "prepared", "pytest": "prepared"}
+
+
+def test_multiple_aliases_have_stable_order_across_archive_roundtrip():
+    requested = {
+        "local": {"zz": "example.z", "aa": "example.a"},
+        "providers": [],
+        "required": [],
+    }
+    reply = json.dumps([{}, {"aa": ["example.a"], "zz": ["example.z"]}])
+    archived = json.loads(json.dumps(requested, sort_keys=True))
+    assert (
+        package.bind_plugins(requested, [], reply)
+        == package.bind_plugins(archived, [], reply)
+        == ["-p", "aa", "-p", "zz"]
+    )

@@ -85,6 +85,7 @@ class FlaskTree:
     def __init__(self, root):
         self.root = root
         self.modules = {}
+        self.unresolved = False
 
     def load(self, module):
         if module not in self.modules:
@@ -167,6 +168,12 @@ class FlaskTree:
         ):
             return self.factory(target, (*seen, ref))
 
+    def callback(self, ref):
+        result = self.factory(ref)
+        if not result:
+            self.unresolved = True
+        return result
+
     def group(self, ref):
         module, fn, imports, _ = self.lookup(ref)
         if isinstance(fn, ast.FunctionDef):
@@ -186,9 +193,7 @@ class FlaskTree:
         else:
             return None
         if group == "flask.cli.FlaskGroup":
-            return self.factory(_bind(_keyword(call, "create_app"), module, imports))
-        if _keyword(call, "create_app"):
-            return None
+            return self.callback(_bind(_keyword(call, "create_app"), module, imports))
         mod, cls, cls_imports, _ = self.lookup(group)
         if (
             not isinstance(cls, ast.ClassDef)
@@ -202,7 +207,8 @@ class FlaskTree:
             for s in cls.body
             if isinstance(s, ast.FunctionDef) and s.name == "__init__"
         ]
-        if len(init) != 1:
+        if len(init) != 1 or _keyword(call, "create_app"):
+            self.unresolved = True
             return None
         calls = [
             s.value
@@ -215,9 +221,11 @@ class FlaskTree:
             and _ref(s.value.func.value.func) == "super"
         ]
         if len(calls) == 1:
-            return self.factory(
+            return self.callback(
                 _bind(_keyword(calls[0], "create_app"), mod, cls_imports)
             )
+        self.unresolved = True
+        return None
 
     def declared(self):
         project = metadata(self.root).get("project", {})
@@ -253,9 +261,8 @@ class FlaskTree:
                     if isinstance(assigned, ast.Name) and isinstance(
                         node.value, ast.Call
                     ):
-                        if self.lookup(module + "." + assigned.id)[
-                            1
-                        ] is node and self.flask_class(
+                        _, binding, _, _ = self.lookup(module + "." + assigned.id)
+                        if binding is node and self.flask_class(
                             _bind(node.value.func, module, imports)
                         ):
                             entries.add(module + ":" + assigned.id)
@@ -269,10 +276,20 @@ class FlaskTree:
         return entries
 
 
-def flask_entry(root: Path):
+def flask_entry(root: Path, diagnostics=None):
     tree = FlaskTree(root)
     try:
-        found = tree.declared() or tree.conventional()
+        found = tree.declared()
+        if tree.unresolved:
+            if diagnostics is not None:
+                diagnostics.append("Flask CLI 已声明，但缺少可核对的项目内无参应用工厂")
+            return None
+        if not found:
+            found = tree.conventional()
     except (OSError, AttributeError, ValueError, TypeError, RecursionError):
         return None
-    return next(iter(found)) if len(found) == 1 else None
+    if len(found) == 1:
+        return next(iter(found))
+    if found and diagnostics is not None:
+        diagnostics.append("存在多个 Flask 应用入口，需要明确选择")
+    return None
