@@ -56,7 +56,7 @@ SURFACE_RULE = (
 SURFACE_EXCLUDE = re.compile(
     r"(?i)account|profile|users?|permissions?|identit|password|login|signup|sign-in|register|logout|"
     r"onboarding|invite|enrol|trash|recover|restore|admin|e?mail|notify|notification|auth|session|"
-    r"download|upload|export|import|private|secret|token|key|callback|test|external|redirect|"
+    r"download|upload|export|import|private|secret|token|key|callback|(?:^|/)test(?:s|ing)?(?:/|[-_]|$)|external|redirect|"
     r"config|setting|prefere|webhook|billing|pay|checkout|buy|purchase|transaction|"
     r"activate|update|commit|archive|delete|remove|leave|reset|cancel|purge|erase|clear|revoke|join|"
     r"enable|disable|assign|submit(?:/|$)|refresh|subscribe|send|trigger|confirm|publish|"

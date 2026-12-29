@@ -900,13 +900,21 @@ function recoveryPanel(s) {
       details("冻结用例与执行记录",{contract,result:test})+'</div>');
   }
   const lookup=s.automation?.lookup, trial=s.lookup_result;
+  const survey=s.automation?.search_survey;
+  if(survey?.observed?.length){
+    const explain={redirected:"跳转",not_ready:"未就绪",identity:"需要身份验证",unavailable:"未能读取",
+      restricted:"请求受限",no_search:"无可用检索控件",needs_records:"缺少可区分的记录",available:"已看到搜索入口"};
+    const rows=survey.observed.map(x=>[x.actor,x.entry,x.http?"HTTP "+x.http:null,explain[x.state]||"观察中",x.error].filter(Boolean).join(" · "));
+    html+=card("检索入口",'<div class="basis">'+esc(Object.entries(survey.counts||{}).map(([k,n])=>explain[k]+" "+n).join("　"))+
+      '<details><summary>各身份和页面</summary><pre>'+esc(rows.join("\n"))+'</pre></details></div>');
+  }
   if(lookup?.contract){
     const selected=lookup.selection, option=lookup.options[selected.choice-1];
     const phase={hit:"标题检索",miss:"无匹配对照",repeat:"新会话复查"};
     const status={pass:"已核实",review:"待复核",blocked:"证据不足"};
     html+=card("标题检索与反例",'<div class="basis"><b>'+esc(selected.title)+'</b><p>'+esc(option.basis.path+" · "+option.basis.line+" · "+option.basis.quote)+'</p><p>'+
-      esc(option.actor+" · "+(status[trial?.verdict]||"等待执行"))+'</p>'+
-      (trial?.reads||[]).map(r=>'<p>'+esc([phase[r.phase],r.error||"HTTP "+r.http,"匹配标题 "+(r.after?.filter(h=>h===lookup.contract.object).length??"—")].join(" · "))+'</p>').join("")+
+      esc([option.actor,option.entry,option.form?.mode==="live_filter"?"页内过滤":null,status[trial?.verdict]||"等待执行"].filter(Boolean).join(" · "))+'</p>'+
+      (trial?.reads||[]).map(r=>'<p>'+esc([phase[r.phase],r.error||"HTTP "+r.http,"匹配标题 "+(r.after?.filter(h=>h===lookup.contract.object).length??"—"),r.live_filter?(r.restored?"已恢复 "+r.cleared.length+" 条":"未恢复原列表"):null].filter(Boolean).join(" · "))+'</p>').join("")+
       details("模型选择与检索回执",{selected,option,trial})+'</div>');
   }
   const publication=s.automation?.publication, run=s.publication_result;
@@ -1681,7 +1689,7 @@ function modelActivity(s) {
     assemble_environment:"规划部署", autonomous_business:"选择业务操作", continue_business:"设计后续样本",
     transfer_plan:"规划跨角色操作", visibility_plan:"规划可见性对照", documented_readback:"选择接口对照",
     next_observation:"分析页面", interaction:"规划交互", broadcast_journey:"规划视频验证",
-    linked_view_plan:"设计列表与详情核对", role_collection_plan:"规划跨角色列表核对", peer_comparison:"设计同级账号对照", surface_readback:"选择跨端核对入口"};
+    linked_view_plan:"设计列表与详情核对", role_collection_plan:"规划跨角色列表核对", peer_comparison:"设计同级账号对照", surface_readback:"选择跨端核对入口",lookup_plan:"设计检索反例"};
   const old = s.model_interruption, live = s.model_activity || [];
   const batches = [s.model, s.environment_model, s.adaptive?.usage, s.pilot?.usage, s.surface_report?.usage,
     s.scenario_execution?.usage, ...(s.live_decisions || []).map(d=>d.usage)];
