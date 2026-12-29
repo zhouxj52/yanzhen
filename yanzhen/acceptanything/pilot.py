@@ -1289,6 +1289,11 @@ class Explorer:
                             "browser_preference 是两条记录、两个独立匿名会话分别切换、刷新、撤销与再刷新的观察。"
                             "consistent 仅表示本次样本的本地存储和显示符合对照，不能推断所有访问均不发送数据。"
                         )
+                    if any(fact.get("kind")=="query_trial" for fact in j.get("scoped",[])):
+                        prompt["instruction"]+=(
+                            "query_trial 是当前成员对新记录做检索、无匹配对照、复查和清除条件。"
+                            "matched 只代表该样本检索与反例一致，不能推为任意条件或权限结论。"
+                        )
                     if any(fact.get("kind")=="related_record" for fact in j.get("scoped",[])):
                         prompt["instruction"]+=(
                             "related_record 是创建后列表与详情均已复读的关联记录。可以从已见界面找它的展示，"

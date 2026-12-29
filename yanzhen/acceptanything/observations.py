@@ -66,6 +66,8 @@ def scoped(state):
     parent = digest(plan)
     facts = surface_facts(state.get("surface_report"))
     facts.extend(child_facts(state.get("child_report"), parent))
+    from .query_contract import query_facts
+    facts.extend(query_facts(state.get("query_result"), parent))
     sample = state.get("preference_result")
     kind = auth.get("browser_preference", {})
     if sample and sample.get("parent")==parent and sample.get("contract")==digest(kind.get("contract")) and sample.get("chain")==digest(sample.get("sessions")):

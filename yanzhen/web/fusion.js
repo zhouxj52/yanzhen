@@ -810,6 +810,32 @@ function recoveryPanel(s) {
       '<p class="muted">只比较本次返回的列表。两个普通账号的差异不能单独证明权限规则。</p>'+
       details("身份准备与模型记录",{plan:peer,registration:report?.onboarding})+'</div>');
   }
+  const queries=s.automation?.query_trials;
+  if(queries) {
+    const labels={matched:"样本与对照一致", difference:"检索结果有差异，待复核", unstable:"前后响应不一致",
+      incomplete:"响应不完整", unbound:"缺少同一对象的读回证据", executing:"核对中"};
+    const observed={same:"同一条记录",empty:"返回空列表",filter_ignored:"对照条件下仍有该记录",
+      other_matches:"对照条件下返回其他记录",control_hit:"出现未提交标记",identity_difference:"对象编号变化",
+      record_missing:"未返回该记录",incomplete:"未取得完整结果"};
+    const phases={baseline:"初始列表",saved:"检索已保存值",absent:"检索未提交值",cleared:"清除筛选"};
+    const selected=(queries.rounds||[]).flatMap(batch=>(batch.decision?.scenarios||[]).filter(
+      x=>batch.selected?.includes(x.case)).map(x=>{
+      const doc=batch.request.resources.find(o=>o.case===x.case), param=doc?.options[x.option-1],
+        row=s.query_result?.samples?.find(o=>o.case===x.case);
+      const state=s.interruption||["interrupted","cancelled"].includes(s.status)?"已中断":
+        labels[row?.state] || (s.finished?"未核实":"等待核对");
+      const events=(row?.events||[]).map(e=>'<p>'+esc([e.order,phases[e.phase],
+        e.status&&"HTTP "+e.status,observed[e.observation]||"未核实",
+        e.sample&&"共 "+e.sample.count+" 条",e.error].filter(Boolean).join(" · "))+'</p>').join("");
+      return '<details><summary>'+esc([x.case,doc?.path,param?.name,state].filter(Boolean).join(" · "))+
+        '</summary><p>预期　'+esc(x.hypothesis)+'</p><p>反例　'+esc(x.counterexample)+'</p>'+
+        (param?'<p class="muted">'+esc(doc.source+" · "+param.pointer+" · "+param.quote)+'</p>':"")+
+        events+details("检索依据与回执",{doc,choice:x,row})+'</details>';
+    })).join("");
+    html+=card("接口检索对照",'<div class="basis">'+(selected||'<p>'+
+      esc(queries.rounds?.some(r=>r.error)?"部分设计未完成":"未选择检索样本")+'</p>')+
+      '<p class="muted">对已保存值和未提交值分别检索两次，再清除筛选。结果只适用于本次样本。</p></div>');
+  }
   const ct=s.child_report;
   if(ct){
     const labels={owner_only:"创建者两次核对一致",not_in_peer_responses:"创建者核对一致，对照列表未见",
@@ -1879,7 +1905,7 @@ function modelActivity(s) {
     assemble_environment:"规划部署", autonomous_business:"选择业务操作", continue_business:"设计后续样本",
     transfer_plan:"规划跨角色操作", visibility_plan:"规划可见性对照", documented_readback:"选择接口对照",
     next_observation:"分析页面", interaction:"规划交互", broadcast_journey:"规划视频验证",
-    linked_view_plan:"设计列表与详情核对", role_collection_plan:"规划跨角色列表核对", peer_comparison:"设计同级账号对照", surface_readback:"选择跨端核对入口",extend_collection:"选择关联操作",lookup_plan:"设计检索反例",browser_preference:"设计本地偏好复查"};
+    linked_view_plan:"设计列表与详情核对", role_collection_plan:"规划跨角色列表核对", peer_comparison:"设计同级账号对照", query_contrast:"设计检索正反例", surface_readback:"选择跨端核对入口",extend_collection:"选择关联操作",lookup_plan:"设计检索反例",browser_preference:"设计本地偏好复查"};
   const old = s.model_interruption, live = s.model_activity || [];
   const batches = [s.model, s.environment_model, s.adaptive?.usage, s.pilot?.usage, s.surface_report?.usage, s.child_report?.usage,
     s.scenario_execution?.usage, ...(s.live_decisions || []).map(d=>d.usage)];

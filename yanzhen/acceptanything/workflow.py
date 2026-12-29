@@ -694,6 +694,12 @@ class Job:
                     await peer.plan(self, progress)
                 except Exception as exc:
                     self.gap("peer-plan", type(exc).__name__, kind="planning")
+                from . import query_trials
+
+                try:
+                    await query_trials.design(self, progress)
+                except Exception as exc:
+                    self.gap("query-plan", type(exc).__name__, kind="planning")
                 from .interactive import plan as plan_interactions
                 from . import linked_views
 
@@ -1363,6 +1369,14 @@ class Job:
                     await role_collection.run(self, lambda:save(self.state))
                 except Exception as exc:
                     self.gap("role-collection",type(exc).__name__,kind="execution")
+            try:
+                if (self.auto and not asyncio.current_task().cancelling()
+                        and self.state.get("plan",{}).get("surface")
+                        and self.state["plan"]["automation"].get("query_trials",{}).get("cases")):
+                    from . import query_trials
+                    await query_trials.run(self, lambda: save(self.state))
+            except Exception as exc:
+                self.gap("queries", type(exc).__name__, kind="execution")
             try:
                 if (self.auto and self.state.get("plan", {}).get("surface")
                         and not asyncio.current_task().cancelling()):
