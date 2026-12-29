@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import Field
 
+from ..verifyagent.response_json import response_json
 from ..verifyagent.projects import MANAGED_ORIGINS
 from ..verifyagent.schema import Strict, digest, now
 from ..verifyagent.security import TargetPolicy
@@ -425,18 +426,9 @@ def comparison_order(c):
     ]
 
 
-def _constant(_):
-    raise ValueError("响应包含无效数值")
-
-
-def _obj(pairs):
-    require(len(pairs) == len(dict(pairs)), "重复的响应字段")
-    return dict(pairs)
-
-
 def projection(c, raw, headers):
     """Export synthetic matches only. A list is evidence of the received scope only."""
-    payload = json.loads(raw, object_pairs_hook=_obj, parse_constant=_constant)
+    payload = response_json(raw)
     rows, coverage = whole_collection(payload, headers, envelope=True)
     require(
         "/body" + "".join("/" + k for k in coverage["shape"]) == c["pointer"]

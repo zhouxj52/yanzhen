@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import secrets
 import time
 
 import httpx
 
+from ..verifyagent.response_json import response_json
 from ..verifyagent import sessions
 from ..verifyagent.schema import digest, now
 from ..verifyagent.security import TargetPolicy
 from . import visibility_contract as vc
-from .composer import unique
 from .formats import require
 
 
@@ -273,7 +272,7 @@ async def execute(job, case, row, save):
                 ),
                 "缺少同步 JSON 回执",
             )
-            data = json.loads(raw, object_pairs_hook=unique)
+            data = response_json(raw)
             event["content_type"] = "application/json"
             if actor == "anonymous":
                 event.update(public_observation(data, name, markers, response.headers))

@@ -11,6 +11,7 @@ from typing import Literal
 import httpx
 from pydantic import Field
 
+from ..verifyagent.response_json import response_json
 from ..verifyagent.collection_scope import pagination
 from ..verifyagent.schema import Strict, digest, now
 from ..verifyagent.security import TargetPolicy
@@ -231,11 +232,7 @@ async def dispatch(job, row, save):
                     checksum.update(chunk)
                 entry["body_sha256"] = checksum.hexdigest()
                 stream.seek(0)
-                payload = json.load(
-                    stream,
-                    object_pairs_hook=contract.query_unique,
-                    parse_constant=peer._constant,
-                )
+                payload = response_json(stream.read())
             entry["sample"] = sample(payload, response.headers, origin)
     except Exception as exc:  # noqa: BLE001 - seal this request, never retry uncertain responses
         entry["error"] = type(exc).__name__

@@ -9,6 +9,7 @@ import copy
 from urllib.parse import urlsplit
 import httpx
 import yaml
+from ..verifyagent.response_json import response_json
 from .formats import require
 from .journey import Catalog
 from .sandbox import read, checked_yaml
@@ -856,8 +857,9 @@ async def discover(scope, origin, ui, library=(), *, state=None, target=None):
         for path in ("/openapi.json", "/swagger.json", "/api/openapi.json"):
             try:
                 r = await client.get(path)
-                if r.status_code == 200 and isinstance(r.json().get("paths"), dict):
-                    api = r.json()
+                spec = response_json(r.content) if r.status_code == 200 else None
+                if isinstance(spec, dict) and isinstance(spec.get("paths"), dict):
+                    api = spec
                     scope.report["api"] = dict(path=path, sha256=sha(r.content))
                     break
             except (httpx.HTTPError, ValueError, AttributeError):

@@ -11,6 +11,7 @@ import secrets
 import httpx
 from pydantic import Field
 
+from ..verifyagent.response_json import response_json
 from .. import store
 from ..verifyagent.collection_scope import pagination
 from ..verifyagent.planning import ModelClient
@@ -18,7 +19,7 @@ from ..verifyagent.schema import Strict, digest, now
 from ..verifyagent.security import TargetPolicy
 from ..verifyagent.sessions import BrowserSession
 from . import child_contract as grammar
-from . import peer, surfaces
+from . import surfaces
 from .exploration import safe
 from .formats import require
 from .response_scope import whole_collection
@@ -48,7 +49,7 @@ def lease(job):
 
 
 def sample(raw, headers, view, opt, turn):
-    data = json.loads(raw, object_pairs_hook=peer._obj, parse_constant=peer._constant)
+    data = response_json(raw)
     if view == "list":
         require(isinstance(data, list), "集合信封不符合声明")
         records, scope = whole_collection(data, headers)

@@ -15,6 +15,7 @@ from .security import PolicyError, Redactor, TargetPolicy, secret_headers
 from .repository import path
 from .collection_scope import pagination
 from .pointers import json_pointer, count_rows
+from .response_json import http_payload, response_json
 from .bindings import materialize
 from .sessions import cookies, api_headers, browser_cookies, browser_state, scoped_api_auth
 
@@ -125,11 +126,10 @@ class ToolExecutor:
                     from urllib.parse import urljoin
                     url = self.policy.validate(urljoin(checked, response.headers.get("location", "")))
                     continue
-                try:
-                    payload = json.loads(data)
-                except (ValueError, UnicodeDecodeError):
-                    payload = {"text": data.decode("utf-8", errors="replace")}
+                payload, representation = http_payload(data, response.headers.get("content-type", ""))
                 result={"status": response.status_code, "body": payload, "url": checked, "method": method}
+                if self.bindings:
+                    result["representation"] = representation
                 if method=="GET" and isinstance(payload,(list,dict)):
                     try:
                         meta=pagination(response.headers)
@@ -265,7 +265,7 @@ class ToolExecutor:
             value = {"url":checked, "method":response.request.method, "status":response.status}
             length = response.headers.get("content-length")
             if length and int(length) <= 32768 and "json" in response.headers.get("content-type", ""):
-                value["body"] = await response.json()
+                value["body"] = response_json(await response.body())
             self.evidence("http_response", value, action_id, contract_id=contract_id)
         except Exception:
             # An auxiliary network capture cannot erase a completed deterministic probe.

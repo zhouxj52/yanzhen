@@ -12,13 +12,13 @@ from typing import Literal
 import httpx
 from pydantic import Field
 
+from ..verifyagent.response_json import response_json
 from .. import store
 from ..verifyagent.collection_scope import pagination
 from ..verifyagent.planning import ModelClient
 from ..verifyagent.schema import Strict, digest, now
 from ..verifyagent.security import TargetPolicy
 from . import collaboration_contract as grammar
-from . import peer
 from .child_flow import lease, session
 from .exploration import safe
 from .formats import require
@@ -219,9 +219,7 @@ async def dispatch(job, turn, action, save, identities, *, linked=None):
                     h.update(chunk)
                 row["body_sha256"] = h.hexdigest()
                 f.seek(0)
-                data = json.load(
-                    f, object_pairs_hook=peer._obj, parse_constant=peer._constant
-                )
+                data = response_json(f.read())
                 row["sample"] = observation(
                     data, response.headers, action, opt, origin, linked, identities
                 )

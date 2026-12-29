@@ -9,12 +9,12 @@ import time
 
 import httpx
 
+from ..verifyagent.response_json import response_json
 from ..verifyagent import sessions
 from ..verifyagent.schema import digest, now
 from ..verifyagent.security import TargetPolicy
 from . import role_contract as rc
 from .formats import require
-from .composer import unique
 from .response_scope import whole_collection
 
 
@@ -63,7 +63,7 @@ async def request(job, actor, method, path, body=None, *, marker=None):
     )
     if content_type == "application/json" or content_type.endswith("+json"):
         try:
-            data = response.json(object_pairs_hook=unique)
+            data = response_json(response.content)
             if (
                 marker
                 and method == "GET"

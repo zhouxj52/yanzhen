@@ -8,12 +8,12 @@ These checks only establish observations for a sample, never a business oracle.
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 from collections import Counter
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
+from ..verifyagent.response_json import response_json
 from ..verifyagent.executor import ToolExecutor
 from ..verifyagent.projects import MANAGED_ORIGINS
 from ..verifyagent.schema import Run, digest
@@ -117,15 +117,7 @@ def link_allowed(path):
 
 
 def parse(raw):
-    def no_dupes(values):
-        if len(dict(values)) != len(values):
-            raise ValueError("JSON 字段重复")
-        return dict(values)
-
-    def invalid(_):
-        raise ValueError("JSON 数字异常")
-
-    data = json.loads(raw, object_pairs_hook=no_dupes, parse_constant=invalid)
+    data = response_json(raw)
     envelope = []
     while isinstance(data, dict):
         if set(data) & {"error", "errors", "detail", "message"}:
