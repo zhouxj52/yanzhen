@@ -104,6 +104,8 @@ def intake(location, kind, ref, directory, anonymous=False):
         and (Path(f).name.startswith("test_") or f.endswith("_test.py"))
         for f in files
     )
+    from .python_package import pytest_files
+    python = python or pytest_files(files)
     from .restoration import js_unit, node_imports
     explicit_node = node_imports(files)
     node = any(f.endswith((".test.js", ".test.cjs", ".test.mjs")) for f in files)
@@ -122,7 +124,11 @@ def intake(location, kind, ref, directory, anonymous=False):
     result["native_diagnostics"] = 1
     raw = files.get("pyproject.toml", b"")
     try:
-        py_image = prepared("py", python_manifest(raw), py_image)
+        # Legacy prepared images only attest static requirements. Never pick
+        # one for an environment whose dependencies or interpreter differ.
+        from .python_package import legacy_compatible
+        if legacy_compatible(files):
+            py_image = prepared("py", python_manifest(raw), py_image)
     except (TypeError, ValueError, AttributeError):
         runners["invalid-python"] = None
     if "setup.py" in files or b"[build-system]" in raw:
@@ -209,7 +215,7 @@ def intake(location, kind, ref, directory, anonymous=False):
         if (
             not any(
                 f in files
-                for f in ("pytest.ini", ".pytest.ini", "setup.cfg", "tox.ini")
+                for f in ("pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml", "setup.cfg", "tox.ini")
             )
             and b"[tool.pytest" not in raw
         ):
@@ -985,9 +991,11 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
                         "ALLOWED_HOSTS=testserver,localhost",
                         *common[1:],
                     )
+                from .python_package import detect_plugins, pytest_options
+                plugins = None if django else detect_plugins(source)
                 if (
                     not django
-                    and (source / "src").is_dir()
+                    and ((source / "src").is_dir() or (plugins and plugins["local"]))
                     and "wheel" in project["runners"]
                 ):
                     # Several src-layout packages resolve their version via distribution metadata.
@@ -1009,6 +1017,9 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
                     preparation.append(
                         dict(command=install, exit_code=ready.returncode)
                     )
+                if plugins:
+                    options = pytest_options(docker, common, plugins, project.get("pytest_options", []), preparation)
+                    project = {**project, "pytest_options": options}
                 paths.extend(("/tmp/project", "/tmp/project/src", "/tmp/installed"))
                 common = (
                     "exec",
@@ -1192,10 +1203,9 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
                 check=False,
                 timeout=60,
             )
-            require(
-                not xml.returncode and xml.stdout,
-                "未取得完整 JUnit，退出码 " + str(proc.returncode),
-            )
+            if xml.returncode or not xml.stdout:
+                from .python_package import missing_junit
+                raise ValueError(missing_junit(summary_tail if runner == "pytest" else b"", proc.returncode))
     from .node_report import node_reports
 
     report = (

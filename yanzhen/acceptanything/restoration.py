@@ -419,67 +419,9 @@ RUN --network=none python -m pip wheel --no-index --no-build-isolation --no-deps
 
 
 def flask_entry(root):
-    """Recognise only an unambiguous importable Flask application or no-arg factory."""
-    import ast
+    from .python_flask import flask_entry as resolve
 
-    candidates = []
-    for path in (
-        list(root.glob("*.py"))
-        + list(root.glob("*/__init__.py"))
-        + list(root.glob("src/*/__init__.py"))
-    ):
-        parts = path.relative_to(root).with_suffix("").parts
-        module = ".".join(x for x in parts if x not in ("src", "__init__"))
-        if not module.isidentifier() or module in {"test", "tests", "examples", "demo"}:
-            continue
-        try:
-            body = ast.parse(path.read_bytes()).body
-        except (SyntaxError, ValueError):
-            continue
-        names = {
-            alias.asname or alias.name
-            for node in body
-            if isinstance(node, ast.ImportFrom) and node.module == "flask"
-            for alias in node.names
-            if alias.name == "Flask"
-        }
-        modules = {
-            alias.asname or alias.name
-            for node in body
-            if isinstance(node, ast.Import)
-            for alias in node.names
-            if alias.name == "flask"
-        }
-
-        def constructs(expr):
-            return isinstance(expr, ast.Call) and (
-                isinstance(expr.func, ast.Name)
-                and expr.func.id in names
-                or isinstance(expr.func, ast.Attribute)
-                and isinstance(expr.func.value, ast.Name)
-                and expr.func.value.id in modules
-                and expr.func.attr == "Flask"
-            )
-
-        for node in body:
-            if (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-                and constructs(node.value)
-            ):
-                candidates.append(module + ":" + node.targets[0].id)
-            if (
-                isinstance(node, ast.FunctionDef)
-                and node.name in {"create_app", "make_app"}
-                and len(node.args.args) + len(node.args.posonlyargs)
-                == len(node.args.defaults)
-                and None not in node.args.kw_defaults
-                and any(constructs(e) for e in ast.walk(node))
-            ):
-                candidates.append(module + ":" + node.name + "()")
-    if len(candidates) == 1:
-        return candidates[0]
+    return resolve(root)
 
 
 def inferred_apps(root):

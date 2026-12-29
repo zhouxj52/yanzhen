@@ -15,7 +15,6 @@ from urllib.parse import urlsplit
 
 import httpx
 import yaml
-from packaging.requirements import Requirement
 
 from ..settings import ROOT
 from ..verifyagent.projects import MANAGED_ORIGINS
@@ -23,8 +22,7 @@ from ..verifyagent.source_flow import copy_snapshot
 from ..verifyagent.source_runner import docker
 from .formats import require
 from . import launch as acquisition
-from .native import python_manifest
-from .restoration import entry, npm_entry, poetry
+from .restoration import entry, npm_entry
 
 
 def call(*args, timeout=30, check=True):
@@ -93,28 +91,9 @@ def checked_yaml(path):
 
 def dependency_files(root, kind):
     if kind == "py":
-        raw = (
-            (root / "pyproject.toml").read_bytes()
-            if (root / "pyproject.toml").is_file()
-            else b""
-        )
-        locked = poetry(root)
-        manifest = (
-            ("\n".join(locked + ["pytest", "pytest-asyncio"]) + "\n").encode()
-            if locked
-            else python_manifest(raw)
-            if raw
-            else b""
-        )
-        if not manifest and (root / "requirements.txt").is_file():
-            manifest = (root / "requirements.txt").read_bytes() + b"\npytest\n"
-        require(manifest, "没有静态 Python 依赖声明")
-        for line in manifest.decode().splitlines():
-            if line.strip() and not line.lstrip().startswith("#"):
-                require(
-                    not Requirement(line).url and not line.rstrip().endswith("\\"),
-                    "不允许直接 URL、本地或动态依赖",
-                )
+        from .python_package import resolve
+
+        manifest = resolve(root).manifest
         return manifest, {"requirements.txt": manifest}
     if kind == "go":
         from . import go_material
@@ -222,7 +201,7 @@ def dependency_files(root, kind):
     return package, files
 
 
-def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenance=None):
+def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenance=None, python_runtime=False):
     git_archive = None
     if kind == "js":
         from . import npm_git
@@ -234,6 +213,15 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
             raise
     if git_archive:
         key, files, pins, staged = git_archive
+    elif kind == "py":
+        from . import python_package
+
+        package = python_package.resolve(root, runtime=python_runtime)
+        key, files = package.key, {"requirements.txt": package.manifest}
+        receipt = package.receipt()
+        if snapshot:
+            receipt["directory"] = root.relative_to(snapshot).as_posix()
+        record.append(receipt)
     else:
         key, files = dependency_files(root, kind)
     runtime = None
@@ -262,37 +250,24 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
                 image=image,
             )
         )
-    if kind == "py" and (root / "poetry.lock").exists():
-        key += b"\0" + (root / "poetry.lock").read_bytes()
     if kind == "py":
-        match = re.search(
-            r"(?im)^FROM (?:docker.io/library/)?python:(3\.\d+)(?:\.\d+)?(?:-\S+)?\s*$",
-            read(root / "Dockerfile"),
-        )
-        if match and match[1] in {"3.9", "3.10", "3.11", "3.13", "3.14", "3.15"}:
-            tag = "python:" + match[1] + "-slim"
+        if (root / "poetry.lock").exists():
+            key += b"\0" + (root / "poetry.lock").read_bytes()
+        if package.version != "3.12":
+            tag = "python:" + package.version + "-slim"
             try:
                 image, runtime = obtain(tag, ["mirror.gcr.io/library/" + tag])
             except ValueError:
                 require(
-                    match[1] == "3.9"
-                    and re.search(
-                        r'(?m)^python\s*=\s*"\^3\.9', read(root / "pyproject.toml")
-                    ),
-                    "所声明 Python 镜像不可用",
+                    package.version == "3.9" and not package.requires
+                    and re.search(r'(?m)^python\s*=\s*"\^3\.9', read(root / "pyproject.toml")),
+                    "未取得所需 Python 镜像 " + tag + " " + package.requires,
                 )
                 image, runtime = obtain(
                     "python:3.10-slim", ["mirror.gcr.io/library/python:3.10-slim"]
                 )
-                record.append(
-                    dict(
-                        stack="py",
-                        source="compatible",
-                        requested=tag,
-                        selected=runtime,
-                        image=image,
-                    )
-                )
+                record.append(dict(stack="py", source="compatible", requested=tag,
+                                   selected=runtime, image=image))
             key += b"\0" + image.encode()
     executable = npm_version = None
     if kind == "js":
@@ -417,6 +392,8 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
             require(recipe, "缺少受控构建定义")
             if runtime:
                 recipe = re.sub(r"^FROM [^\n]+", "FROM " + runtime, recipe, count=1)
+            if kind == "py":
+                recipe = python_package.guard(recipe, package.requires)
             if modules:
                 materials = go_material.prepare(Path(tmp), files, modules, record)
                 recipe = go_material.recipe(recipe)
@@ -543,6 +520,10 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
                     reason = "npm 固定源安装未完成" + (" " + codes[-1] if codes else "")
                 else:
                     reason = Redactor()(hints[-1]) if hints else diagnostic(build.stderr)
+                if kind == "py" and (mismatch := re.search(
+                    r"PY_RUNTIME_MISMATCH (3\.\d+\.\d+)\b", logs
+                )):
+                    reason = "实际 Python " + mismatch[1] + " 不满足 " + package.requires
                 record.append(
                     dict(
                         stack=kind,
@@ -1250,6 +1231,15 @@ class Sandbox:
                 )
             return images[path, kind]
 
+        def python_image(path):
+            from .python_package import prepare
+
+            return prepare(
+                self, path, lambda: image(path, "py"),
+                lambda: deps(path, "py", self.info["dependencies"], snapshot=self.root,
+                             provenance=self.project.get("provenance"), python_runtime=True),
+            )
+
         scripts = {}
         for name, path, s in apps:
             try:
@@ -1279,14 +1269,7 @@ class Sandbox:
                     )
                 if launch:
                     cmd, port = launch
-                    py = image(path, "py")
-                    self.project["runners"].update(
-                        {
-                            k: py
-                            for k in self.project["runners"]
-                            if k in ("wheel", "pytest")
-                        }
-                    )
+                    py = python_image(path)
                     env = services_env(s, self.services, self.secret)
                     env.update(
                         PYTHONPATH="/source/" + rel + ":/source/" + rel + "/src",
@@ -1346,14 +1329,7 @@ class Sandbox:
                 elif path == self.root and (
                     (path / "pyproject.toml").is_file() or (path / "setup.py").is_file()
                 ):
-                    py = image(path, "py")
-                    self.project["runners"].update(
-                        {
-                            k: py
-                            for k in self.project["runners"]
-                            if k in ("wheel", "pytest")
-                        }
-                    )
+                    py = python_image(path)
                     self.library_service(name, py, "py")
                 elif (path / "package.json").is_file() or (path / "go.mod").is_file():
                     scripts[name] = (path, rel)
@@ -1526,7 +1502,7 @@ class Sandbox:
         if stack == "py" and any(row["call"].get("script") for row in rows):
             try:
                 image = terminal_deps(image, self.info["dependencies"])
-                if "pytest" in self.project["runners"]:
+                if self.project["runners"].get("pytest"):
                     self.project["runners"]["pytest"] = image
             except (ValueError, OSError, subprocess.TimeoutExpired):
                 self.issues.append("终端工具依赖未就绪，继续用基础环境验证可执行范围")
