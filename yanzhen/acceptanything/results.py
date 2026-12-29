@@ -15,6 +15,8 @@ REASONS = {
     "missing_report": "缺少报告", "incomplete_report": "报告未完整覆盖",
     "invalid_evidence": "证据未通过本次核验", "missing_task": "冻结检查缺失",
     "invalid_identity": "检查或规则身份不一致", "missing_rule": "门禁规则缺失",
+    "rule_undetermined": "规则已配置，尚无可核实的判定结果",
+    "no_business_record": "未取得可核验的业务执行原件",
     "coverage_gap": "声明范围尚未完整验证", "decision_mismatch": "判定与冻结规则结果不一致", "unknown": "原因待复核",
 }
 CATEGORIES = {"basis": "missing_basis", "environment": "environment_not_ready",
@@ -30,7 +32,7 @@ class Reason(Strict):
                   "tool_error", "model_service_error", "case_contract_error",
                   "assertion_mismatch", "cancelled", "interrupted", "not_executed",
                   "missing_report", "incomplete_report", "invalid_evidence",
-                  "missing_task", "invalid_identity", "missing_rule", "coverage_gap", "decision_mismatch", "unknown"]
+                  "missing_task", "invalid_identity", "missing_rule", "rule_undetermined", "no_business_record", "coverage_gap", "decision_mismatch", "unknown"]
     message: str
     source: str
 
@@ -163,14 +165,20 @@ def gate_blockers(record):
     if expected and set(ids) != set(expected):
         errors.append(reason("missing_task", "profile.tasks"))
     config = record.get("rules_config", [])
-    if not rules:
+    if not rules and not config:
         errors.append(reason("missing_rule", "rules"))
     rule_ids = [r.get("id") for r in rules]
     if any(not isinstance(i, str) or not i for i in rule_ids) or len(rule_ids) != len(set(rule_ids)):
         errors.append(reason("invalid_identity", "rules"))
     if config:
-        if {r["id"] for r in config} != set(rule_ids):
+        declared = [r["id"] for r in config]
+        if len(set(declared)) != len(declared):
+            errors.append(reason("invalid_identity", "rules_config"))
+        if set(rule_ids) - set(declared):
             errors.append(reason("missing_rule", "rules_config"))
+        for key in dict.fromkeys(declared):
+            if key not in rule_ids:
+                errors.append(reason("rule_undetermined", key, "规则已配置，缺少执行结果"))
         governed = {tid for r in config for tid in r["tasks"]}
         if governed != set(ids):
             errors.append(reason("missing_task", "rules_config.tasks"))
@@ -184,8 +192,9 @@ def gate_blockers(record):
             errors.append(reason("missing_report", tid))
         elif report.get("complete") is not True or any(t.get("status") not in {"passed", "failed"} for t in report.get("tests", [])):
             errors.append(reason("incomplete_report", tid))
-    if any(r.get("status") not in {"passed", "failed"} for r in rules):
-        errors.append(reason("missing_rule", "rules"))
+    for rule in rules:
+        if rule.get("status") not in {"passed", "failed"}:
+            errors.append(reason("rule_undetermined", rule.get("id") or "rules"))
     if record.get('decision') == 'allow' and any(r.get('status') == 'failed' for r in rules):
         errors.append(reason('decision_mismatch', 'rules'))
     obligations=record.get('universal_generation',{}).get('requirements',[])
@@ -210,7 +219,9 @@ def project(record, *, verified, coverage=None, review=None):
     rid = record["id"]
     errors = gate_blockers(record)
     if not verified:
-        errors.append(reason("invalid_evidence", rid))
+        absent = record.get("business_record")=="absent" and not any(
+            str(task.get("id","")).startswith("web-") for task in record.get("tasks",[]))
+        errors.append(reason("no_business_record" if absent else "invalid_evidence", rid))
     coverage = coverage if coverage is not None else record.get("recipe_completion")
     gaps = []
     if coverage and not coverage.get("complete"):

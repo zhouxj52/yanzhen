@@ -1027,6 +1027,7 @@ class Job:
             project=self.project,
             policy=bridge.policy_hash(),
             evidence_policy=bridge.EVIDENCE_POLICY,
+            gate_explanation_version=1,
             rules=rules,
             input=self.req.model_dump(),
             actions=[a.model_dump(mode="json") for a in self.actions],

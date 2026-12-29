@@ -282,6 +282,9 @@ def decide(state, directory, bundle, run, coverage):
         context=dict(snapshot_digest=plan["project"].get("source_sha256")),
         artifacts=[dict(id="policy", name="policy.rego", sha256=plan["policy"])],
     )
+    if plan.get("gate_explanation_version") == 1:
+        # A missing business archive does not invalidate the native test output.
+        record["business_record"] = "present" if (directory / "web.zip").is_file() else "absent"
     payload = dict(
         integrity=integrity,
         recipe_complete=complete,

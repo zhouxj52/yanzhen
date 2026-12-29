@@ -1862,7 +1862,24 @@ function evidence(s, checks) {
       : "")
   );
 }
+function gateBreakdown(s) {
+  const reasons=s.result?.gate?.reasons||[], tasks=s.native||[], config=s.plan?.rules||[];
+  const pending=reasons.some(r=>r.code==="rule_undetermined");
+  const missing=reasons.some(r=>r.code==="missing_rule");
+  const rows=tasks.flatMap(t=>t.report?.tests||[]);
+  const count=state=>rows.filter(r=>r.status===state).length;
+  const absent=reasons.some(r=>r.code==="no_business_record");
+  const summary=pending?"已配置，暂无法判定":missing
+    ?(config.length?"原报告未取得规则结论":"未配置")
+    :config.length?"已配置 "+config.length+" 条":"—";
+  const blockers=reasons.filter(r=>["missing_task","missing_report","incomplete_report","not_executed","rule_undetermined","no_business_record","invalid_evidence","missing_rule"].includes(r.code))
+      .map(r=>r.code==="missing_rule" && config.length ? {...r,message:"已有冻结规则，原报告未取得有效判定"} : r);
+  return {summary,blockers,absent,errors:count("error"),skips:count("skipped"),failures:count("failed"),
+    excluded:tasks.reduce((n,t)=>n+(t.report?.excluded?.length||0),0)};
+}
+
 function aside(s, checks) {
+  const breakdown=gateBreakdown(s);
   const p = s.plan?.project,
     detailsOnly = s.input.parent
       ? "复用冻结方案"
@@ -1912,24 +1929,12 @@ function aside(s, checks) {
         : "—",
     ) +
     row("业务用例失败", s.results ? failed : "—") +
+    (gated ? row("门禁规则",breakdown.summary):"") +
     (s.native.length
-      ? row(
-          "构建 / 自测失败",
-          s.native.reduce(
-            (sum, n) =>
-              sum +
-              (n.report?.tests || []).filter((t) => t.status === "failed")
-                .length,
-            0,
-          ),
-        ) +
-        row(
-          "范围外跳过",
-          s.native.reduce(
-            (sum, n) => sum + (n.report?.excluded?.length || 0),
-            0,
-          ),
-        )
+      ? row("构建 / 自测失败",breakdown.failures) +
+        (breakdown.errors ? row("执行异常",breakdown.errors) : "") +
+        (breakdown.skips ? row("报告内跳过",breakdown.skips) : "") +
+        (breakdown.excluded ? row("已排除",breakdown.excluded) : "")
       : "") +
     (s.findings
       ? row(
@@ -1943,7 +1948,7 @@ function aside(s, checks) {
       "不符断言",
       checks.length ? checks.filter((c) => c.verdict === "fail").length : "—",
     ) +
-    row("证据完整性", s.integrity ? "已核验" : "待核验") +
+    row("业务执行原件", breakdown.absent?"未取得":s.integrity ? "已核验" : "待核验") +
     "</div>" +
     buttons +
     "</section>";
@@ -2331,6 +2336,8 @@ function detail(key) {
         row("开始", stage ? dates(stage.started) : "—") +
         row("耗时", seconds(stage?.duration_ms) || "—") +
         "</div>" +
+        (n==="gate" && value ? '<div class="rows">'+row("门禁规则",gateBreakdown(s).summary)+
+          gateBreakdown(s).blockers.map(r=>row(r.source===s.id?"业务执行":r.source,r.message)).join("")+'</div>':"")+
         details("节点输入输出", { stage, value }),
     );
     return;

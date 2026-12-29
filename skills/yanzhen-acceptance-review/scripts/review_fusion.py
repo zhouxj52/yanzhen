@@ -16000,9 +16000,93 @@ def check_span_links(s, proof):
         )
 
 
+def verify_gate_explanation(s, f):
+    """Rebuild the approved zero-failures rule even when release is already blocked.
+
+    A skipped test, missing rule, unknown result, and missing business record
+    lead to different actions. Repeated fields in the report are not proofs.
+    """
+    plan = s["plan"]
+    record = f["record.json"]
+    version = plan.get("gate_explanation_version")
+    if "gate_explanation_version" not in plan:
+        check("business_record" not in record, "历史任务不应带新版门禁说明")
+        return
+    check(type(version) is int and version == 1, "不支持的门禁说明版本")
+    gate = f["gate-input.json"]
+    tasks = record["tasks"]
+    reasons = s["result"]["gate"]["reasons"]
+    frozen = plan["rules"]
+    business = "present" if "web.zip" in f else "absent"
+    check(record.get("business_record")==business and gate["integrity"] is s["integrity"]
+          and (business=="present" or s["integrity"] is False),
+          "业务归档或核验状态不符")
+    expected = []
+    if not s["integrity"]:
+        absent=business=="absent" and not any(t["id"].startswith("web-") for t in tasks)
+        expected.append(dict(code="no_business_record" if absent else "invalid_evidence",
+                             message="未取得可核验的业务执行原件" if absent else "证据未通过本次核验",
+                             source=s["id"]))
+    if not frozen:
+        expected.append(dict(code="missing_rule",source="rules",message="门禁规则缺失"))
+    check(frozen == record["rules_config"] and digest(gate["rules"])==digest(record["rules"]),
+          "规则与实际门禁输入不一致")
+    configured=[t for rule in frozen for t in rule["tasks"]]
+    check(len(frozen)<=1 and len(set(configured))==len(configured)
+          and (not frozen or digest(frozen)==digest([dict(
+              id="no-failures",kind="metric",metric="tests.failed",tasks=configured,threshold=0)])),
+          "规则名、阈值或参与任务不符")
+    expected_rules=[]
+    mapped={t["id"]:t for t in tasks}
+    if frozen:
+        if not tasks:
+            expected.append(dict(code="rule_undetermined",source="no-failures",message="规则已配置，缺少执行结果"))
+        else:
+            spec=frozen[0]
+            rule=dict(id=spec["id"],kind=spec["kind"],tasks=configured,
+                      expected=dict(spec,operator="le",reduction="sum",values=[],threshold=0.0),
+                      actual=None,status="unknown",reason="")
+            missing=next((v for v in configured if v not in mapped),None)
+            if missing is not None:
+                rule["reason"]=str(KeyError(missing))
+            elif not all(mapped[v]["state"]=="completed" and
+                         (mapped[v].get("report") or {}).get("complete") is True for v in configured):
+                rule["reason"]="任务未完整执行"
+            else:
+                reports=[mapped[v]["report"] for v in configured]
+                if any("tests.failed" not in r.get("metrics",{}) for r in reports):
+                    rule["reason"]="缺少指标 tests.failed"
+                else:
+                    values=[r["metrics"]["tests.failed"] for r in reports]
+                    check(all(type(n) is int and n>=0 for n in values)
+                          and all(n==sum(t["status"]=="failed" for t in r["tests"])
+                                  for n,r in zip(values,reports)), "失败数与原始用例不符")
+                    actual=sum(values)
+                    rule.update(actual=actual,status="failed" if actual else "passed",
+                                reason="未满足冻结门禁条件" if actual else "")
+            expected_rules.append(rule)
+            if rule["status"]=="unknown":
+                expected.append(dict(code="rule_undetermined",source=spec["id"],
+                                     message="规则已配置，尚无可核实的判定结果"))
+    check(digest(expected_rules)==digest(record["rules"]), "门禁状态、阈值或实际计数与原始报告不一致")
+    for task in tasks:
+        report=task.get("report") or {}
+        if (task["state"]=="completed" and report and "$payload" not in report and task.get("report_ref")
+                and (report.get("complete") is not True or any(
+                        t.get("status") not in {"passed","failed"} for t in report.get("tests",[])))):
+            expected.append(dict(code="incomplete_report",source=task["id"],message="报告未完整覆盖"))
+    codes={"rule_undetermined","missing_rule","invalid_evidence","no_business_record","incomplete_report"}
+    actual=[r for r in reasons if r["code"] in codes]
+    check(Counter(map(digest,actual))==Counter(map(digest,expected)), "门禁阻断原因与检查记录不一致")
+    if expected:
+        check(s["result"]["gate"]["decision"]=="inconclusive" and record["decision"]=="inconclusive",
+              "含不确定规则或缺少原件的任务不能放行或拒绝")
+
+
 def verify_projection(s, f):
     """Compare user-visible counters and evidence boundaries with individual rows."""
     record, view = f["record.json"], s["result"]
+    verify_gate_explanation(s,f)
     tasks = record["tasks"]
     strict = s["plan"].get("evidence_policy")
     generation = record["universal_generation"]
