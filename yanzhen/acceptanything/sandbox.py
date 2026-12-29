@@ -253,7 +253,7 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
     if kind == "py":
         if (root / "poetry.lock").exists():
             key += b"\0" + (root / "poetry.lock").read_bytes()
-        if package.version != "3.12":
+        if package.version != "3.12" or package.requires or package.dynamic:
             tag = "python:" + package.version + "-slim"
             try:
                 image, runtime = obtain(tag, ["mirror.gcr.io/library/" + tag])
@@ -268,6 +268,11 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
                 )
                 record.append(dict(stack="py", source="compatible", requested=tag,
                                    selected=runtime, image=image))
+            if runtime.startswith("yz-runtime:"):
+                require(image == "sha256:" + runtime.partition(":")[2]
+                        and re.fullmatch(r"sha256:[a-f0-9]{64}", image),
+                        "Python 运行时镜像摘要与已验证的桥接标记不一致")
+            receipt.update(requested=tag, selected=runtime, base_image=image)
             key += b"\0" + image.encode()
     executable = npm_version = None
     if kind == "js":

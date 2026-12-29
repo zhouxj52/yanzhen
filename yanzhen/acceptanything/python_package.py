@@ -261,6 +261,7 @@ class Package:
     requires: str
     version: str
     runtime: bool
+    dynamic: bool
 
     @property
     def profile(self):
@@ -371,6 +372,7 @@ def resolve(root, *, runtime=False):
         requires,
         version,
         runtime,
+        bool(project.get("dynamic")),
     )
 
 

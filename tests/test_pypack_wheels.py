@@ -9,6 +9,14 @@ import pytest
 from yanzhen.acceptanything import python_package, python_wheels, sandbox
 
 
+@pytest.fixture(autouse=True)
+def isolate_registry(monkeypatch):
+    monkeypatch.setattr(
+        sandbox, "obtain", lambda tag, aliases: ("sha256:" + "d" * 64, tag)
+    )
+    monkeypatch.setattr(sandbox, "call", lambda *a, **kw: "arm64")
+
+
 def package(root):
     (root / "pyproject.toml").write_text(
         '[project]\nrequires-python=">=3.12.2,<3.13"\ndependencies=["foo==1.0"]\n'
@@ -100,3 +108,54 @@ def test_wrong_patch_emits_requirement_and_never_fakes_image(tmp_path, monkeypat
     with pytest.raises(ValueError, match=r"3.12.1 .*>=3.12.2"):
         sandbox.deps(tmp_path, "py", record)
     assert record[-1]["source"] == "blocked" and "3.12.1" in record[-1]["reason"]
+
+
+@pytest.mark.parametrize(
+    "meta",
+    [
+        'requires-python=">=3.12.1,<3.13"',
+        'dynamic=["version"]',
+    ],
+)
+def test_declared_runtime_uses_official_base_and_digest_cache(
+    tmp_path, monkeypatch, meta
+):
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\n" + meta + '\ndependencies=["flask"]'
+    )
+    keys = []
+    monkeypatch.setattr(
+        sandbox, "local", lambda tag: keys.append(tag) or "sha256:" + "b" * 64
+    )
+    monkeypatch.setattr(python_wheels, "verify_cached", lambda **kw: True)
+    for digest in ["1" * 64, "2" * 64]:
+
+        def obtain(tag, aliases, digest=digest):
+            assert tag == "python:3.12-slim" and aliases == [
+                "mirror.gcr.io/library/" + tag
+            ]
+            return "sha256:" + digest, "yz-runtime:" + digest
+
+        monkeypatch.setattr(sandbox, "obtain", obtain)
+        record = []
+        sandbox.deps(tmp_path, "py", record)
+        assert record[0]["base_image"] == "sha256:" + digest
+        assert record[0]["selected"] == "yz-runtime:" + digest
+    assert keys[0] != keys[1]
+    monkeypatch.setattr(
+        sandbox, "obtain", lambda *a: ("sha256:" + "1" * 64, "yz-runtime:" + "2" * 64)
+    )
+    with pytest.raises(ValueError, match="摘要"):
+        sandbox.deps(tmp_path, "py", [])
+
+
+def test_plain_legacy_requirements_preserve_existing_base_choice(tmp_path, monkeypatch):
+    (tmp_path / "requirements.txt").write_text("flask")
+    monkeypatch.setattr(
+        sandbox, "obtain", lambda *a: pytest.fail("unexpected base acquisition")
+    )
+    monkeypatch.setattr(sandbox, "local", lambda _tag: "sha256:" + "a" * 64)
+    monkeypatch.setattr(python_wheels, "verify_cached", lambda **kw: True)
+    record = []
+    sandbox.deps(tmp_path, "py", record)
+    assert "base_image" not in record[0]
