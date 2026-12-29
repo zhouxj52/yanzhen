@@ -1305,6 +1305,8 @@ class Sandbox:
                     if "SECRET_KEY=" in read(path / ".env.example"):
                         env["SECRET_KEY"] = self.secret
                     if flask_app:
+                        if path == self.root:
+                            self.flask_image = py
                         env.update(
                             PYTHONPATH="/tmp/site:/tmp/site/src",
                             FLASK_DEBUG="0",
@@ -1823,6 +1825,11 @@ class Sandbox:
             )
             scratch.chmod(0o444)
             scratch.rename(dest / "settings")
+            if self.info.get("flask_origin"):
+                self.info["flask_origin"].update(
+                    state="issued", listener=internal,
+                    lease_sha256=hashlib.sha256((self.origin + "/").encode()).hexdigest(),
+                )
             if self.info.get("gateway_origin"):
                 self.info["gateway_origin"].update(state="issued", listener=internal,
                                                    lease_sha256=hashlib.sha256((dest / "settings").read_bytes()).hexdigest())

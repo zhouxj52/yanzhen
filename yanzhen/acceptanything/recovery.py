@@ -176,6 +176,7 @@ def alternatives(sb):
     if sb.networks:
         from . import (
             django_recovery,
+            flask_profile,
             go_deploy,
             php_runtime,
             service_profiles,
@@ -189,6 +190,7 @@ def alternatives(sb):
             (symfony_runtime.options, sb.root),
             (django_recovery.options, sb),
             (go_deploy.alternatives, sb),
+            (flask_profile.options, sb),
             (service_profiles.choices, sb),
             (web_state.options, sb.root),
             (web_entry.options, sb.root),
@@ -218,7 +220,7 @@ def reset(sb):
     for key in (
         "ready", "state", "onboarding", "storage_profile", "temporary_directories",
         "site_binding", "database_binding", "identity_seed", "identity_artisan", "gateway_origin",
-        "php_initialization","startup","listener_trial","static_delivery","identity_console",
+        "php_initialization","startup","listener_trial","static_delivery","identity_console","flask_initialization","flask_origin",
     ):
         if key in sb.info:
             retired[key] = sb.info.pop(key)
@@ -248,6 +250,10 @@ def retry(sb, option):
     elif option["kind"] == "doctrine_migrate":
         from .symfony_runtime import run
         run(sb, option)
+    elif option["kind"] == "flask_services":
+        from .flask_profile import launch
+
+        launch(sb, option)
     elif option["kind"] == "go_deployment":
         from .go_deploy import launch
 
@@ -333,6 +339,12 @@ async def choose(model, journal, observed, choices, save):
             "web_state 可为服务同时新建临时 PostgreSQL 或 Redis，具体依赖来自包声明及环境变量引用。"
             "若有 migration 会在独占空库中运行声明的本地迁移并复查表数量。只能用临时地址，不提供原配置值。"
             "对比其他候选及实际错误，优先还原当前服务需要的依赖，不要把就绪等同业务通过。"
+        )
+    if any(o["kind"] == "flask_services" for o in choices):
+        request["instruction"] += (
+            " flask_services 提供一组可单次执行的安装试验。已在同一份快照核对 Flask 工厂、开发说明中的建库命令、"
+            "对应 CLI 定义、配置字段和 CI 的数据库服务。仅在隔离网络内对新建空数据库运行，按本轮网关生成临时配置。"
+            "结合缺配置、未建表或缓存服务的信号决定是否尝试。不推断权限或交付能力。"
         )
     if any(o["kind"] == "web_entry" for o in choices):
         request["instruction"] += (
@@ -652,6 +664,13 @@ async def _restore(sb, model, thread, save):
             finally:
                 row["trial"].update(ended=now(),duration_ms=round((time.monotonic()-clock)*1000),
                                     dep_end=len(sb.info["dependencies"]),services=digest(sb.info["services"]))
+                if selected.get("kind") == "flask_services":
+                    from copy import deepcopy
+                    row["trial"]["flask_service_rows"] = deepcopy(sb.info["services"])
+                    row["trial"]["flask_proof"] = digest([
+                        selected, sb.info.get("flask_initialization"),
+                        sb.info.get("flask_origin"), sb.info["services"],
+                    ])
                 save()
         if sb.networks and not sb.info.get("assembly"):
             from . import assembly
