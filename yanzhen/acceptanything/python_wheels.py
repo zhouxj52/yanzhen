@@ -108,7 +108,22 @@ def _validate(row, pins):
     )
 
 
-def _candidate(client, pin):
+def _possible_linux(tag, arch):
+    # Compare Docker's explicit target, never the workstation running this
+    # agent. Any uncertain ABI, libc version or architecture remains binary.
+    platform = tag.platform
+    if platform == "any":
+        return True
+    if "linux" not in platform:
+        return False
+    if arch is None:
+        return True
+    machine = {"arm64": "aarch64", "amd64": "x86_64"}[arch]
+    match = re.fullmatch(r"(?:manylinux[0-9_]*|linux)_(aarch64|x86_64)", platform)
+    return not match or match[1] == machine
+
+
+def _candidate(client, pin, arch=None):
     name, version = pin.split("==")
     raw = (
         client.get(f"https://pypi.org/pypi/{name}/{version}/json")
@@ -127,8 +142,11 @@ def _candidate(client, pin):
     # tags for non-Linux targets alone do not preclude a valid source release.
     for item in entries:
         if item["packagetype"] == "bdist_wheel":
-            tags = parse_wheel_filename(item["filename"])[3]
-            if any(t.platform == "any" or "linux" in t.platform for t in tags):
+            package, released, _, tags = parse_wheel_filename(item["filename"])
+            require(
+                package == name and released == Version(version), "二进制发行记录不一致"
+            )
+            if any(_possible_linux(t, arch) for t in tags):
                 return None
     (source,) = [
         f for f in entries if f["packagetype"] == "sdist" and f.get("yanked") is False
@@ -145,18 +163,18 @@ def _candidate(client, pin):
     return row
 
 
-def _collect(pins, first, folder):
+def _collect(pins, first, folder, arch=None):
     with httpx.Client(
         timeout=25, follow_redirects=False, transport=httpx.HTTPTransport(retries=2)
     ) as client:
-        primary = _candidate(client, first)
+        primary = _candidate(client, first, arch)
         require(primary, "缺少明确的纯源码依赖")
 
         # Predict other source-only pins in the same manifest. An unrelated
         # unavailable release stays on the normal binary path and may still fail.
         def related(pin):
             try:
-                return _candidate(client, pin)
+                return _candidate(client, pin, arch)
             except FAILURES:
                 return None
 
@@ -532,7 +550,9 @@ def recover(*, root, reason, files, recipe, command, record, profile):
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work) / "context"
             folder.mkdir()
-            rows = _collect(pins, first, folder)
+            arch = command[2].split("/")[-1] if command[2:-4] else None
+            step["target_architecture"] = arch
+            rows = _collect(pins, first, folder, arch)
             step["archives"] = rows
             proof = {
                 "profile": profile,

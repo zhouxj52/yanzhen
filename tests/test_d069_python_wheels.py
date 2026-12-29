@@ -591,3 +591,39 @@ def test_real_offline_pip_direct_and_pinned_requirements(tmp_path):
         capture_output=True,
     )
     subprocess.run([*cmd, "installed"], check=True)
+
+
+@pytest.mark.parametrize(
+    "arch,tag,needs_source",
+    [
+        ("amd64", "cp312-cp312-manylinux_2_28_aarch64", True),
+        ("arm64", "cp312-cp312-manylinux_2_28_x86_64", True),
+        ("arm64", "cp312-cp312-linux_x86_64", True),
+        ("amd64", "cp312-cp312-manylinux2014_x86_64", False),
+        ("arm64", "cp39-abi3-manylinux_2_17_aarch64", False),
+        ("arm64", "cp39-abi3-manylinux_2_28_x86_64.manylinux2014_aarch64", False),
+        ("arm64", "cp311-cp311-manylinux_2_28_aarch64", False),
+        ("arm64", "py3-none-any", False),
+        ("amd64", "py2.py3-none-any", False),
+        ("arm64", "cp312-cp312-linux_unknown", False),
+        (None, "cp312-cp312-linux_x86_64", False),
+    ],
+)
+def test_only_explicit_platform_can_exclude_an_unrelated_wheel(arch, tag, needs_source):
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, json=metadata(binary=tag))
+        )
+    ) as client:
+        assert bool(wheels._candidate(client, "driver==1.2", arch)) == needs_source
+
+
+def test_no_host_architecture_fallback(tmp_path, monkeypatch):
+    args = context(tmp_path)
+    args["command"].remove("--platform=linux/arm64")
+    index(monkeypatch, {"driver": metadata(binary="cp312-cp312-manylinux_2_17_x86_64")})
+    monkeypatch.setattr(
+        wheels, "_build", lambda *_: pytest.fail("architecture must not be guessed")
+    )
+    assert not wheels.recover(**args)
+    assert args["record"][-1]["target_architecture"] is None
