@@ -1164,7 +1164,7 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
                 )
             elif runner == "pytest":
                 if providers:
-                    from .native_services import pytest_environment
+                    from .native_services import pytest_environment, pytest_report_text
                     common = ("exec", *pytest_environment(db, container, image), *common[1:])
                 proc = run_suite(
                     *common,
@@ -1206,7 +1206,7 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
                     check=False,
                 )
                 xpass = [
-                    Redactor()(m[1])[:220]
+                    Redactor()(pytest_report_text(db, m[1]) if providers else m[1])[:220]
                     for m in re.finditer(
                         r"^XPASS (.+?)(?: - |$)",
                         summary.stdout.decode(errors="replace"),
@@ -1254,6 +1254,10 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
     from .native_evidence import distill
 
     report.update(extra_files)
+    if providers:
+        for test in report["tests"]:
+            for key in ("name", "suite"):
+                test[key] = pytest_report_text(db, test[key])
     report["junit_sha256"] = hashlib.sha256(xml.stdout).hexdigest()
     tests = distill(report, project, cwd, external)
     failed = sum(t["status"] == "failed" for t in tests)

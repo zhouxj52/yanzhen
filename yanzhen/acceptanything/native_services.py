@@ -238,6 +238,18 @@ for kind in sys.argv[1:]:
 """
 
 
+def pytest_report_text(db, value):
+    """Parameter IDs can contain fixture values. Redact before any length truncation."""
+    from urllib.parse import urlsplit
+
+    for address in db["bindings"].values():
+        value = value.replace(address, "[REDACTED]")
+        password = urlsplit(address).password
+        if password:
+            value = value.replace(password, "[REDACTED]")
+    return value
+
+
 def pytest_environment(db, worker, image):
     """Prove network membership before passing ephemeral URLs to pytest alone."""
     import json

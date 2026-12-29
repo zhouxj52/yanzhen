@@ -324,8 +324,12 @@ def test_execute_keeps_default_filters_and_protects_environment(
         assert not any("DO_NOT_STORE" in s for s in args)
         if "tail" in args:
             return SimpleNamespace(returncode=0, stdout=summary)
+        if "grep" in args:
+            return SimpleNamespace(
+                returncode=0, stdout=b"XPASS example[DO_NOT_STORE]\n"
+            )
         raw = (
-            b'<testsuite tests="1" name="pytest"><testcase name="example"/></testsuite>'
+            b'<testsuite tests="1" name="DO_NOT_STORE"><testcase name="example[postgresql://runner:DO_NOT_STORE@native-postgres:5432/test]"/></testsuite>'
             if any("cat /tmp/result.xml" in s for s in args)
             else b""
         )
@@ -352,6 +356,9 @@ def test_execute_keeps_default_filters_and_protects_environment(
     monkeypatch.setattr(native_progress, "execute", run)
     result = native.execute(project, "pytest")
     assert result["complete"] is complete
+    assert result["tests"][0]["name"] == "example[[REDACTED]]"
+    assert result["tests"][0]["suite"] == "[REDACTED]"
+    assert result["unexpected_passes"] == ["example[[REDACTED]]"]
     assert result["deselected"] == (0 if complete else 3)
     assert observed == [
         (
