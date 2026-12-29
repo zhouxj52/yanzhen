@@ -82,9 +82,10 @@ class ToolExecutor:
     async def request(self, actor: str, method: str, url: str, body=None, *, creation=None):
         if method not in {"GET", "HEAD"} and not self.allow_mutations:
             raise PolicyError("This write requires explicit action approval")
+        bound = getattr(self, "bindings", False) is True
         if creation is not None:
             from .projects import MANAGED_ORIGINS
-            if (not self.bindings or self.policy.base_origin not in MANAGED_ORIGINS
+            if (not bound or self.policy.base_origin not in MANAGED_ORIGINS
                     or method not in ("PUT","POST") or not isinstance(creation,str)
                     or not re.fullmatch("[0-9a-f]{64}", creation)
                     or not isinstance(body,dict) or not any(
@@ -101,7 +102,7 @@ class ToolExecutor:
                 raise PolicyError("Network request budget exhausted")
             checked = self.policy.validate(url)
             extra={}
-            if getattr(self,"bindings",False):
+            if bound:
                 if method=="POST" or creation is not None:
                     extra.update(api_headers(self.target,actor))
                 if urlsplit(checked).path.startswith("/api/") and (method in ("GET","POST") or creation is not None):
@@ -120,7 +121,7 @@ class ToolExecutor:
                     # Do not silently turn a mutating redirect into a GET.
                     if method not in {"GET", "HEAD"}:
                         raise PolicyError("Mutating redirects require a new reviewed action")
-                    if self.bindings:
+                    if bound:
                         # An endpoint redirecting to a login page is not HTTP 200.
                         return {"status": response.status_code, "body": {}, "url": checked, "method": method}
                     from urllib.parse import urljoin
@@ -128,7 +129,7 @@ class ToolExecutor:
                     continue
                 payload, representation = http_payload(data, response.headers.get("content-type", ""))
                 result={"status": response.status_code, "body": payload, "url": checked, "method": method}
-                if self.bindings:
+                if bound:
                     result["representation"] = representation
                 if method=="GET" and isinstance(payload,(list,dict)):
                     try:
