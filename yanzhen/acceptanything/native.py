@@ -211,7 +211,7 @@ def intake(location, kind, ref, directory, anonymous=False):
             node = False
             runners["unsupported-js"] = None
     if python:
-        from .python_package import capture_plugins
+        from .python_package import async_tests, capture_plugins
 
         capture_plugins(result)
         result["pytest_options"] = []
@@ -223,11 +223,10 @@ def intake(location, kind, ref, directory, anonymous=False):
             and b"[tool.pytest" not in raw
         ):
             result["pytest_options"] += ["-o", "pythonpath=."]
-        if any(
-            b"pytest.mark.asyncio" in content or b"import pytest_asyncio" in content
-            for file, content in files.items()
-            if file.endswith(".py")
-        ):
+        # Metadata-bound providers can be conditional on the worker's Python
+        # version. Enable them only if that distribution is actually present.
+        providers = result.get("pytest_plugins", {}).get("providers", [])
+        if "pytest-asyncio" not in providers and async_tests(files):
             result["pytest_options"] += ["-p", "pytest_asyncio.plugin"]
         runners["pytest"] = (
             "yanzhen-python-web-runner:1" if source_kind == "sample" else py_image

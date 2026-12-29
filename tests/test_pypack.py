@@ -668,3 +668,86 @@ def test_real_pytest_handles_declared_local_alias_without_autoload(tmp_path):
         assert len(xml.findall(".//testcase")) == 1
         assert len(xml.findall(".//error")) == int(not enabled)
         assert proc.returncode == int(not enabled)
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "expected"),
+    [
+        ("spec_service.py", "@pytest.mark.asyncio\nasync def test_ok(): pass", True),
+        ("spec_alias.py", "from pytest_asyncio import fixture", True),
+        ("conftest.py", "import pytest_asyncio as helpers", True),
+        ("test_something.py", "import pytest_asyncio", False),
+        ("app.py", "import pytest_asyncio", False),
+        ("spec_docs.py", "'import pytest_asyncio'\n# pytest.mark.asyncio", False),
+    ],
+)
+def test_async_test_detection_and_image_agree(tmp_path, name, content, expected):
+    files = {
+        "pytest.ini": b"[pytest]\npython_files = spec_*.py",
+        "requirements.txt": b"flask",
+        name: content.encode(),
+    }
+    for key, value in files.items():
+        (tmp_path / key).write_bytes(value)
+    assert package.async_tests(files) is expected
+    assert package.async_tests(tmp_path) is expected
+    assert (b"pytest-asyncio" in package.resolve(tmp_path).manifest) is expected
+
+
+def test_marked_async_provider_does_not_expand_to_unconditional_requirement(sample):
+    write(sample, "test-packages.txt", 'pytest-asyncio==1.0; python_version < "3.12"')
+    write(sample, "test_one.py", "import pytest_asyncio")
+    full = package.resolve(sample)
+    assert (
+        len(
+            [
+                line
+                for line in full.manifest.splitlines()
+                if line.startswith(b"pytest-asyncio")
+            ]
+        )
+        == 1
+    )
+    assert (
+        "pytest-asyncio"
+        not in package.requested_plugins(sample, full.manifest)["required"]
+    )
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "pytest_plugins='workshop'\npytest_plugins=[]",
+        "pytest_plugins=aliases='workshop'",
+        "pytest_plugins=['workshop', {'key': 'x'}]",
+    ],
+)
+def test_never_merge_ambiguous_local_plugin_declarations(sample, declaration):
+    write(sample, "conftest.py", declaration)
+    with pytest.raises(ValueError, match="插件声明"):
+        package.detect_plugins(sample)
+
+
+def test_conditional_async_provider_uses_installed_metadata(sample, monkeypatch):
+    from yanzhen.acceptanything import native
+
+    root = sample / "repo"
+    root.mkdir()
+    for item in list(sample.iterdir()):
+        if item != root:
+            item.rename(root / item.name)
+    write(root, "test-packages.txt", 'pytest-asyncio==1.0; python_version < "3.12"')
+    write(root, "test_async.py", "from pytest_asyncio.plugin import fixture")
+    monkeypatch.setenv("YZ_PROJECT_ALLOWED_ROOTS", str(sample))
+    monkeypatch.setattr(
+        native, "docker", lambda *a, **kw: SimpleNamespace(stdout=b"", returncode=1)
+    )
+    plan = native.intake(str(root), "branch", "", sample)
+    request = plan["pytest_plugins"]
+    assert request["providers"] == ["pytest-asyncio"] and not request["required"]
+    opts = plan["pytest_options"]
+    assert "pytest_asyncio.plugin" not in opts
+    local = {"workshop": ["engine.checks"]}
+    for metadata in [{}, {"pytest-asyncio": ["pytest_asyncio.plugin"]}]:
+        args = package.bind_plugins(request, opts, json.dumps([metadata, local]))
+        assert args.count("pytest_asyncio.plugin") == int(bool(metadata))

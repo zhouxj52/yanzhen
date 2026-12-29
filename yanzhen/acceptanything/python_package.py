@@ -369,25 +369,10 @@ def resolve(root, *, runtime=False, build=False):
         lines += list(_declared(spec.get("build-system", {}).get("requires", [])))
     require(lines, "没有静态 Python 依赖声明")
     if not runtime:
-        names = {
-            canonicalize_name(Requirement(v).name)
-            for v in lines
-            if not Requirement(v).marker
-        }
-        if not any(canonicalize_name(Requirement(v).name) == "pytest" for v in lines):
+        names = {canonicalize_name(Requirement(v).name) for v in lines}
+        if "pytest" not in names:
             lines.append("pytest")
-        if "pytest-asyncio" not in names and any(
-            (
-                file.name == "conftest.py"
-                or file.name.startswith("test_")
-                or file.name.endswith("_test.py")
-            )
-            and local_file(root, file.relative_to(root))
-            and re.search(
-                rb"pytest\.mark\.asyncio|import pytest_asyncio", file.read_bytes()
-            )
-            for file in root.rglob("*.py")
-        ):
+        if "pytest-asyncio" not in names and async_tests(root):
             lines.append("pytest-asyncio")
     return Package(
         ("\n".join(dict.fromkeys(lines)) + "\n").encode(),
@@ -399,17 +384,20 @@ def resolve(root, *, runtime=False, build=False):
     )
 
 
-def pytest_files(files):
+PYTEST_CONFIGS = (
+    "pytest.toml",
+    ".pytest.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "pyproject.toml",
+    "tox.ini",
+    "setup.cfg",
+)
+
+
+def _patterns(files):
     """Recognise projects with custom file patterns, without expanding paths."""
-    for name in (
-        "pytest.toml",
-        ".pytest.toml",
-        "pytest.ini",
-        ".pytest.ini",
-        "pyproject.toml",
-        "tox.ini",
-        "setup.cfg",
-    ):
+    for name in PYTEST_CONFIGS:
         if name not in files:
             continue
         try:
@@ -434,15 +422,79 @@ def pytest_files(files):
                 isinstance(v, str) and re.fullmatch(r"[\w.*?-]+\.py", v)
                 for v in patterns
             ):
-                return False
-            return any(
-                fnmatch.fnmatchcase(Path(f).name, pattern)
-                for f in files
-                for pattern in patterns
-            )
+                return []
+            return patterns
         except (UnicodeError, ValueError, KeyError, AttributeError, configparser.Error):
-            return False
+            return []
+    return []
+
+
+def pytest_files(files):
+    patterns = _patterns(files)
+    return bool(patterns) and any(
+        fnmatch.fnmatchcase(Path(name).name, pattern)
+        for name in files
+        for pattern in patterns
+    )
+
+
+def _uses_async_plugin(data):
+    if b"asyncio" not in data:
+        return False
+    try:
+        tree = ast.parse(data)
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.ImportFrom)
+            and not node.level
+            and (node.module or "").partition(".")[0] == "pytest_asyncio"
+        ):
+            return True
+        if isinstance(node, ast.Import) and any(
+            v.name.partition(".")[0] == "pytest_asyncio" for v in node.names
+        ):
+            return True
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == "asyncio"
+            and isinstance(node.value, ast.Attribute)
+            and node.value.attr == "mark"
+            and isinstance(node.value.value, ast.Name)
+            and node.value.value.id == "pytest"
+        ):
+            return True
     return False
+
+
+def async_tests(root):
+    """Intake and installation must agree even with custom pytest filenames."""
+    if isinstance(root, dict):
+        config = root
+        inputs = (
+            (Path(name).name, lambda content=value: content)
+            for name, value in root.items()
+            if name.endswith(".py")
+        )
+    else:
+        config = {
+            name: (root / name).read_bytes()
+            for name in PYTEST_CONFIGS
+            if local_file(root, Path(name))
+        }
+        inputs = (
+            (path.name, path.read_bytes)
+            for path in root.rglob("*.py")
+            if local_file(root, path.relative_to(root))
+        )
+    patterns = _patterns(config) or ["test_*.py", "*_test.py"]
+    return any(
+        _uses_async_plugin(read())
+        for name, read in inputs
+        if name == "conftest.py"
+        or any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
+    )
 
 
 def requested_plugins(root, manifest):
@@ -454,23 +506,30 @@ def requested_plugins(root, manifest):
     if mapping and local_file(root, Path("conftest.py")):
         try:
             tree = ast.parse(conf.read_bytes())
-            for node in tree.body:
-                if not (
-                    isinstance(node, ast.Assign)
-                    and len(node.targets) == 1
-                    and isinstance(node.targets[0], ast.Name)
-                    and node.targets[0].id == "pytest_plugins"
-                ):
-                    continue
+            declarations = [
+                node
+                for node in tree.body
+                if isinstance(node, ast.Assign)
+                and any(
+                    isinstance(t, ast.Name) and t.id == "pytest_plugins"
+                    for t in node.targets
+                )
+            ]
+            require(
+                len(declarations) <= 1
+                and all(len(node.targets) == 1 for node in declarations),
+                "pytest 插件声明不唯一",
+            )
+            for node in declarations:
                 value = ast.literal_eval(node.value)
-                for alias in (
-                    [value]
-                    if isinstance(value, str)
-                    else value
-                    if isinstance(value, (tuple, list))
-                    else []
-                ):
-                    if isinstance(alias, str) and alias in mapping:
+                items = [value] if isinstance(value, str) else value
+                require(
+                    isinstance(items, (tuple, list))
+                    and all(isinstance(alias, str) for alias in items),
+                    "pytest_plugins 必须是模块名或模块名列表",
+                )
+                for alias in items:
+                    if alias in mapping:
                         target = mapping[alias]
                         require(
                             re.fullmatch(r"[A-Za-z_]\w*(?:[.-]\w+)*", alias, re.ASCII)
