@@ -1048,6 +1048,14 @@ class Job:
                 from .surfaces import surface_policy
                 if policy := surface_policy(plan):
                     plan["surface"] = policy
+                    from .child_contract import child_policy
+                    try:
+                        if any(row["type"]=="api" for row in policy["resources"]):
+                            children=child_policy(plan,self.scope.root.resolve())
+                            if children:
+                                plan["children"]=children
+                    except (IndexError,KeyError,OSError,ValueError,TypeError,AttributeError,RecursionError) as exc:
+                        self.gap("children","无法绑定关联操作 "+type(exc).__name__,kind="planning")
         self.state.update(plan=plan, digest=digest(plan))
         self.state["design_review"] = []
         for call in self.state.get("model", {}).get("calls", []):
@@ -1360,6 +1368,13 @@ class Job:
                     await surfaces.run(self, lambda: save(self.state))
             except Exception as exc:
                 self.gap("surface", type(exc).__name__, kind="execution")
+            try:
+                if (self.auto and self.state.get("plan",{}).get("children")
+                        and not asyncio.current_task().cancelling()):
+                    from . import child_flow
+                    await child_flow.run(self, lambda: save(self.state))
+            except Exception as exc:
+                self.gap("children",type(exc).__name__,kind="execution")
             finally:
                 self.peer_session = None
             # Keep exploratory writes out of frozen checks and their original readbacks.

@@ -1277,6 +1277,11 @@ class Explorer:
                             "browser_preference 是两条记录、两个独立匿名会话分别切换、刷新、撤销与再刷新的观察。"
                             "consistent 仅表示本次样本的本地存储和显示符合对照，不能推断所有访问均不发送数据。"
                         )
+                    if any(fact.get("kind")=="related_record" for fact in j.get("scoped",[])):
+                        prompt["instruction"]+=(
+                            "related_record 是创建后列表与详情均已复读的关联记录。可以从已见界面找它的展示，"
+                            "不要重复创建。对照账号只读自己的列表样本，不能据此认定权限正确或错误。"
+                        )
                     if any(fact.get("kind")=="screen_readback" for fact in j.get("scoped",[])):
                         prompt["instruction"]+=(
                             "scoped 中的 screen_readback 描述本次写入后独立浏览器会话反复核对的结果。"

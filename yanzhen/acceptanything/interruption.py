@@ -47,6 +47,7 @@ def unresolved(state):
         "role_collection_result",
         "peer_result",
         "surface_report",
+        "child_report",
         "lookup_result",
         "preference_result",
         "live_decisions",

@@ -37,11 +37,35 @@ def surface_facts(report):
     return facts
 
 
+def child_facts(report, parent):
+    facts = []
+    if not report or report.get("parent") != parent or report.get("digest") != digest(
+        {k: v for k, v in report.items() if k != "digest"}
+    ):
+        return facts
+    for turn in report.get("turns", []):
+        if turn.get("state") in ("owner_only", "not_in_peer_responses", "also_in_peer_responses"):
+            facts.append({
+                "kind": "related_record",
+                "case": turn["origin"]["case"],
+                "parent_id": turn["origin"]["parent"],
+                "record_id": next(e["sample"]["rows"][0]["id"]
+                                  for e in turn["events"] if e["phase"] == "insert"),
+                "result": turn["state"],
+                "observations": [
+                    {key: event[key] for key in ("actor", "phase", "observation")}
+                    for event in turn["events"]
+                ],
+            })
+    return facts
+
+
 def scoped(state):
     plan = state["plan"]
     auth = plan.get("automation", {})
     parent = digest(plan)
     facts = surface_facts(state.get("surface_report"))
+    facts.extend(child_facts(state.get("child_report"), parent))
     sample = state.get("preference_result")
     kind = auth.get("browser_preference", {})
     if sample and sample.get("parent")==parent and sample.get("contract")==digest(kind.get("contract")) and sample.get("chain")==digest(sample.get("sessions")):

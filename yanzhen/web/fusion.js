@@ -810,6 +810,30 @@ function recoveryPanel(s) {
       '<p class="muted">只比较本次返回的列表。两个普通账号的差异不能单独证明权限规则。</p>'+
       details("身份准备与模型记录",{plan:peer,registration:report?.onboarding})+'</div>');
   }
+  const ct=s.child_report;
+  if(ct){
+    const labels={owner_only:"创建者两次核对一致",not_in_peer_responses:"创建者核对一致，对照列表未见",
+      also_in_peer_responses:"创建者核对一致，对照列表也可见",difference:"关联关系或读回复查不一致",
+      peer_difference:"对照记录不一致",incomplete:"复核不完整",insert_unconfirmed:"新增结果未确认",
+      stopped:"模型已停止",unavailable:"无法完成复核",precondition_missing:"前置条件不足",
+      planning:"正在设计",executing:"正在核对",model_unavailable:"模型请求未完成"};
+    const phases={before:"创建前",baseline:"对照账号基线",insert:"新增",detail:"详情",list:"列表",
+      peer:"对照账号列表",peer_repeat:"对照账号复读",list_repeat:"列表复读",detail_repeat:"详情复读"};
+    const results={absent:"未见",same:"匹配",same_id_only:"仅编号相同",control_hit:"命中反例",prior_hit:"基线已存在",
+      wrong_parent:"所属记录不同",wrong_record:"记录不同",id_preexisted:"编号已存在",ambiguous:"多条匹配",unconfirmed:"待核实"};
+    const rows=(ct.turns||[]).map(t=>{
+      const events=(t.events||[]).map(x=>'<p>'+esc([phases[x.phase]||x.phase,x.method+" "+x.path,
+        x.status?"HTTP "+x.status:"",results[x.observation]||x.error||"等待结果"].filter(Boolean).join(" · "))+'</p>').join("");
+      const origin=t.origin?(t.origin.case+" / #"+t.origin.parent+" · "):"";
+      const design=[t.decision?.purpose,t.decision?.expected,t.decision?.counterexample].filter(Boolean);
+      return '<details><summary>'+esc(origin+(labels[t.state]||t.state))+'</summary>'+
+        design.map(x=>'<p>'+esc(x)+'</p>').join("")+events+details("用例与请求记录",t)+'</details>';
+    }).join("");
+    html+=card("关联记录复查",'<div class="basis">'+rows+
+      ((ct.unbound||[]).length?'<p>缺少可核对主记录的操作 '+ct.unbound.length+' 项</p>':"")+
+      '<p class="muted">仅核对本次新增记录与实际返回的列表。角色差异仍需对照业务要求。</p>'+
+      details("关联操作与模型记录",ct)+'</div>');
+  }
   const surface=s.surface_report;
   if(surface){
     const labels={observed:"两次看到新记录",compared:"已比较角色页面",restricted_observation:"记录可见，部分请求受限",
@@ -1601,7 +1625,7 @@ function evidence(s, checks) {
           ? item(
               "model",
               "模型调用记录",
-              ((s.model.actual_model_requests || 0)+(s.environment_model?.actual_model_requests||0)+(s.adaptive?.usage?.actual_model_requests||0)+(s.pilot?.usage?.actual_model_requests||0)+(s.surface_report?.usage?.actual_model_requests||0)+(s.scenario_execution?.usage?.actual_model_requests||0)+(s.live_decisions||[]).reduce((n,r)=>n+(r.usage?.actual_model_requests||0),0)) + " 次请求",
+              ((s.model.actual_model_requests || 0)+(s.environment_model?.actual_model_requests||0)+(s.adaptive?.usage?.actual_model_requests||0)+(s.pilot?.usage?.actual_model_requests||0)+(s.surface_report?.usage?.actual_model_requests||0)+(s.child_report?.usage?.actual_model_requests||0)+(s.scenario_execution?.usage?.actual_model_requests||0)+(s.live_decisions||[]).reduce((n,r)=>n+(r.usage?.actual_model_requests||0),0)) + " 次请求",
             )
           : "") +
         item("workflow", "openJiuwen 工作流", s.workflow_id) +
@@ -1769,9 +1793,9 @@ function modelActivity(s) {
     assemble_environment:"规划部署", autonomous_business:"选择业务操作", continue_business:"设计后续样本",
     transfer_plan:"规划跨角色操作", visibility_plan:"规划可见性对照", documented_readback:"选择接口对照",
     next_observation:"分析页面", interaction:"规划交互", broadcast_journey:"规划视频验证",
-    linked_view_plan:"设计列表与详情核对", role_collection_plan:"规划跨角色列表核对", peer_comparison:"设计同级账号对照", surface_readback:"选择跨端核对入口",lookup_plan:"设计检索反例",browser_preference:"设计本地偏好复查"};
+    linked_view_plan:"设计列表与详情核对", role_collection_plan:"规划跨角色列表核对", peer_comparison:"设计同级账号对照", surface_readback:"选择跨端核对入口",extend_collection:"选择关联操作",lookup_plan:"设计检索反例",browser_preference:"设计本地偏好复查"};
   const old = s.model_interruption, live = s.model_activity || [];
-  const batches = [s.model, s.environment_model, s.adaptive?.usage, s.pilot?.usage, s.surface_report?.usage,
+  const batches = [s.model, s.environment_model, s.adaptive?.usage, s.pilot?.usage, s.surface_report?.usage, s.child_report?.usage,
     s.scenario_execution?.usage, ...(s.live_decisions || []).map(d=>d.usage)];
   const unknown = new Map(), deferred = new Map(), rejected = new Map(), invalid = new Map();
   for (const usage of batches) for (const c of usage?.calls || []) {
@@ -2182,7 +2206,7 @@ function controls(reset = true) {
   if (auto) {
     $("notice").textContent =
       config.model +
-      " 将收到公开文档摘录及候选操作。平台会解析版本、下载依赖，在独立容器中执行冻结方案，允许智能体按现场控件探索、创建临时记录及跨身份读回，结束后回收环境。结果仅覆盖有依据的检查。";
+      " 将收到公开文档摘录及候选操作。平台会解析版本、下载依赖，在独立容器中执行冻结方案，允许智能体按现场控件探索、在本次环境新增临时记录及关联子记录、跨身份读回，结束后回收环境。结果仅覆盖有依据的检查。";
     return;
   }
   if (reset && !parent)
