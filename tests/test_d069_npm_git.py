@@ -304,6 +304,7 @@ def test_real_offline_npm_and_verifier(tmp_path):
         "install-proof/package-lock.json",
         pin["archive"],
         KEY + "/package.json",
+        KEY + "/index.js",
     ):
         path = install / name
         saved = path.read_bytes()
@@ -311,6 +312,9 @@ def test_real_offline_npm_and_verifier(tmp_path):
         with pytest.raises(ValueError):
             npm_time.verify(IMAGE, files, verify, staged=staged)
         path.write_bytes(saved)
+    (install / KEY / "unbound.js").write_bytes(b"extra")
+    with pytest.raises(ValueError):
+        npm_time.verify(IMAGE, files, verify, staged=staged)
 
 
 def test_deps_stages_only_verified_bytes_in_private_copy(tmp_path, monkeypatch):
@@ -354,3 +358,74 @@ def test_deps_stages_only_verified_bytes_in_private_copy(tmp_path, monkeypatch):
         assert record[-2] == dict(source="verified", origin=expected)
     assert len(builds) == 1 and GIT not in str(record)
     assert originals == {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+
+@pytest.mark.parametrize("case", ["good", "digest", "unknown", "install"])
+def test_both_runners_bound_to_one_verified_image(tmp_path, case, monkeypatch):
+    """Drive normal preparation without running anything from a target or network."""
+    from yanzhen.acceptanything import restoration
+
+    project = dict(
+        id="test",
+        source_sha256="0" * 64,
+        files=2,
+        runners={"npm-build": None, "jest": None, "pytest": "other"},
+        workdirs={"npm-build": ".", "jest": "."},
+        provenance={**PROVENANCE, "inputs": {"npm": {".": NPM_OPTIONS}}},
+    )
+    sb = sandbox.Sandbox("sample", project)
+    try:
+        monkeypatch.setattr(sb, "network", lambda *_: "network-mock")
+        monkeypatch.setattr(sb, "launch_apps", lambda *_: None)
+        monkeypatch.setattr(sandbox, "copy_snapshot", lambda *args: None)
+        monkeypatch.setattr(
+            sandbox, "docker", lambda *a, **k: pytest.fail("unexpected container")
+        )
+        monkeypatch.setattr(restoration, "compile_catalogs", lambda *args, **kw: None)
+        monkeypatch.setattr(restoration, "inferred_apps", lambda *_: [])
+        monkeypatch.setattr(sandbox, "declaration", lambda *_: {})
+        fixture(
+            sb.root,
+            ref=GIT if case != "unknown" else GIT.replace("example@", "credential@"),
+        )
+        builds = []
+
+        def run(cmd, *args, **kwargs):
+            assert cmd[:2] == ["docker", "build"]
+            builds.append(cmd)
+            if case == "install":
+                return subprocess.CompletedProcess(
+                    cmd, 1, stderr=b"npm error code EUSAGE\n" + GIT.encode()
+                )
+            return subprocess.CompletedProcess(cmd, 0)
+
+        monkeypatch.setattr(sandbox, "obtain", lambda *args: (IMAGE, "node:22-alpine"))
+        monkeypatch.setattr(sandbox, "local", lambda *args: IMAGE if builds else None)
+        monkeypatch.setattr(sandbox, "call", lambda *args, **kwargs: "amd64")
+        monkeypatch.setattr(npm_git, "fetch", lambda *args: b"raw")
+        monkeypatch.setattr(
+            npm_git,
+            "pack",
+            lambda *args: b"corrupt" if case == "digest" else b"payload",
+        )
+        monkeypatch.setattr(npm_time, "attest", lambda *a, **k: None)
+        monkeypatch.setattr(sandbox.subprocess, "run", run)
+        sb.prepare()
+        assert len(builds) == int(case in ("good", "install"))
+        assert sb.project["runners"]["pytest"] == "other"
+        assert (
+            sb.project["runners"]["npm-build"]
+            == sb.project["runners"]["jest"]
+            == (IMAGE if case == "good" else None)
+        )
+        assert len(sb.issues) == int(case != "good")
+        logs = json.dumps([sb.issues, sb.info], ensure_ascii=False)
+        assert "credential@" not in logs and GIT not in logs
+        if case == "unknown":
+            assert "公开 GitHub" in logs
+        if case == "digest":
+            assert "打包格式不匹配" in logs
+        if case == "install":
+            assert "EUSAGE" in logs
+    finally:
+        sb.temp.cleanup()

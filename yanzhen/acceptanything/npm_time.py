@@ -14,6 +14,7 @@ from .formats import require
 from ..settings import ROOT
 
 VERIFIER = ROOT / "scripts" / "fusion-runner" / "verify-npm-lock.cjs"
+ARCHIVE_VERIFIER = VERIFIER.with_name("verify-npm-archive.cjs")
 INSTALL = "RUN npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=2"
 
 
@@ -97,7 +98,7 @@ def verify(image, files, run, *, staged=None):
         "--entrypoint=node",
         image,
         "-e",
-        VERIFIER.read_text(),
+        VERIFIER.read_text() + ("\n" + ARCHIVE_VERIFIER.read_text() if staged else ""),
         *(["npm-git-proof"] if staged else []),
         timeout=100,
     )
@@ -161,6 +162,7 @@ def attest(image, files, run, record, origin, *, staged=None, **details):
             image=image,
             origin=origin,
             ci_scripts="disabled",
+            **({"archive_verifier_sha256": digest(ARCHIVE_VERIFIER.read_bytes())} if staged else {}),
             **details,
             **row,
         )
