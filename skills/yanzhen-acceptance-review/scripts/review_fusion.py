@@ -3994,6 +3994,102 @@ def verify_role_contrasts(policy, discovery, environment, j):
         check(state == item["state"], "角色对照结论超出复核证据")
 
 
+SAMPLE_EXCLUDED = re.compile(
+    r"(?i)admin|redirect|impersonat|authoriz|account|profile|auth|secret|session|logout|login|"
+    r"create|edit|delete|reset|clear|confirm|access|upload|download|publish|submit(?:/|$)|"
+    r"inv[i]t|password|passcode|token|keys?|payment|invoice|coupon|billing|callback|credit|"
+    r"config|preference|security|setting|user|role|permission|private|members?|e?mail|message|"
+    r"import|export|draft|preview|test[-_]?|deploy|debug|init(?:/|$)|connect|run(?:/|$)|"
+    r"grant|refund|checkout|transfer|billing|transaction|orders?|change|switch|activate|archive|"
+    r"copy|clon|submit(?:/|$)|enroll|register|remov|delet|execute|cancel|block|purge|enable|"
+    r"approve|reject|sign[-_]?(?:in|out)|subscribe|join|leave|assign|start|stop|revoke|secur|save|"
+    r"webhook|manage[-_]?keys|request|send|batch|captcha|task[-_]?run|"
+    r"(?:^|/)(?:api|static|media|assets|add|new|sync|start|stop|actions?|commands?|hooks?|toggles?|rebuilds?|launch|log|logs|jobs|me|self|set)(?:/|$)"
+)
+SAMPLE_READER = re.compile(
+    r"(?:[a-z][a-z0-9_-]{1,20}s|home|index|overview|view|calendar|schedule|history|"
+    r"dashboard|summary|list|detail|activity|catalog|feed|timeline|directory|gallery|board|"
+    r"featured|archive-list|report|search|info|statistics|status|faq|about|map|agenda|library|changelog)"
+)
+
+
+def sample_routes(env, inventory):
+    """Resolve one named slot only from a new, uniquely witnessed read-only sample."""
+    known = {}
+    for row in env.get("recovery", []):
+        if row.get("state") != "seeded" or not row.get("landing"):
+            continue
+        n = (row.get("selection") or {}).get("choice")
+        options = row.get("options", [])
+        if type(n) is not int or not 1 <= n <= len(options):
+            continue
+        opt = options[n - 1]
+        if opt.get("kind") != "declared_sample":
+            continue
+        first, last = row.get("before_table", {}), row.get("after_table", {})
+        slug = last.get("slug", "")
+        entity = last.get("model", "").split(".")[-1]
+        page = row["landing"]
+        path = page.get("path", "")
+        if not (first.get("count") == 0 and last.get("count") == 1
+                and first.get("model") == last.get("model")
+                and re.fullmatch(r"[a-z][a-z0-9]{1,38}", entity)
+                and entity in {opt["entity"], opt["entity"].removesuffix("s")}
+                and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,22}", slug)
+                and path in (env.get("state") or {}).get("sample_entries", [])
+                and page.get("status") == 200 and slug in path.strip("/").split("/")
+                and path in row.get("after_home", {}).get("paths", [])
+                and path not in row.get("before_home", {}).get("paths", [])
+                and row.get("result", {}).get("exit_code") == 0
+                and row.get("observed", {}).get("snapshot") == env.get("snapshot")
+                and env.get("snapshot") and env.get("environment") == "isolated"):
+            continue
+        item = (slug, row["call"], digest([last, page]))
+        known.setdefault(entity, []).append(item)
+    if not known:
+        return []
+    routes = inventory.get("routes") or []
+    declared = set((env.get("state") or {}).get("paths", []))
+    static = {path.strip("/") for path in routes if isinstance(path, str) and "<" not in path}
+    outputs, counts = [], {}
+    for index, template in enumerate(routes):
+        if not isinstance(template, str) or template not in declared or len(template) > 159:
+            continue
+        match = re.fullmatch(
+            r"/?((?:[a-z][a-z0-9_-]{0,22}/)*)<(?:slug|str):([a-z][a-z0-9]{1,38})>((?:/[a-z][a-z0-9_-]{0,22})*/?)",
+            template,
+        )
+        if not match:
+            continue
+        head, name, tail = match.groups()
+        options = known.get(name, [])
+        if len(options) != 1:
+            continue
+        slug, call, witness = options[0]
+        path = "/" + head + slug + tail
+        # Refuse ambiguous overlaps, including identical static landing pages.
+        key = path.strip("/")
+        counts[key] = counts.get(key, 0) + 1
+        if (key in static or len(path) > 159 or SAMPLE_EXCLUDED.search(path)
+                or re.search(r"\d{6}|(?:^|/)[^/]*--",path)
+                or any(not SAMPLE_READER.fullmatch(part) for part in tail.split("/") if part)):
+            continue
+        outputs.append(dict(route=index, path=path, parameter=name, call=call, witness=witness))
+    return [item for item in outputs if counts[item["path"].strip("/")] == 1]
+
+def review_sample_menu(automation, policy):
+    inventory = automation.get("discovery", {}).get("inventory", {})
+    bindings = inventory.get("bindings", [])
+    if not bindings:
+        check("sample_bindings" not in policy, "缺少样本路径清单")
+        return {}
+    actual = sample_routes(automation["environment"], inventory)
+    check(policy.get("decision_version") == 2 and policy.get("directory_version") == 1
+          and digest(bindings) == policy.get("sample_bindings") == digest(actual),
+          "目录与样例准备、模型决策或声明路径不一致")
+    return {row["route"]: row for row in actual}
+
+
 def verify_pilot(s, p):
     policy = p.get("pilot")
     j = s.get("pilot")
@@ -4020,6 +4116,7 @@ def verify_pilot(s, p):
         "未知入口目录版本",
     )
     d = p["automation"]["discovery"]
+    sample_menu = review_sample_menu(p["automation"], policy)
     if "observation_version" in policy:
         check(type(policy["observation_version"]) is int and policy["observation_version"]==1
               and policy.get("decision_version")==2 and policy.get("scene_version")==1
@@ -4153,6 +4250,7 @@ def verify_pilot(s, p):
                 cursors.clear()
                 last_group = r["batch"]
             for option in r["choices"]:
+                check("sample_route" not in option or option.get("source") == "inventory", "样例路径来源不明")
                 if option.get("source") == "inventory":
                     idx = option["route"]
                     check(
@@ -4161,7 +4259,12 @@ def verify_pilot(s, p):
                         and isinstance(routes[idx], str),
                         "路由来源无效",
                     )
-                    raw = routes[idx]
+                    binding = sample_menu.get(idx)
+                    if binding:
+                        check(digest(option.get("sample_route")) == digest(binding), "目录样例来源不匹配")
+                    else:
+                        check("sample_route" not in option, "入口不应使用样例")
+                    raw = binding["path"] if binding else routes[idx]
                     path = raw if raw.startswith("/") else "/" + raw
                     check(
                         option["kind"] == "open"

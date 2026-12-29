@@ -36,25 +36,65 @@ def review(state):
     inv = discovery.get("inventory", {})
     kinds = {r["id"]: r["kind"] for r in discovery.get("cases", [])}
     results = {r["contract_id"]: r["verdict"] for r in state.get("results", [])}
-    actions = {t["action"]["id"]: t for t in state.get("actions", []) if t["ok"]}
+    # Action ids are scoped to one contract. Historic network receipts may lack
+    # the contract id and must stay unattributed in case of an id collision.
+    actions = defaultdict(list)
+    for action in state.get("actions", []):
+        actions[action["action"]["id"]].append(action)
+    bound = {item["route"]: item for item in inv.get("bindings", [])}
+    attempts = defaultdict(list)
+    for step in (state.get("pilot") or {}).get("steps", []):
+        chosen = step.get("action") or {}
+        proof = bound.get(chosen.get("route"))
+        if (
+            not proof
+            or chosen.get("kind") != "open"
+            or chosen.get("source") != "inventory"
+            or chosen.get("sample_route") != proof
+            or chosen.get("path") != proof["path"]
+        ):
+            continue
+        after = step.get("after") or {}
+        same = (
+            after.get("path") == proof["path"]
+            and step.get("status") == "executed"
+            and step.get("http") == 200
+            and not after.get("browser_error")
+            and not after.get("identity_prompt")
+        )
+        attempts[chosen["route"]].append(
+            {
+                "call": step.get("call"),
+                "actor": step.get("actor"),
+                "status": step.get("status"),
+                "http": step.get("http"),
+                "reached": same,
+            }
+        )
     seen = defaultdict(list)
 
-    def add(url, step, evidence):
-        if not url or step not in actions:
+    def add(url, row, evidence):
+        if not url or not row["ok"]:
             return
         parts = urlsplit(url)
         route = parse_qs(parts.query).get("rest_route", [parts.path])[0].strip("/")
-        cid = actions[step]["contract_id"]
+        cid = row["contract_id"]
         if cid not in results:
             return
         seen[route].append((cid, evidence))
 
-    for key, row in actions.items():
+    for row in state.get("actions", []):
         if row["action"]["kind"] in ("navigate", "reload", "http_request"):
-            add((row.get("observed_value") or {}).get("url"), key, row["evidence_id"])
+            add((row.get("observed_value") or {}).get("url"), row, row["evidence_id"])
     for r in state.get("network", []):
         if r.get("method") == "POST":
-            add(r["url"], r["action"], r["id"])
+            candidates = [
+                act
+                for act in actions.get(r["action"], [])
+                if "contract_id" not in r or r["contract_id"] == act["contract_id"]
+            ]
+            if len(candidates) == 1:
+                add(r["url"], candidates[0], r["id"])
     lanes = {}
     for group, paths in [
         ("framework", inv.get("routes", [])),
@@ -62,15 +102,17 @@ def review(state):
     ]:
         rows = []
         literals = {q.strip("/") for q in paths}
-        for p in dict.fromkeys(paths):
+        first_index = {}
+        for index, p in enumerate(paths):
+            if p in first_index:
+                continue
+            first_index[p] = index
             sig = signature(p)
             matches = []
             if "{}" in sig:
                 regex = re.escape(sig).replace(r"\{\}", r"[\w.-]+")
                 matches = [
-                    x
-                    for x in seen
-                    if re.fullmatch(regex, x) and x not in literals
+                    x for x in seen if re.fullmatch(regex, x) and x not in literals
                 ]
                 # Structural matches can be ambiguous, keep them outside the exact totals.
             pairs = seen.get(p.strip("/"), [])
@@ -84,8 +126,25 @@ def review(state):
                 if pairs
                 else ("动态路径候选，未确认映射" if matches else reason(p))
             )
+            sample = {}
+            if group == "framework" and index in bound:
+                visits = attempts.get(index, [])
+                sample = {
+                    "bound_path": bound[index]["path"],
+                    "seed_call": bound[index]["call"],
+                    "visits": visits,
+                }
+                if not pairs:
+                    label = (
+                        "样本入口已读，业务待验证"
+                        if any(v["reached"] for v in visits)
+                        else "样本入口未能确认到达"
+                        if visits
+                        else "样本已绑定，尚未选择此入口"
+                    )
             rows.append(
                 {
+                    **sample,
                     "path": p,
                     "reason": label,
                     "cases": {i: results[i] for i in ids},

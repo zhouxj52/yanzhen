@@ -633,6 +633,9 @@ class Job:
                     kind="coverage",
                 )
             from .business import discover_flows
+            from .entrances import bind_samples
+
+            bind_samples(self.scope.report, self.sandbox.info)
 
             if not self.sandbox.library:
                 try:

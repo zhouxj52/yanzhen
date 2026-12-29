@@ -615,7 +615,9 @@ function routeSummary(ledgers) {
       Object.entries(ledger.summary).map(([name, count]) =>
         '<details><summary>' + esc(name) + " · " + count + '</summary><pre>' +
         esc(ledger.rows.filter(r => r.reason === name).map(r =>
-          [r.path, ...Object.entries(r.cases).map(([id,v]) => id+" "+v), ...r.candidates, ...r.evidence].join("  ")
+          [r.path, ...(r.bound_path ? ["→ "+r.bound_path+" · 样本 #"+r.seed_call,
+            ...r.visits.map(v => "#"+v.call+" "+v.actor+" "+(v.http || "无响应")+" "+(v.reached ? "到达" : "未确认"))] : []),
+           ...Object.entries(r.cases).map(([id,v]) => id+" "+v), ...r.candidates, ...r.evidence].join("  ")
         ).join("\n")) + '</pre></details>').join("") + '</details>';
   }).join("");
 }

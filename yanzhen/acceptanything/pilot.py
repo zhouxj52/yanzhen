@@ -119,6 +119,8 @@ def mandate(discovery, target, *, detailed=False):
         **({"session_entry": discovery["session_entry"]} if discovery.get("session_entry") else {}),
         **({"test_identities": discovery["test_identities"]} if detailed and discovery.get("test_identities") else {}),
         **({"reference_data": discovery["reference_data"]} if detailed and discovery.get("reference_data") else {}),
+        **({"sample_bindings": digest(discovery["inventory"]["bindings"])}
+           if detailed and discovery.get("inventory", {}).get("bindings") else {}),
         **({"observation_version": 1} if detailed and (
             discovery.get("reference_data") or discovery.get("test_identities")
             or discovery.get("blueprints")) else {}),
@@ -555,7 +557,8 @@ class Explorer:
         self.last_read = {}
         self.explored = set()
         self.directory = Directory(
-            discovery if policy.get("directory_version") == 1 else {}, self.tool.redact
+            discovery if policy.get("directory_version") == 1 else {}, self.tool.redact,
+            allow_samples="sample_bindings" in policy,
         )
         self.visited = set()
         self.destinations = {}
@@ -1203,6 +1206,12 @@ class Explorer:
             }
             detailed=self.policy.get("decision_version")==2
             if detailed:
+                if self.policy.get("sample_bindings"):
+                    prompt["instruction"] += (
+                        "带 sample_route 的目录项来自空表新增且已读回的样本和已声明的路径参数。"
+                        "根据目标和当前身份选择入口，观察实际页面，遇到登录提示或无权限请换已有身份或其他路径。"
+                        "参数匹配不保证页面可用，打开页面不能证明业务已满足。"
+                    )
                 if self.policy.get("observation_version")==1:
                     from .observations import records
                     prompt["evidence"]["scoped"]=j.get("scoped",[])
