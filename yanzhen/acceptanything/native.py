@@ -117,6 +117,7 @@ def intake(location, kind, ref, directory, anonymous=False):
     py_image = os.getenv("YZ_PYTEST_IMAGE", "yanzhen-python-runner:1")
     node_image = os.getenv("YZ_NODE_IMAGE", "node:22-alpine")
     result["workdirs"] = {}
+    result["native_diagnostics"] = 1
     raw = files.get("pyproject.toml", b"")
     try:
         py_image = prepared("py", python_manifest(raw), py_image)
@@ -1187,7 +1188,7 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
     report = (
         node_reports(xml.stdout, proc.returncode)
         if isinstance(node_suite, dict)
-        else jest_report(xml.stdout)
+        else jest_report(xml.stdout, include_failures=True)
         if runner == "jest"
         else checked_junit(xml.stdout, events, summary_tail, proc.returncode)
     )
@@ -1195,50 +1196,10 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
     # never stdout, stack traces or user-controlled test data in the public archive.
     if getattr(proc, "observations", None):
         report["progress_events"] = proc.observations
-    tests = report["tests"]
-    redactor = Redactor()
-    excluded = []
-    for item in tests:
-        if item["status"] == "failed" and re.search(
-            r"RuntimeError: can.t start new thread|OSError: \[Errno (?:12|24|28)\]",
-            item["detail"],
-        ):
-            item.update(status="error", detail="运行资源不足，需复核执行环境")
-            continue
-        if item["status"] in ("failed","error"):
-            item["output_sha256"]=hashlib.sha256(item["detail"].encode()).hexdigest()
-        first = item["detail"].split("\n", 1)[0]
-        reason = re.fullmatch(r"([A-Z][A-Z0-9_]*) not set", first)
-        exception = re.search(
-            r"\b([a-zA-Z_][\w.]*?(?:Error|Exception)):", item["detail"]
-        )
-        item["detail"] = first if reason else exception[1] if exception else ""
-        if not item["detail"] and item["status"]=="failed":
-            match=re.fullmatch(r"assert ([1-5][0-9]{2}) == ([1-5][0-9]{2})",first)
-            if match:
-                item["detail"]=match[0]
-            elif first.startswith("Failed: DID NOT RAISE"):
-                item["detail"]="未出现预期异常"
-            elif first.startswith("assert "):
-                item["detail"]="断言与预期不符"
+    from .native_evidence import distill
 
-        if item["status"] == "failed" and item["detail"] in {
-            "FileNotFoundError",
-            "ModuleNotFoundError",
-            "importlib.metadata.PackageNotFoundError",
-            "ImportError",
-        }:
-            item.update(status="error", raw_status="failed")
-        if item["status"]=="failed" and item["detail"] in {"requests.exceptions.ConnectionError","httpx.ConnectError","socket.gaierror"}:
-            item.update(status="error",raw_status="failed",classification="dependency_unavailable")
-        if item.get("expected_failure"):
-            item["detail"] = "pytest 标记为预期失败（XFAIL）"
-        if item["status"] == "skipped" and reason and reason[1] in external:
-            excluded.append(item)
-        item["name"] = redactor(item["name"])[:220]
-        item["suite"] = redactor(item["suite"])[:160]
-    tests = report["tests"] = [t for t in tests if t not in excluded]
-    report["excluded"] = excluded
+    report["junit_sha256"] = hashlib.sha256(xml.stdout).hexdigest()
+    tests = distill(report, project, cwd, external)
     failed = sum(t["status"] == "failed" for t in tests)
     report.update(
         workdir=cwd,
@@ -1256,7 +1217,6 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
         if (m := re.search(rb"(\d+) deselected", summary_tail))
         else 0,
         unexpected_passes=xpass,
-        junit_sha256=hashlib.sha256(xml.stdout).hexdigest(),
         exit_code=proc.returncode,
         command=list(command),
         image=image,
@@ -1492,7 +1452,7 @@ def go_report(raw, code, command, image):
     )
 
 
-def jest_report(raw):
+def jest_report(raw, *, include_failures=False):
     from .formats import base, test
 
     data = json.loads(raw)
@@ -1556,6 +1516,9 @@ def jest_report(raw):
                     mapping[row["status"]],
                     row.get("duration"),
                     suite=suite["name"],
+                    detail="\n".join(x for x in row["failureMessages"] if isinstance(x,str))
+                    if include_failures and row["status"]=="failed" and isinstance(row.get("failureMessages"),list)
+                    else "",
                 )
             )
     require(

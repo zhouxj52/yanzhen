@@ -401,6 +401,10 @@ function checkList(checks) {
     })
     .join("");
 }
+function nativeSymptom(t) {
+  const frame = t.diagnostic?.location;
+  return [t.detail,frame && (frame.path + ":" + frame.line)].filter(Boolean).join(" · ");
+}
 function nativeReport(s) {
   if (!s.native.length) return "";
   return card(
@@ -446,7 +450,7 @@ function nativeReport(s) {
                   ? " · " +
                     [
                       r.format !== "build" && first.name,
-                      first.detail || (r.format === "build" && first.name),
+                      nativeSymptom(first) || (r.format === "build" && first.name),
                     ]
                       .filter(Boolean)
                       .join(" · ")
@@ -1999,7 +2003,10 @@ function detail(key) {
                   ? "已跳过"
                   : "待核实",
           ) +
-          row("定位", t.detail || "查看原始报告") +
+          row("报告现象", t.detail || "无可公开的说明") +
+          (t.diagnostic?.location ? row("测试位置", t.diagnostic.location.path + ":" + t.diagnostic.location.line) : "") +
+          (t.diagnostic?.original === "failed" && t.status === "error" ? row("原始结果", "测试失败，执行条件待核实") : "") +
+          (t.output_sha256 ? row("输出摘要", t.output_sha256) : "") +
           "</div>",
       )
       .join("");

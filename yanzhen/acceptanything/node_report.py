@@ -75,6 +75,7 @@ def node_reports(raw, exit_code):
                 row.update(
                     raw_status="failed",
                     status="error",
+                    output_sha256=hashlib.sha256(detail.encode()).hexdigest(),
                     detail="ExecutionEnvironmentError:",
                 )
             rows.append(row)

@@ -1534,6 +1534,9 @@ def verify_web(raw, plan, status):
             == w["project.json"]["source_sha256"],
             "源码快照变化",
         )
+        for task in status.get("native",[]):
+            if task["id"].startswith("native-"):
+                verify_native_signals(task.get("report") or {}, plan["project"],None,w["source-manifest.json"])
     if "automation" in plan or "automation" in status:
         verify_scope(status, plan, b, w["source-manifest.json"])
     proof = {e["evidence_id"]: e for e in r["evidence"]}
@@ -6884,6 +6887,82 @@ def verify_build_transfer(tasks, p, source):
     verify_attested_paths(row["sources"], source)
 
 
+NATIVE_SIGNALS = {
+    "resource": "运行资源不足，需复核执行环境",
+    "missing_dependency": "报告提示缺少文件或依赖",
+    "runner": "测试执行器报告依赖、资源或运行环境异常",
+    "connection": "报告提示连接或域名解析异常",
+    "url_validation": "报告包含外部地址校验失败",
+    "null_offset": "读取空值的数组下标时出错",
+    "response_status": "响应状态与预期不符",
+    "array_not_empty": "期望空数组，实际有内容",
+    "failed_identical": "值或类型与预期不一致",
+    "failed_equal": "比较结果与预期不一致",
+    "failed_null": "期望空值，实际有值",
+    "session_errors": "会话出现未预期的校验错误",
+    "missing_exception": "未出现预期异常",
+    "assertion": "断言与预期不符",
+    "exception": "报告记录了异常，原因待核实",
+    "unclassified": "未取得可归类的失败说明",
+}
+
+
+def verify_native_signals(report,project,source,manifest=None):
+    tests=report.get("tests",[])
+    active="diagnostic_version" in report
+    check(not project.get("native_diagnostics") or report.get("format") not in ("junit","jest")
+          or active, "缺少原生用例诊断版本")
+    if not active:
+        check(not any("diagnostic" in t or "diagnostic_sha256" in t for t in tests),
+              "未声明原生用例诊断版本")
+        return
+    check(type(report["diagnostic_version"]) is int and report["diagnostic_version"]==1
+          and report["format"] in ("junit","jest")
+          and re.fullmatch(r"[a-f0-9]{64}",report["junit_sha256"])
+          and re.fullmatch(r"[a-f0-9]{64}",project["source_sha256"]), "原生诊断输入无效")
+    checked={}
+    for t in tests + report.get("excluded",[]):
+        if t["status"] not in ("failed","error"):
+            check("diagnostic" not in t and "diagnostic_sha256" not in t, "非失败项附带失败诊断")
+            continue
+        data=t.get("diagnostic")
+        check(isinstance(data,dict) and set(data)=={"code","original","location"}
+              and data["code"] in NATIVE_SIGNALS
+              and NATIVE_SIGNALS[data["code"]]==t["detail"]
+              and data["original"] in ("failed","error")
+              and data["original"]==t.get("raw_status",t["status"])
+              and re.fullmatch("[0-9a-f]{64}",t["output_sha256"])
+              and re.fullmatch("[0-9a-f]{64}",t["id"])
+              and digest([project["source_sha256"],report["workdir"],report["junit_sha256"],
+                          t["id"],t["status"],t["output_sha256"],data])==t.get("diagnostic_sha256"),
+              "原生诊断与输入、用例和结果不一致")
+        must_review=data["code"] in ("resource","missing_dependency","connection","runner")
+        check(t["status"]==("error" if must_review else data["original"])
+              and (data["code"]!="runner" or (report.get("node_phases") and data["original"]=="failed")),
+              "原生运行异常被当成业务断言或反之")
+        loc=data["location"]
+        if loc is None: continue
+        check(isinstance(loc,dict) and set(loc)=={"path","line","sha256"}
+              and type(loc["line"]) is int and 1<=loc["line"]<=999999999
+              and re.fullmatch("[0-9a-f]{64}",loc["sha256"]), "原生用例位置无效")
+        name=loc["path"]
+        check(re.fullmatch(r"[\w./-]+\.(?:php|py|[cm]?[jt]sx?|rb|java)",name)
+              and not set(name.split("/")) & {"",".","..","vendor","node_modules","site-packages",".venv"}
+              and (set(name.lower().split("/")[:-1]) & {"test","tests","spec","specs","__tests__"}
+                   or re.search(r"(?i)(?:^|/)test_[^/]+\.py$|(?:Test\.php|(?:\.test|\.spec)\.[jt]sx?)$",name))
+              and (manifest is None or manifest.get(name,{}).get("sha256")==loc["sha256"]),
+              "用例栈位置不在已导入的测试文件内")
+        if source is None: continue
+        if name not in checked:
+            base=Path(source).resolve()
+            file=(base/name).resolve()
+            check(file.is_relative_to(base) and file.is_file(),"用例文件在快照外")
+            raw=file.read_bytes()
+            checked[name]=(sha(raw),len(raw.splitlines()))
+        code,lines=checked[name]
+        check(code==loc["sha256"] and loc["line"]<=lines,"测试文件内容或行号与诊断不符")
+
+
 def verify_native_context(tasks,p,source):
     verify_build_transfer(tasks, p, source)
     project=p.get("project") or {}
@@ -6894,6 +6973,7 @@ def verify_native_context(tasks,p,source):
             continue
         key=task["id"][7:]
         report=task.get("report") or {}
+        verify_native_signals(report,project,source)
         if "tool_diagnostic" in task:
             verify_supplemental(task,project,key,source)
         root_service = (key in project.get("go_modules", {})
