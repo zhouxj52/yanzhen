@@ -53,6 +53,50 @@ def declares(root, rel):
     return rel == "." or match(rel, patterns(obj))
 
 
+def member_overrides(member, config, table):
+    # npm applies overrides only from the installation root. Keep the member's
+    # bytes intact and allow inert declarations only for named, direct deps.
+    declarations = config.get("overrides", {})
+    return isinstance(declarations, dict) and all(
+        member
+        and re.fullmatch(NAME, name)
+        and any(name in config.get(group, {}) for group in GROUPS)
+        and any(
+            key in table and not table[key].get("link")
+            for key in (f"{member}/node_modules/{name}", f"node_modules/{name}")
+        )
+        and isinstance(version, str)
+        and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+        for name, version in declarations.items()
+    )
+
+
+def binding(files):
+    """Identify installs that rely on npm's root-only override and name rules."""
+    if "package-lock.json" not in files:
+        return []
+    members = sorted(k for k in files if k.endswith("/package.json"))
+    if not members:
+        return []
+    table = json.loads(files["package-lock.json"])["packages"]
+    result = []
+    for path in members:
+        member = str(Path(path).parent)
+        package = json.loads(files[path])
+        count = len(package.get("overrides", {}))
+        inferred = "name" not in table[member]
+        if count or inferred:
+            result.append(
+                dict(
+                    path=member,
+                    name=package["name"],
+                    inferred_name=inferred,
+                    inactive_member_overrides=count,
+                )
+            )
+    return result
+
+
 def material(root, pkg_blob, lock_blob):
     spec = json.loads(pkg_blob, object_pairs_hook=unique)
     lock = json.loads(lock_blob, object_pairs_hook=unique)
@@ -120,12 +164,17 @@ def material(root, pkg_blob, lock_blob):
             isinstance(row, dict)
             and not (set(row) & {"resolved", "integrity", "link"})
             and not config.get("pnpm")
-            and not config.get("overrides")
+            and member_overrides(member, config, table)
             and not (member and config.get("workspaces")),
             "成员有未绑定的安装配置",
         )
         for field in ("name", "version", *GROUPS, "peerDependencies"):
-            require(config.get(field) == row.get(field), "npm 工作区声明已变化")
+            # npm omits a member name equal to its folder name. The root link
+            # below must still prove both the exact package name and the target.
+            if member and field == "name" and "name" not in row:
+                require(config.get(field) == Path(member).name, "npm 成员包名未绑定")
+            else:
+                require(config.get(field) == row.get(field), "npm 工作区声明已变化")
         for field in (*GROUPS, "peerDependencies"):
             for name, version in config.get(field, {}).items():
                 require(

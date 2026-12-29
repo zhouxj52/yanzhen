@@ -336,7 +336,15 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
             dict(stack=kind, source="git-npm-options", oid=npm["oid"], flags=flags)
         )
     addons = []
+    bindings = []
     if kind == "js" and "package-lock.json" in files:
+        from . import npm_workspace
+
+        bindings = npm_workspace.binding(files)
+        if bindings:
+            from . import npm_time
+
+            key += b"npm-verified-root-v1\0" + npm_time.VERIFIER.read_bytes()
         for folder, info in json.loads(files["package-lock.json"])["packages"].items():
             if (
                 info.get("hasInstallScript")
@@ -518,6 +526,8 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
         origin = "built"
     else:
         origin = "cached"
+    if bindings:
+        npm_time.attest(image, files, call, record, origin, members=bindings)
     record.append(
         dict(
             stack=kind,

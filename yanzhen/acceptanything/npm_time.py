@@ -101,12 +101,21 @@ def verify(image, files, run):
         timeout=100,
     )
     row = json.loads(raw)
+    members = {
+        k: digest(v) for k, v in files.items() if k.endswith("/package.json")
+    }
+    if members:
+        require(
+            isinstance(row, dict) and row.get("member_sha256") == members,
+            "npm 实装成员清单已变化",
+        )
     pkgs = json.loads(files["package-lock.json"])["packages"]
     n = sum(1 for k, v in pkgs.items() if k and v.get("optional") is not True)
     require(
         isinstance(row, dict)
         and set(row)
         == {
+            *({"member_sha256"} if members else set()),
             "package_sha256",
             "lock_sha256",
             "tree_sha256",
@@ -127,6 +136,27 @@ def verify(image, files, run):
         "npm 实装清单与快照不符",
     )
     return row
+
+
+def attest(image, files, run, record, origin, **details):
+    """Recheck built and cached root installs before admitting any runner."""
+    try:
+        row = verify(image, files, run)
+    except (ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired):
+        reason = "npm 实装清单未能逐项匹配锁文件"
+        record.append(dict(stack="js", source="blocked", image=image, reason=reason))
+        raise ValueError(reason) from None
+    record.append(
+        dict(
+            stack="js",
+            source="npm-verified-root",
+            image=image,
+            origin=origin,
+            ci_scripts="disabled",
+            **details,
+            **row,
+        )
+    )
 
 
 def restore(*, record, when, files, key, provenance, run, lookup, build=None, directory_hint=None):
