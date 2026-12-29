@@ -10,12 +10,12 @@ import tempfile
 from typing import Literal
 
 import httpx
-from pydantic import Field
+from pydantic import Field, create_model
 
-from ..verifyagent.response_json import response_json
 from .. import store
 from ..verifyagent.collection_scope import pagination
 from ..verifyagent.planning import ModelClient
+from ..verifyagent.response_json import response_json
 from ..verifyagent.schema import Strict, digest, now
 from ..verifyagent.security import TargetPolicy
 from . import collaboration_contract as grammar
@@ -31,6 +31,19 @@ class CollaborationDecision(Strict):
     purpose: str = Field(min_length=2, max_length=240)
     expected: str = Field(min_length=2, max_length=240)
     counterexample: str = Field(min_length=2, max_length=240)
+
+
+def decision_schema(size):
+    """Bind the schema to this turn, retaining the planner's model-name dispatch."""
+    require(positive(size), "缺少可用的协作选项")
+    return create_model(
+        "CollaborationDecision",
+        __base__=CollaborationDecision,
+        choice=(
+            int,
+            Field(ge=0, le=size, strict=True, description="本轮 choices[].option 编号，0 表示停止"),
+        ),
+    )
 
 
 def positive(n):
@@ -247,11 +260,20 @@ async def decide(job, model, task, turn, prompt, save):
     model.max_calls += 1
     save()
     try:
-        answer = (
-            await model.complete(task, prompt, CollaborationDecision)
-        ).model_dump()
+        size = len(prompt["choices"])
         require(
-            answer["choice"] <= len(prompt["choices"])
+            all(
+                type(item.get("option")) is int and item["option"] == index
+                for index, item in enumerate(prompt["choices"], start=1)
+            ),
+            "本轮协作选项编号不连续",
+        )
+        schema = decision_schema(size)
+        answer = (await model.complete(task, prompt, schema)).model_dump()
+        require(
+            digest(prompt) == turn["input_digest"]
+            and type(answer["choice"]) is int
+            and 0 <= answer["choice"] <= size
             and all(
                 safe(answer[k]) and re.search("[一-龥]", answer[k])
                 for k in ("purpose", "expected", "counterexample")
@@ -266,7 +288,7 @@ async def decide(job, model, task, turn, prompt, save):
             "模型未给出可审计的协作选择 " + type(exc).__name__,
             kind="planning",
         )
-        return 0
+        return None  # Distinct from an explicit, auditable stop (choice=0).
     turn["decision"] = answer
     turn["state"] = "executing" if answer["choice"] else "stopped"
     return answer["choice"]
@@ -320,9 +342,9 @@ async def navigate(job, ledger, model, save):
             grammar.share_continuation(turn, links),
             save,
         )
-        if not n:
-            if "error" in second:
-                return
+        if n is None:
+            return
+        if n == 0:
             continue
         linked = links[n - 1]
         second.update(selected=linked, events=[])
@@ -350,6 +372,7 @@ async def run(job, save):
     )
     ledger = s["share_report"] = {
         "parent": s["digest"],
+        "choice_protocol": grammar.SHARE_CHOICE_PROTOCOL,
         "turns": [],
         "unbound": [],
         "receipts": [],

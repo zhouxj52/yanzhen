@@ -14615,8 +14615,32 @@ def share_origin(state, opt):
     }
 
 
-def share_offer(pending, turns):
-    return {
+# This versions the model input, not the approved authorization or write contract.
+SHARE_CHOICE_PROTOCOL = 2
+
+
+def share_prompt(prompt, version):
+    if type(version) is not int or version not in (1, SHARE_CHOICE_PROTOCOL):
+        raise ValueError("不支持的协作选项协议")
+    if version == 1:
+        return prompt  # Exact historical input, including the unnumbered list.
+    if not prompt["choices"]:
+        raise ValueError("缺少本轮协作候选")
+    choices = [
+        {"option": index, **item}
+        for index, item in enumerate(prompt["choices"], start=1)
+    ]
+    stop = "停止本轮关联复核" if "decision" in prompt else "停止后续协作"
+    available = "唯一可选编号为 1" if len(choices) == 1 else f"可选编号从 1 到 {len(choices)}"
+    rule = (
+        f"choice 填 0 表示{stop}。执行时只填本轮 choices 中的 option 整数，{available}。"
+        "候选每轮重新编号。不要用 case 中的数字、资源编号、路径、权限值或上一轮的选项编号。"
+    )
+    return {**prompt, "instruction": rule + prompt["instruction"], "choices": choices}
+
+
+def share_offer(pending, turns, *, version=SHARE_CHOICE_PROTOCOL):
+    prompt = {
         "instruction": SHARE_TEXT,
         "choices": [
             {
@@ -14648,6 +14672,7 @@ def share_offer(pending, turns):
             for t in turns
         ],
     }
+    return share_prompt(prompt, version)
 
 
 def share_followups(s, base):
@@ -14683,8 +14708,8 @@ def share_followups(s, base):
     return links
 
 
-def share_continuation(turn, links):
-    return {
+def share_continuation(turn, links, *, version=SHARE_CHOICE_PROTOCOL):
+    prompt = {
         "instruction": SHARE_NEXT,
         "decision": turn["decision"],
         "observed": [
@@ -14700,6 +14725,10 @@ def share_continuation(turn, links):
             for l in links
         ],
     }
+    if version == SHARE_CHOICE_PROTOCOL:
+        # The parent choice has no meaning in this independently numbered list.
+        prompt["decision"] = {k: v for k, v in turn["decision"].items() if k != "choice"}
+    return share_prompt(prompt, version)
 
 
 def share_order(first, child=False):
@@ -14947,6 +14976,9 @@ def verify_share(s,p):
         return
     check(j["parent"]==s["digest"]==digest(p) and j["basis"]=="observation" and
           digest({k:v for k,v in j.items() if k!="digest"})==j["digest"],"协作记录有更改")
+    # Older reports had no choice_protocol marker. Never try a second prompt after a digest mismatch.
+    version=j.get("choice_protocol",1)
+    check(type(version) is int and version in (1,SHARE_CHOICE_PROTOCOL),"不支持的协作选项协议")
     pending=[]
     missing=[]
     seen=set()
@@ -14996,6 +15028,9 @@ def verify_share(s,p):
             return 0
         answer=row["decision"]
         model_choice(calls,records,task,index,answer)
+        # Python considers True == 1 and 1.0 == 1. Neither is an integer choice receipt.
+        check(any(r["metadata"]==leaf and digest(r.get("unvalidated_model_candidate"))==digest(answer)
+                  for r in records),"协作选择与模型原始类型不符")
         n=answer["choice"]
         check(type(n)is int and 0<=n<=len(prompt["choices"]) and answer["first"] in ("owner","reader")
               and set(answer)=={"choice","first","purpose","expected","counterexample"}
@@ -15007,7 +15042,7 @@ def verify_share(s,p):
     stopped=False
     for turn in j["turns"]:
         check(not stopped and pending,"重复派发协作请求")
-        n=decision(turn,"share_record",share_offer(pending,history))
+        n=decision(turn,"share_record",share_offer(pending,history,version=version))
         if not n:
             stopped=True
             continue
@@ -15019,7 +15054,7 @@ def verify_share(s,p):
         if links:
             more=turn["followup"]
             check("followup" not in more and "origin" not in more,"重复交接")
-            k=decision(more,"shared_followup",share_continuation(turn,links),True)
+            k=decision(more,"shared_followup",share_continuation(turn,links,version=version),True)
             if k:
                 linked=links[k-1]
                 check(digest(more["selected"])==digest(linked),"关联记录和回执不匹配")

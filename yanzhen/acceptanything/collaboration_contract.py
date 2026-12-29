@@ -389,8 +389,32 @@ def share_origin(state, opt):
     }
 
 
-def share_offer(pending, turns):
-    return {
+# This versions the model input, not the approved authorization or write contract.
+SHARE_CHOICE_PROTOCOL = 2
+
+
+def share_prompt(prompt, version):
+    if type(version) is not int or version not in (1, SHARE_CHOICE_PROTOCOL):
+        raise ValueError("不支持的协作选项协议")
+    if version == 1:
+        return prompt  # Exact historical input, including the unnumbered list.
+    if not prompt["choices"]:
+        raise ValueError("缺少本轮协作候选")
+    choices = [
+        {"option": index, **item}
+        for index, item in enumerate(prompt["choices"], start=1)
+    ]
+    stop = "停止本轮关联复核" if "decision" in prompt else "停止后续协作"
+    available = "唯一可选编号为 1" if len(choices) == 1 else f"可选编号从 1 到 {len(choices)}"
+    rule = (
+        f"choice 填 0 表示{stop}。执行时只填本轮 choices 中的 option 整数，{available}。"
+        "候选每轮重新编号。不要用 case 中的数字、资源编号、路径、权限值或上一轮的选项编号。"
+    )
+    return {**prompt, "instruction": rule + prompt["instruction"], "choices": choices}
+
+
+def share_offer(pending, turns, *, version=SHARE_CHOICE_PROTOCOL):
+    prompt = {
         "instruction": SHARE_TEXT,
         "choices": [
             {
@@ -422,6 +446,7 @@ def share_offer(pending, turns):
             for t in turns
         ],
     }
+    return share_prompt(prompt, version)
 
 
 def share_followups(s, base):
@@ -457,8 +482,8 @@ def share_followups(s, base):
     return links
 
 
-def share_continuation(turn, links):
-    return {
+def share_continuation(turn, links, *, version=SHARE_CHOICE_PROTOCOL):
+    prompt = {
         "instruction": SHARE_NEXT,
         "decision": turn["decision"],
         "observed": [
@@ -474,6 +499,10 @@ def share_continuation(turn, links):
             for l in links
         ],
     }
+    if version == SHARE_CHOICE_PROTOCOL:
+        # The parent choice has no meaning in this independently numbered list.
+        prompt["decision"] = {k: v for k, v in turn["decision"].items() if k != "choice"}
+    return share_prompt(prompt, version)
 
 
 def share_order(first, child=False):
