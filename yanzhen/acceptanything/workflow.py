@@ -1426,7 +1426,9 @@ class Job:
             except Exception as exc:
                 self.gap("collaboration", type(exc).__name__, kind="execution")
             finally:
-                self.peer_session = None
+                if (not (self.state.get("plan",{}).get("pilot") or {}).get("peer_read_version")
+                        or asyncio.current_task().cancelling()):
+                    self.peer_session = None
             # Keep exploratory writes out of frozen checks and their original readbacks.
             if (
                 self.auto
@@ -1443,6 +1445,8 @@ class Job:
                         type(exc).__name__ + " " + failure_frame(exc),
                         kind="planning",
                     )
+                finally:
+                    self.peer_session = None
 
     async def frozen_business(self):
         if self.auto:

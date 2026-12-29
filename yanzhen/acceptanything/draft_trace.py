@@ -3,6 +3,7 @@
 from collections import Counter
 
 from ..verifyagent.schema import digest
+from .account_observation import account_witness
 from .business_plan import batch_diagnoses
 from .row_readback import list_confirmed
 
@@ -157,6 +158,7 @@ def draft_evidence(s, p):
             "enter",
             "read_api",
             "compare_pages",
+            "compare_accounts",
             "compare_json",
             "compare_content",
         ):
@@ -166,6 +168,7 @@ def draft_evidence(s, p):
             (step.get("record_read") or {}).get("state") == "observed"
             or (step.get("object_receipt") or {}).get("same") is True
             or list_confirmed(step)
+            or account_witness(step)
             or (step.get("table_probe") or {}).get("state") == "returned"
             or (
                 sample.get("state") == "same"

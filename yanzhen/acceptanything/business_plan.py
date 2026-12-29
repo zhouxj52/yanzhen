@@ -81,6 +81,7 @@ ATTEMPT_KINDS = {
     "read_api",
     "compare_pages",
     "compare_json",
+    "compare_accounts",
     "compare_content",
 }
 HOLD_REASONS = {

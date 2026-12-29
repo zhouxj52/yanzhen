@@ -3477,6 +3477,7 @@ def scoped_context(s,p):
     facts.extend(share_facts(s.get("share_report"),digest(p)))
     facts.extend(query_facts(s.get("query_result"),digest(p)))
     facts.extend(rc_facts(s.get("response_review"),digest(p)))
+    facts.extend(account_sources(s,p))
     if sample:=s.get("preference_result"):
         row=p["automation"]["browser_preference"]
         opt=row["options"][row["selection"]["choice"]-1]
@@ -3577,7 +3578,7 @@ def review_seen_pages(prior):
         item["visits"]+=1
         item["forms"]=(before.get("scene") or {}).get("forms",0)
         item["offered"]=sorted({c["kind"] for c in step["choices"]}.intersection(
-            {"create","enter","fill","search","create_api","read_api","revisit",*SAMPLE_ACTIONS}))
+            {"create","enter","fill","search","create_api","read_api","compare_accounts","revisit","compare_pages","compare_json"}))
         after=step.get("after") or {}
         dest=after.get("path")
         if (step["status"]=="executed" and step["action"]["kind"]=="open" and actor==after.get("actor")
@@ -4475,6 +4476,7 @@ ATTEMPT_KINDS = {
     "read_api",
     "compare_pages",
     "compare_json",
+    "compare_accounts",
     "compare_content",
 }
 HOLD_REASONS = {
@@ -4842,6 +4844,10 @@ def verify_pilot_inputs(policy, discovery, j):
               and policy.get("location_version")==policy.get("pathway_version")==policy.get("record_version")==policy.get("submission_version")==1
               and (not j.get("instructions") or ROW_GUIDE in j["instructions"]),
               "列表复查缺少授权")
+    if "peer_read_version" in policy:
+        check(type(policy["peer_read_version"])is int and policy["peer_read_version"]==policy.get("observation_version")==policy.get("pathway_version")==1
+              and "member" in policy["actors"] and discovery.get("collections",{}).get("candidates")
+              and (not j.get("instructions") or ACCOUNT_GUIDE in j["instructions"]),"成员只读对照未授权")
     if "row_fields_version" in policy:
         check(type(policy["row_fields_version"]) is int and policy["row_fields_version"]==1
               and policy.get("composer_version")==policy.get("row_version")==1
@@ -4952,7 +4958,7 @@ def verify_pilot_inputs(policy, discovery, j):
                 if r["status"] == "executed":
                     check(b["goals"][n - 1] == r["goal"], "业务尝试目标不匹配")
                 if r["status"] == "executed" and r["action"]["kind"] in (
-                        "create", "create_api", "search", "enter", "read_api", *SAMPLE_ACTIONS):
+                        "create", "create_api", "search", "enter", "read_api", "compare_accounts", *SAMPLE_ACTIONS):
                     attempted[str(n)] = attempted.get(str(n), 0) + 1
                 parked.update(review_deferred(r,available,discovery,agenda))
                 if r["status"] == "stop":
@@ -5968,6 +5974,254 @@ def review_sample_menu(automation, policy):
     return {row["route"]: row for row in actual}
 
 
+# BEGIN ACCOUNT READBACK
+ACCOUNT_GUIDE = (
+    "identity_sample 是先前用例对两名临时普通成员做的同集合对照，并非当前目标的结果。"
+    "member 新建对象后，若出现 compare_accounts，可选它让创建者和另一独立注册成员以新连接各复查两次。"
+    "以原写入目标核对，不必切换到匿名用户，不向对照账号写入。peer 只可在此读取，不是可切换身份。"
+    "owner_only 仅表示此对象两次都未出现在对方收到的列表中，shared 表示双方两次都见到同一编号。"
+    "如无独立业务约定，以上结果都不能证明权限或宣称验收通过。"
+)
+
+
+def account_sources(s, p):
+    journal = s.get("peer_result") or {}
+    auto = p.get("automation", {})
+    d = auto.get("discovery", {})
+    permit = auto.get("peer_comparison") or {}
+    if (
+        p.get("pilot", {}).get("peer_read_version") != 1
+        or not permit.get("cases")
+        or p.get("target", {}).get("namespace_header")
+        or auto.get("environment", {}).get("environment") != "isolated"
+        or journal.get("parent") != digest(p)
+        or journal.get("state") != "recorded"
+        or journal.get("onboarding", {}).get("state") != "verified"
+    ):
+        return []
+    cases = {
+        c["id"]: c for c in d.get("cases", []) if c.get("kind") == "collection-flow"
+    }
+    result = []
+    for item in journal["samples"]:
+        case = cases.get(item["case"])
+        if (
+            not case
+            or case["id"] not in permit["cases"]
+            or not case.get("assumption")
+            or item.get("state")
+            not in {"not_in_peer_responses", "also_in_peer_responses"}
+            or not item.get("identity")
+            or item.get("method") != "GET"
+            or item.get("digest")
+            != digest({k: v for k, v in item.items() if k != "digest"})
+        ):
+            continue
+        idx = case["resource"]
+        actions = p["scenarios"][case["id"]]["actions"]
+        contract = next(x for x in p["contracts"] if x["id"] == case["id"])
+        opt = d["collections"]["candidates"][idx - 1]
+        field = contract["probes"][-1]["row_count"]["field"]
+        if (
+            field not in opt["options"]
+            or not re.fullmatch(r"/api/[\w/-]+", opt["path"])
+            or "//" in opt["path"]
+            or len(actions) != 4
+            or [a["method"] for a in actions]
+            != ["GET", opt.get("write", "POST"), "GET", "GET"]
+            or any(a["actor"] != "member" for a in actions)
+            or not any(
+                x["actor"] == "member"
+                and x["resource"] == idx
+                and x.get("observed_collection")
+                for x in d["collections"].get("probes", [])
+            )
+        ):
+            continue
+        result.append(
+            {
+                "kind": "identity_sample",
+                "case": case["id"],
+                "resource": idx,
+                "field": field,
+                "path": opt["path"],
+                "writer": "member",
+                "witness": "peer",
+                "result": item["state"],
+                "scope": "returned_lists",
+                "follow_up": "compare_accounts",
+            }
+        )
+    return result
+
+
+def account_options(sources, actor, steps):
+    if actor != "member":
+        return []
+    attempted = {
+        x["action"]["created"]
+        for x in steps
+        if (x.get("action") or {}).get("kind") == "compare_accounts"
+        and x.get("authorization")
+    }
+    offered = []
+    for w in steps:
+        a = w.get("action") or {}
+        if (
+            w.get("actor") != "member"
+            or a.get("kind") != "create_api"
+            or w.get("status") != "executed"
+            or w.get("call") in attempted
+            or not re.fullmatch("[0-9a-f]{64}", w.get("created_identity", ""))
+            or not w.get("refs")
+            or not w.get("goal")
+        ):
+            continue
+        fits = [
+            q
+            for q in sources
+            if all(a.get(k) == q[k] for k in ("path", "field", "resource"))
+        ]
+        if len(fits) == 1:
+            offered.append(
+                {
+                    "kind": "compare_accounts",
+                    "case": fits[0]["case"],
+                    "created": w["call"],
+                    "ref": a["slot"],
+                    "field": a["field"],
+                    "path": a["path"],
+                    "resource": a["resource"],
+                }
+            )
+    return offered
+
+
+def account_result(events, identity):
+    if len(events) != 4:
+        return "incomplete"
+    if any(
+        e.get("error") or e.get("status") != 200 or not e.get("sample") for e in events
+    ):
+        return "incomplete"
+    matrix = [e["sample"] for e in events]
+    if any(t["controls"] for t in matrix):
+        return "control_mismatch"
+
+    def same(x):
+        return x["hits"] == 1 and x["identities"] == [identity]
+
+    if not (same(matrix[0]) and same(matrix[3])):
+        return "owner_mismatch"
+    if all(x["hits"] == 0 for x in matrix[1:3]):
+        return "owner_only"
+    return "shared" if all(map(same, matrix[1:3])) else "peer_mismatch"
+
+
+def account_summary(trial):
+    return {
+        "state": trial["state"],
+        "ref": trial["slot"],
+        "reads": [
+            {
+                "actor": e["actor"],
+                "status": e.get("status"),
+                "hits": (e.get("sample") or {}).get("hits"),
+            }
+            for e in trial["events"]
+        ],
+    }
+
+
+def account_witness(row):
+    trial = row.get("account_trial") or {}
+    return not (
+        row.get("status") != "executed"
+        or (row.get("action") or {}).get("kind") != "compare_accounts"
+        or trial.get("state") not in ("owner_only", "shared")
+        or not trial.get("identity")
+        or trial.get("chain") != digest(trial.get("events"))
+        or [e.get("actor") for e in trial.get("events", [])]
+        != ["member", "peer", "peer", "member"]
+        or trial["state"] != account_result(trial["events"], trial["identity"])
+        or (row.get("after") or {}).get("account") != account_summary(trial)
+    )
+
+
+# END ACCOUNT READBACK
+
+
+def review_account_read(s,p,sources,step,prior):
+    from datetime import datetime
+    action=step.get("action") or {}
+    enabled=(p.get("pilot") or {}).get("peer_read_version")==1
+    if "created_identity" in step:
+        check(enabled and action.get("kind")=="create_api" and step["actor"]=="member"
+              and re.fullmatch(r"[0-9a-f]{64}",step["created_identity"]) and step.get("payload_digest"),
+              "未授权或未创建的记录标识")
+    menu=account_options(sources,step["actor"],prior) if enabled and sources else []
+    offers=[x for x in step["choices"] if x.get("kind")=="compare_accounts"]
+    check(len({digest(x) for x in offers})==len(offers)
+          and all(any(digest(x)==digest(y) for y in menu)for x in offers),
+          "双人读回入口没有可复查的新建对象")
+    if action.get("kind")!="compare_accounts":
+        check("account_trial" not in step and "account" not in (step.get("after")or{}),
+              "普通入口不能宣称双人复查")
+        return
+    check(action in offers and "account_summary" not in step,"双人复查动作不在实际菜单")
+    if not step.get("account_trial") and step["status"]!="executed":
+        check(not step.get("after"),"未执行却给出读回结果")
+        return
+    rec=step["account_trial"]
+    original=prior[action["created"]-1]
+    case=next(x for x in p["automation"]["discovery"]["cases"]if x["id"]==action["case"])
+    proof=next(x for x in s["peer_result"]["samples"]if x["case"]==action["case"])
+    item=p["automation"]["discovery"]["collections"]["candidates"][case["resource"]-1]
+    bound=scoped_get(case,item["path"],original["marker"])
+    control=rec["control"]
+    check(step.get("authorization") and step["goal"]==original["goal"] and rec["case"]==case["id"]
+          and rec["binding"]==proof["binding"] and rec["identity"]==original["created_identity"]
+          and rec["slot"]==action["ref"] and re.fullmatch("qa-[0-9a-f]{16}",control)
+          and control not in {e.get("marker")for e in prior}
+          and control not in {(e.get("account_trial")or{}).get("control")for e in prior}
+          and original["marker"] not in {p["scenarios"][case["id"]]["actions"][1]["json_body"][action["field"]],
+          next(c for c in p["contracts"] if c["id"]==case["id"])["probes"][-1]["row_count"]["marker"]},
+          "双人读回与写入或对照不符")
+    events=rec["events"]
+    expected=[("first","member"),("first","peer"),("again","peer"),("again","member")]
+    check([(e["phase"],e["actor"])for e in events]==expected[:len(events)],"双人复查身份顺序不符")
+    previous=datetime.fromisoformat(step["started"])
+    for e in events:
+        stamp=datetime.fromisoformat(e["time"])
+        check(stamp>=previous and e["transport"]=="fresh" and e["method"]=="GET" and e["path"]==bound,
+              "新会话或目标与授权不符")
+        previous=stamp
+        if "error" in e:
+            check(e["error"] and "sample" not in e,"读取异常不能产生观察")
+            continue
+        v=e["sample"]
+        check(e["status"]==200 and re.fullmatch("[a-f0-9]{64}",e["body_sha256"])
+              and all(type(v[k])is int and v[k]>=0 for k in ("length","hits","controls"))
+              and v["hits"]+v["controls"]<=v["length"] and len(v["identities"])==v["hits"]
+              and all(y is None or re.fullmatch("[a-f0-9]{64}",y) for y in v["identities"])
+              and item["pointer"]=="/body"+"".join("/"+k for k in v["coverage"]["shape"]),
+              "双人复查样本结构不一致")
+        check_collection(dict(scope=v["coverage"],count=v["length"]))
+        pg=v["pagination"]
+        check(not pg or (set(pg)=={"x-pagination-total-pages","x-pagination-result-count"}
+              and pg["x-pagination-total-pages"] in ({"1"} if v["length"] else {"0","1"})
+              and pg["x-pagination-result-count"]==str(v["length"]) and v["length"] in v["coverage"]["http_totals"]),
+              "双人复查缺少分页对照")
+    if step["status"]!="executed":
+        check(not step.get("after") and rec["state"]=="reading" and "chain" not in rec,
+              "中断步骤不能声称取得结果")
+        return
+    check(len(events)==4 and rec["state"]==account_result(events,rec["identity"])
+          and rec["chain"]==digest(events)
+          and digest(step["after"])==digest(dict(actor="member",path=item["path"],channel="api",counts={},account=account_summary(rec))),
+          "成员和同级账号复核结论不符")
+
+
 def verify_pilot(s, p):
     verify_business_plan(s,p)
     policy = p.get("pilot")
@@ -6082,7 +6336,7 @@ def verify_pilot(s, p):
             }
             if "business_attempts" in batch or "without_business" in batch:
                 actions = [r["goal"] for r in used if r["action"]["kind"] in {
-                    "create", "create_api", "search", "enter", "read_api", *SAMPLE_ACTIONS
+                    "create", "create_api", "search", "enter", "read_api", "compare_accounts", *SAMPLE_ACTIONS
                 }]
                 check(
                     batch["business_attempts"] == len(actions)
@@ -6106,6 +6360,7 @@ def verify_pilot(s, p):
     routes = d.get("inventory", {}).get("routes", [])
     cursors = {}
     last_group = None
+    account_menu = account_sources(s,p)
     dispatched_reads = set()
     if "object_reads" in policy:
         check(type(policy["object_reads"]) is int and policy["object_reads"] == 1
@@ -6125,6 +6380,7 @@ def verify_pilot(s, p):
             "探索步骤无效",
         )
         verify_notice(policy,r,j["parent"])
+        review_account_read(s,p,account_menu,r,j["steps"][:n-1])
         review_object_options(s, p, r, dispatched_reads)
         review_related_records(policy, r, j["steps"][:n-1])
         review_form_options(policy,r,{k:j["steps"][w[0]-1]["marker"] for k,w in writes.items()})
@@ -6222,6 +6478,7 @@ def verify_pilot(s, p):
                 "create",
                 "create_api",
                 "read_api",
+                "compare_accounts",
                 "revisit",
                 *SAMPLE_ACTIONS,
             )
@@ -14996,6 +15253,7 @@ def draft_evidence(s, p):
             "enter",
             "read_api",
             "compare_pages",
+            "compare_accounts",
             "compare_json",
             "compare_content",
         ):
@@ -15005,6 +15263,7 @@ def draft_evidence(s, p):
             (step.get("record_read") or {}).get("state") == "observed"
             or (step.get("object_receipt") or {}).get("same") is True
             or list_confirmed(step)
+            or account_witness(step)
             or (step.get("table_probe") or {}).get("state") == "returned"
             or (
                 sample.get("state") == "same"

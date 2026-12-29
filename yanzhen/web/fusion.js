@@ -1108,14 +1108,14 @@ const pilotActions = {
   compare_pages: "比对列表与详情", compare_json: "复读接口样本", compare_content: "复查页面正文",
   revisit: "复查已创建对象", catalog: "入口目录", fill: "填写", enter: "确认输入",
   open: "打开", reload: "刷新", home: "回到首页", reveal: "展开", switch: "切换身份",
-  create: "创建", create_api: "接口创建", read_api: "接口读取", search: "检索",
+  create: "创建", create_api: "接口创建", read_api: "接口读取", compare_accounts: "双账号复查", search: "检索",
 };
 const actorLabels = {
   fixture_member: "临时样本成员", seed_admin: "初始管理员", reader: "读取成员", control: "对照成员", member: "普通成员",
   anonymous: "匿名", creator: "创建者", participant: "参与者", admin:"管理员",
 };
 const actorLabel = name => Object.hasOwn(actorLabels, name) ? actorLabels[name] : name;
-const pilotAttempts = new Set(["create", "create_api", "search", "enter", "read_api", "compare_pages", "compare_json", "compare_content"]);
+const pilotAttempts = new Set(["create", "create_api", "search", "enter", "read_api", "compare_accounts", "compare_pages", "compare_json", "compare_content"]);
 function formNote(row) {
   const counts = (view, field) => (view?.form_signals || []).reduce((n, f) => n + f[field], 0);
   const parts = [], view = row.after;
@@ -1301,6 +1301,11 @@ function draftTraces(s) {
       notes.push(v.path+" 已显示，"+(v.denied||[]).length+" 次后台请求受限。仅作入口线索。");
     }
     if (formNote(r)) notes.push(formNote(r));
+    if (done && r.after?.account) {
+      const check=r.after.account;
+      const label={owner_only:"仅在创建者的两次响应中出现",shared:"两名成员各两次核对到同一编号",control_mismatch:"对照也有命中",owner_mismatch:"创建者读回不一致",peer_mismatch:"同级账号读回不一致",incomplete:"读取证据不足"};
+      notes.push(check.ref+" · "+(label[check.state]||"待复核")+" · 仅限本次样本");
+    }
     if (done && r.after?.list_read) notes.push("另一身份复查 · "+(r.after.list_read.outcome==="seen"?"行内唯一匹配":"未确认记录"));
     if (done && r.list_probe) notes.push("列表复查 "+r.list_probe.reads.filter(o=>o.outcome==="seen").length+" / 2 次匹配");
     if (done) {

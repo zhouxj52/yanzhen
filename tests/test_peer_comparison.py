@@ -208,7 +208,7 @@ class Designer:
         return schema(comparisons=[CHOICE])
 
 
-async def scenario(server):
+async def scenario(server, hook=None):
     origin = "http://127.0.0.1:" + str(server.server_port)
     MANAGED_ORIGINS.add(origin)
     try:
@@ -325,6 +325,8 @@ async def scenario(server):
             and row["consistent_with_hypothesis"] is True
         )
         assert all(k not in json.dumps(state["peer_result"]) for k in server.accounts)
+        if hook is not None:
+            return await hook(job)
         return state
     finally:
         MANAGED_ORIGINS.discard(origin)

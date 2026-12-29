@@ -207,6 +207,7 @@ def seen_pages(steps):
                     "search",
                     "create_api",
                     "read_api",
+                    "compare_accounts",
                     "revisit",
                     "compare_pages",
                     "compare_json",

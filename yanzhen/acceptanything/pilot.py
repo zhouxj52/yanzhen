@@ -23,17 +23,17 @@ from ..verifyagent.planning import ModelClient
 from ..verifyagent.pointers import count_rows
 from ..verifyagent.schema import Probe, Run, Strict, digest, now
 from ..verifyagent.security import PolicyError, TargetPolicy
-from . import agenda, catalog_read, default_form, form_feedback, form_profile, planning_context, row_readback, structured_forms, visible_sample
+from . import account_observation, agenda, catalog_read, default_form, form_feedback, form_profile, planning_context, row_readback, structured_forms, visible_sample
 from .entrances import Directory
 from .exploration import path_ok, safe
 from .formats import require
 from .forms import sample
 from .interactive import DENY, candidates, record_selector
 
-INDEPENDENT = {"revisit", "create_api", "read_api", "switch"}
+INDEPENDENT = {"compare_accounts", "revisit", "create_api", "read_api", "switch"}
 # These are attempts to interact, not evidence of fulfillment. In particular
 # Enter may be ignored by a client, and a valid API read may return no records.
-BUSINESS_ACTIONS = {"create", "create_api", "search", "enter", "read_api", *catalog_read.KINDS}
+BUSINESS_ACTIONS = {"create", "create_api", "search", "enter", "read_api", "compare_accounts", *catalog_read.KINDS}
 WRITES = {"create", "create_api"}
 
 
@@ -136,6 +136,8 @@ def mandate(discovery, target, *, detailed=False, pathways=False):
         **({"structured_version": 1, "submission_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"agenda_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"composer_version": 1, "row_version": 1, "row_fields_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
+        **({"peer_read_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints")
+           and discovery.get("collections",{}).get("candidates") and "member" in target.identities and not target.namespace_header else {}),
         **({"visible_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
         **({"pathway_version": 1,"form_profile_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"turn_window_s": 900} if detailed and discovery.get("blueprints") else {}),
@@ -545,7 +547,11 @@ class Explorer:
         require("row_fields_version" not in policy or (type(policy["row_fields_version"]) is int
                 and policy["row_fields_version"]==policy.get("composer_version")==policy.get("row_version")==1),
                 "行内字段核对缺少授权")
-        for version in ("row_fields_version","row_version","composer_version","visible_version","form_profile_version","submission_version","location_version","sample_version","structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
+        self.accounts=None
+        require("peer_read_version" not in policy or (type(policy["peer_read_version"]) is int
+                and policy["peer_read_version"]==policy.get("observation_version")==policy.get("pathway_version")==1),
+                "双会话观察缺少授权")
+        for version in ("peer_read_version","row_fields_version","row_version","composer_version","visible_version","form_profile_version","submission_version","location_version","sample_version","structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
             if version not in policy:
                 current.pop(version, None)
         if "record_version" not in policy:
@@ -832,6 +838,8 @@ class Explorer:
     def options(self, opts):
         if self.reader is not None and self.tool.network_budget > 0:
             opts.extend(self.reader.options(self.actor))
+        if getattr(self,"accounts",None) and self.tool.network_budget>=4:
+            opts.extend(self.accounts.options(self.actor))
         opts.extend(api_options(self.discovery, self.actor))
         opts.extend(
             {"kind": "switch", "actor": a}
@@ -877,6 +885,10 @@ class Explorer:
             require(slot == "R" + str(self.serial), "对象编号已过期")
             self.markers[slot] = "qa-" + secrets.token_hex(8)
             r["marker"] = self.markers[slot]
+        if kind=="compare_accounts":
+            require(self.accounts is not None, "缺少双人复查授权")
+            r["account_summary"]=await self.accounts.read(self,act,r)
+            return
         if kind == "revisit":
             require(self.reader and self.tool.network_budget > 0, "缺少当前对象的复读授权或请求额度")
             self.tool.network_budget-=1
@@ -924,6 +936,11 @@ class Explorer:
                     and response["body"].get(field) == self.markers[slot],
                     "创建回执无法确认",
                 )
+                if self.policy.get("peer_read_version")==1 and self.actor=="member":
+                    from .peer import valid_id
+                    identity=response["body"].get("id")
+                    if valid_id(identity):
+                        r["created_identity"]=digest(identity)
             else:
                 require(r["http"] == 200, "读取失败")
                 r["api_counts"] = {
@@ -1153,6 +1170,10 @@ class Explorer:
                     self.created_lists=[s for s in j["steps"] if row_readback.list_confirmed(s)]
                 self.trail = related_records.lineage(j["steps"], self.created_records, self.actor)
             before, menu = await self.snapshot()
+            if getattr(self,"accounts",None):
+                active = {goal["id"] for n,goal in enumerate(group,1) if n not in parked}
+                menu = [opt for opt in menu if opt["kind"]!="compare_accounts"
+                        or j["steps"][opt["created"]-1].get("goal") in active]
             original_url = getattr(self, "last_observed_url", None)
             if self.tool.network_budget < 0:
                 return "requests_exhausted"
@@ -1499,6 +1520,8 @@ class Explorer:
                     if self.policy.get("visible_version") == 1:
                         prompt["instruction"] += visible_sample.VISIBLE_GUIDE
                         visible_sample.visible_candidates(prompt)
+                if self.policy.get("peer_read_version")==1:
+                    prompt["instruction"] += account_observation.ACCOUNT_GUIDE
                 if self.policy.get("pathway_version")==1:
                     from . import business_plan
                     prompt["instruction"] += business_plan.TURN_GUIDE
@@ -1633,6 +1656,8 @@ class Explorer:
                             "counts": row.get("api_counts", {}),
                             "channel": "session" if act["kind"] == "switch" else "api",
                         }
+                        if act["kind"]=="compare_accounts":
+                            after["account"]=row.pop("account_summary")
                         if act["kind"]=="revisit":
                             receipt=row["object_receipt"]
                             if act.get("sample")=="control_collection":
@@ -2002,6 +2027,8 @@ async def run(job, save):
         controller = Explorer(
             job.target, plan["automation"]["discovery"], policy, model, lease, save
         )
+        if policy.get("peer_read_version")==1 and account_observation.account_sources(state,plan):
+            controller.accounts=account_observation.Reader(job,j)
         if policy.get("object_reads")==1:
             from .observed_objects import Reader
             controller.reader=Reader(job)
