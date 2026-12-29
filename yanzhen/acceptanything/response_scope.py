@@ -1,7 +1,7 @@
 """Reject absence claims from a partial page. Retain only structural evidence."""
 
 from __future__ import annotations
-import re
+from ..verifyagent.collection_scope import pagination, verify_totals
 
 from .formats import require
 
@@ -61,29 +61,7 @@ def whole_collection(raw, headers=None, *, envelope=False):
             key in item for key in ("results", "limit", "per_page", "page", "offset")
         ):
             require("count" in item or "total" in item, "没有集合总数")
-    http_totals = []
-    for name, val in (headers or {}).items():
-        key = name.lower()
-        if key in {"x-total", "x-total-count", "x-wp-total"}:
-            require(str(size) == str(val), "响应头提示总数不一致")
-            http_totals.append(size)
-        elif key in {"x-total-pages", "x-wp-totalpages"}:
-            require(str(val) == "1", "响应头提示存在其他页面")
-        else:
-            require(
-                key
-                not in {
-                    "link",
-                    "content-range",
-                    "x-next-page",
-                    "x-prev-page",
-                    "x-page",
-                    "x-per-page",
-                    "x-pagination",
-                }
-                and not re.search(r"(?:^|-)(?:cursor|has-more|truncated)(?:-|$)", key),
-                "响应头包含分页信号",
-            )
+    http_totals = verify_totals(pagination(headers or {}), size)
     return data, dict(
         shape=names, totals=totals, http_totals=http_totals, partial=False
     )

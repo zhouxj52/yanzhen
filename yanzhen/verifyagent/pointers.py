@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+from .collection_scope import envelope_totals, verify_totals
+
 
 def json_pointer(value, pointer: str):
     if not isinstance(pointer, str) or (pointer and not pointer.startswith("/")):
@@ -40,26 +42,8 @@ def count_rows(source, probe):
     entries = json_pointer(source, probe.pointer)
     if not isinstance(entries, list) or source.get("partial_collection"):
         raise ValueError("缺少完整的集合响应")
-    if isinstance(envelope, dict):
-        for name, value in envelope.items():
-            key = name.replace("_", "").lower()
-            if key in {
-                "next",
-                "nextlink",
-                "nextpagetoken",
-                "nextcursor",
-                "nextpage",
-                "hasmore",
-                "hasnext",
-                "hasnextpage",
-            } and value not in (None, False, ""):
-                raise ValueError("结果存在后续分页")
-            if key in {"total", "count", "totalcount", "totalitems"} and (
-                type(value) is not int or value != len(entries)
-            ):
-                raise ValueError("集合记录数量与响应不符")
-            if key in {"meta", "links", "pagination", "pageinfo"} and value:
-                raise ValueError("嵌套分页尚未核实")
+    verify_totals(source.get("list_totals", {}), len(entries))
+    envelope_totals(envelope, len(entries))
     key = probe.row_count.field
     if any(
         not isinstance(row, dict)

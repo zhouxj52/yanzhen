@@ -13,6 +13,7 @@ import httpx
 from .schema import Action, Evidence, Locator, Probe, Run, Target, now, digest
 from .security import PolicyError, Redactor, TargetPolicy, secret_headers
 from .repository import path
+from .collection_scope import pagination
 from .pointers import json_pointer, count_rows
 from .bindings import materialize
 from .sessions import cookies, api_headers, browser_cookies, browser_state, scoped_api_auth
@@ -129,9 +130,15 @@ class ToolExecutor:
                 except (ValueError, UnicodeDecodeError):
                     payload = {"text": data.decode("utf-8", errors="replace")}
                 result={"status": response.status_code, "body": payload, "url": checked, "method": method}
-                if (response.status_code==206 or "Content-Range" in response.headers or
-                    re.search(r'(?i)rel\s*=\s*"?next',response.headers.get("link","")) or response.headers.get("x-next-page")):
-                    result["partial_collection"]=True
+                if method=="GET" and isinstance(payload,(list,dict)):
+                    try:
+                        meta=pagination(response.headers)
+                        if meta:
+                            result["list_totals"]=meta
+                    except ValueError:
+                        result["partial_collection"]=True
+                    if response.status_code==206:
+                        result["partial_collection"]=True
                 return result
         raise PolicyError("Redirect budget exhausted")
 

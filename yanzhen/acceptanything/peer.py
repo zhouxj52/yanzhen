@@ -432,15 +432,6 @@ def _obj(pairs):
 
 def projection(c, raw, headers):
     """Export synthetic matches only. A list is evidence of the received scope only."""
-    require(
-        not any(
-            k.lower().startswith("x-pagination-")
-            and k.lower()
-            not in ("x-pagination-total-pages", "x-pagination-result-count")
-            for k in headers
-        ),
-        "无法复核分页",
-    )
     payload = json.loads(raw, object_pairs_hook=_obj, parse_constant=_constant)
     rows, coverage = whole_collection(payload, headers, envelope=True)
     require(
@@ -453,13 +444,6 @@ def projection(c, raw, headers):
         for k, v in headers.items()
         if k.lower().startswith("x-pagination-")
     }
-    if pagination:
-        require(
-            pagination.get("x-pagination-total-pages")
-            in ({"1"} if rows else {"0", "1"})
-            and pagination.get("x-pagination-result-count") == str(len(rows)),
-            "分页范围不明",
-        )
     found = [x for x in rows if x[c["field"]] == c["marker"]]
     return {
         "length": len(rows),

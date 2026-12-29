@@ -2057,26 +2057,35 @@ def count_evidence(source, probe, provenance):
         else envelope[probe["pointer"].split("/")[-1]]
     )
     check(isinstance(values, list), "未取得集合")
+    headers=source.get("list_totals",{})
+    totals={"x-pagination-result-count","x-total-count","x-wp-total","x-total","x-total-items"}
+    pages={"x-pagination-total-pages","x-total-pages","x-wp-totalpages"}
+    size=len(values)
+    check(isinstance(headers,dict) and set(headers)<=totals|pages and
+          len(headers.keys() & {"x-pagination-result-count","x-pagination-total-pages"})!=1 and
+          all(type(v) is int and (v==size if k in totals else v==1 or v==0 and not size)
+              for k,v in headers.items()),"响应头不能证明单页列表")
     if isinstance(envelope, dict):
-        for k, v in envelope.items():
-            word = k.replace("_", "").lower()
-            if word in {"count", "total", "totalcount", "totalitems"}:
-                check(type(v) is int and v == len(values), "分页计数不符")
-            elif word in {
-                "meta",
-                "pagination",
-                "pageinfo",
-                "links",
-                "next",
-                "nextlink",
-                "nextpage",
-                "nextpagetoken",
-                "nextcursor",
-                "hasmore",
-                "hasnext",
-                "hasnextpage",
-            }:
+        fields={k.replace("_","").replace("-","").lower():v for k,v in envelope.items()}
+        check(len(fields)==len(envelope),"集合字段别名冲突")
+        nums={"count","total","totalcount","totalitems","totalrecords"}
+        page={"page","pagenumber","currentpage","perpage","pagesize","offset","limit"}
+        check(not fields.keys() & page or fields.keys() & (nums|{"totalpages","pagecount"}),
+              "分页范围不明确")
+        for word,v in fields.items():
+            if word in nums:
+                check(type(v) is int and v==size, "分页计数不符")
+            elif word in {"page","currentpage","pagenumber","offset","totalpages","pagecount"}:
+                check(type(v) is int and (v==(0 if word=="offset" else 1) or
+                      word in ("totalpages","pagecount") and not size and not v),"非完整页")
+            elif word in {"pagesize","perpage","limit"}:
+                check(type(v) is int and v>0 and v>=size,"分页长度矛盾")
+            elif word in {"meta","pagination","links","pageinfo","paging"}:
                 check(not v, "不能用部分列表证明记录数量")
+            elif word in {"next","nextlink","nextpage","nextpagetoken","nextcursor","hasmore","hasnext",
+                          "hasnextpage","previous","previouspage","prev","prevpage","previouscursor",
+                          "cursor","hasprevious","truncated","istruncated","continuationtoken"}:
+                check(v is None or v is False or v=="", "不能用部分列表证明记录数量")
     cells = [v[item["field"]] for v in values]
     check(
         all(isinstance(x, str) and len(x) < 16000 and x != "[REDACTED]" for x in cells),
