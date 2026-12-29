@@ -525,6 +525,7 @@ def register(sb, suites):
         profile = identify(sb.root, suites)
         if not profile or not php_runtime.options(sb.root):
             return False
+        scope = phpunit_scope(sb.root, profile)
         test_image, vendor = composer.replay(
             sb.root, sb.info["dependencies"], framework=True, development=True
         )
@@ -545,6 +546,10 @@ def register(sb, suites):
     test_image = database_clients.attach(sb, test_image, profile)
     sb.project["php_suites"] = suites
     sb.project["php_profile"] = profile
+    if scope:
+        sb.project["phpunit_scope"] = scope
+    else:
+        sb.project.pop("phpunit_scope", None)
     sb.project["runners"].pop("undetected", None)
     sb.project["runners"].update(dict.fromkeys(suites, test_image))
     return True
@@ -759,4 +764,230 @@ def prepare(common, profile, db, runner, *, image=None):
             inputs=profile["inputs"],
             output_sha256=hashlib.sha256(process.stdout).hexdigest(),
         ),
+    )
+
+
+# These are test arguments only. Never invoke a composer script or shell.
+def _declared_suite(command, path):
+    if not isinstance(command, str) or not re.fullmatch(r"[@A-Za-z0-9_./= \t-]+", command):
+        return
+    args = command.split()
+    if args and args[0] in ("@php", "php"):
+        args.pop(0)
+    if not args or args.pop(0).removeprefix("./") != "vendor/bin/phpunit":
+        return
+    flags = {}
+    while args:
+        flag, sep, value = args.pop(0).partition("=")
+        if flag == "-c":
+            flag = "--configuration"
+        if flag not in ("--configuration", "--no-coverage", "--testsuite") or flag in flags:
+            return
+        if flag == "--no-coverage":
+            if sep:
+                return
+            flags[flag] = True
+            continue
+        if not sep:
+            if not args:
+                return
+            value = args.pop(0)
+        flags[flag] = value
+    if flags.get("--no-coverage") and flags.get("--configuration", "").removeprefix("./") == path:
+        return flags.get("--testsuite")
+
+
+def phpunit_scope(root, profile):
+    """Freeze the full test configuration before deriving optional, narrower invocations."""
+    if (
+        profile.get("database") != "sqlite"
+        or profile.get("kind") != "artisan_test"
+        or profile.get("pest")
+    ):
+        return
+    path = profile["suite"]
+    tree = ElementTree.fromstring((root / path).read_bytes(), forbid_dtd=True)
+    cache = bool(
+        set(x.strip() for x in tree.get("executionOrder", "").split(",")) & {"defects", "duration"}
+    )
+    coverage = tree.findall("./coverage")
+    requested = bool(
+        coverage
+        and (coverage[0].findall("./report/*") or coverage[0].get("pathCoverage") in ("true", "1"))
+    )
+    if not cache and not requested:
+        return
+    lock = json.loads((root / "composer.lock").read_bytes(), object_pairs_hook=composer.unique)
+    versions = [
+        v.removeprefix("v")
+        for pkg in lock["packages-dev"]
+        if pkg["name"] == "phpunit/phpunit" and isinstance(v := pkg.get("version"), str)
+    ]
+    if len(versions) != 1 or not re.fullmatch(r"[1-9][0-9]+\.[0-9]+\.[0-9]+", versions[0]):
+        return
+    names = [row.get("name", "") for row in tree.findall("./testsuites/testsuite")]
+    # Do not make a partial selection from ambiguous or invalid suite names.
+    selectable = (
+        len(tree.findall("testsuites")) == 1
+        and len(set(names)) == len(names)
+        and all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", n) for n in names)
+    )
+    allowed = {}
+    if selectable and requested and len(coverage) == 1:
+        scripts = json.loads(
+            (root / "composer.json").read_bytes(), object_pairs_hook=composer.unique
+        ).get("scripts", {})
+        for key, raw in sorted(scripts.items() if isinstance(scripts, dict) else ()):
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]*", key):
+                continue
+            if isinstance(raw, list) and len(raw) == 1:
+                raw = raw[0]
+            name = _declared_suite(raw, path)
+            if name in names:
+                allowed.setdefault(
+                    name, dict(suite=name, script=key, sha256=hashlib.sha256(raw.encode()).hexdigest())
+                )
+    return dict(
+        protocol="phpunit-scope/v1",
+        version=versions[0],
+        cache=cache,
+        config=path,
+        inputs={k: profile["inputs"][k] for k in (path, "composer.json", "composer.lock")},
+        coverage=requested,
+        path_coverage=bool(coverage and coverage[0].get("pathCoverage") in ("true", "1")),
+        suites=names if selectable else None,
+        optional=[allowed[n] for n in names if n in allowed],
+    )
+
+
+def phpunit_command(scope, name=None):
+    cache = (
+        ("--cache-directory", "/tmp/private-phpunit-cache")
+        if scope["cache"]
+        else ("--do-not-cache-result",)
+    )
+    if name is not None:
+        require(name in {row["suite"] for row in scope["optional"]}, "未声明允许无覆盖率的分套件")
+    return (
+        "vendor/bin/phpunit",
+        *cache,
+        "--configuration",
+        scope["config"],
+        *(("--testsuite", name, "--no-coverage") if name is not None else ()),
+        "--log-junit",
+        "/tmp/result.xml",
+    )
+
+
+def coverage_block(scope, proc):
+    """Only an exact, zero-test PHPUnit diagnostic can start supplemental runs."""
+    if not scope["coverage"] or proc.returncode != 1:
+        return
+    raw = getattr(proc, "stdout", None)
+    if not raw:
+        return
+    text = raw.decode("ascii", errors="replace")
+    # Store only a strictly recognized runner transcript. Arbitrary project
+    # output, application credentials and stack frames stay out of the archive.
+    grammar = (
+        r"PHPUnit " + re.escape(scope["version"]) + r" by Sebastian Bergmann and contributors\.\s+"
+        r"Runtime:\s+PHP \d+\.\d+\.\d+\s+Configuration:\s+/tmp/project/"
+        + re.escape(scope["config"])
+        + r"\s+"
+        r"There was 1 PHPUnit test runner warning:\s+1\) "
+        r"No code coverage driver available(?: that supports line, branch, and path coverage)?\s+"
+        r"(?:\x1b\[[0-9;]+m)?No tests executed!(?:\x1b\[0m)?\s*"
+    )
+    if re.fullmatch(grammar, text):
+        return dict(
+            reason="coverage_driver_unavailable",
+            tests=0,
+            junit=None,
+            output_sha256=hashlib.sha256(raw).hexdigest(),
+            transcript=text,
+        )
+
+
+def supplement(report, scope, run):
+    """Never replace the failed full invocation with a supplemental pass."""
+    from ..verifyagent.schema import digest
+    from .runtime_observation import SuiteInterrupted
+
+    record = report["phpunit_partial"]
+    workers = {report["phpunit_worker"]}
+    record["scope_digest"] = digest(scope)
+    allowed = {entry["suite"] for entry in scope["optional"]}
+    merged = []
+    for name in scope["suites"] or ():
+        row = {"name": name, "state": "not_declared"}
+        record["suites"].append(row)
+        if name not in allowed:
+            continue
+        row["command"] = list(phpunit_command(scope, name))
+        try:
+            child = run(name)
+        except SuiteInterrupted as exc:
+            row.update(state="interrupted", termination=exc.evidence)
+        except (ValueError, OSError, subprocess.SubprocessError, ElementTree.ParseError) as exc:
+            timeout = isinstance(exc, subprocess.TimeoutExpired) or isinstance(
+                exc.__cause__, subprocess.TimeoutExpired
+            )
+            row.update(state="timeout" if timeout else "blocked")
+        else:
+            if child["phpunit_worker"] in workers:
+                row.update(state="blocked")
+                continue
+            workers.add(child["phpunit_worker"])
+            row.update(state="observed", report=child)
+            for ordinal, test in enumerate(child["tests"]):
+                # One row per actual execution. Retain its original ID within
+                # the child JUnit, including repeat identities across suites.
+                merged.append(
+                    dict(
+                        test,
+                        phpunit_suite=name,
+                        source_test_id=test["id"],
+                        id=digest([name, ordinal, test["id"]]),
+                    )
+                )
+    report.update(tests=merged, metrics={"tests.failed": sum(t["status"] == "failed" for t in merged)})
+    record["receipt"] = digest(
+        [
+            report["phpunit_worker"],
+            report["image"],
+            report["command"],
+            report["exit_code"],
+            report["preparation"],
+            record["scope_digest"],
+            record["full"],
+            record["suites"],
+        ]
+    )
+
+
+def coverage_gap(report):
+    if report.get("phpunit_driver_warning"):
+        return "PHPUnit 报告覆盖率驱动不可用，覆盖率未测，保留完整命令实际返回的用例结果。"
+    record = report.get("phpunit_partial")
+    if not record:
+        return None
+    rows = record["suites"]
+    labels = {
+        "not_declared": "未声明免覆盖率执行",
+        "interrupted": "中断",
+        "blocked": "执行受阻",
+        "timeout": "超时",
+    }
+    parts = []
+    for row in rows:
+        if row["state"] == "observed":
+            child = row["report"]
+            size = len(child["tests"])
+            outcome = "完整" if child["complete"] else "未完整"
+            label = f"无覆盖率补测 {size} 项，{child['metrics']['tests.failed']} 失败，{outcome}"
+        else:
+            label = labels[row["state"]]
+        parts.append(row["name"] + "（" + label + "）")
+    return "PHPUnit 缺少匹配的覆盖率驱动，完整任务未执行用例，覆盖率未测。" + (
+        "、".join(parts) or "没有可确认的分套件。"
     )

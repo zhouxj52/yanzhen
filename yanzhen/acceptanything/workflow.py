@@ -1156,6 +1156,11 @@ class Job:
                     from .go_accounting import gaps as go_gaps
 
                     issues = list(go_gaps(report))
+                    if report.get("phpunit_partial") or report.get("phpunit_driver_warning"):
+                        from .laravel_tests import coverage_gap
+
+                        self.gap(runner, coverage_gap(report), kind="environment",
+                                 category="environment", phpunit_issue="coverage_driver_unavailable")
                     for code, kind, message in issues:
                         category = {"category": "environment"} if kind == "environment" else {}
                         self.gap(runner, message, kind=kind, go_issue=code, **category)
@@ -1201,6 +1206,8 @@ class Job:
                     elif (
                         not errors
                         and not issues
+                        and not report.get("phpunit_partial")
+                        and not report.get("phpunit_driver_warning")
                         and not suite.get("issues")
                         and not suite.get("runtime")
                     ):

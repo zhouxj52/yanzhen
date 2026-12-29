@@ -409,6 +409,18 @@ def build_issue(raw, code, resources):
 
 
 def execute(project, runner, external=(), assets=None, wheel_material=None):
+    args = project, runner, external, assets, wheel_material
+    report = _execute(*args)
+    if runner.startswith("phpunit-") and report.get("format") == "phpunit-partial":
+        from .laravel_tests import supplement
+
+        # _execute has exited its workspace and database context. Each approved
+        # suite gets an independent copy, probe, cache and container.
+        supplement(report, project["phpunit_scope"], lambda name: _execute(*args, php_suite=name))
+    return report
+
+
+def _execute(project, runner, external=(), assets=None, wheel_material=None, *, php_suite=None):
     image = project["runners"][runner]
     task = runner
     nested = project.get("nested_tests", {}).get(task)
@@ -525,11 +537,15 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
         laravel = php_profile and php_profile.get("kind")=="artisan_test"
         laravel_sqlite = bool(laravel and php_profile.get("database") == "sqlite")
         pest_events = bool(laravel and php_profile.get("pest"))
+        php_scope = project.get("phpunit_scope") if laravel_sqlite else None
+        require(php_suite is None or php_scope, "缺少确认过的分套件")
         if laravel:
             from . import laravel_tests, environments
             suites=environments.php_suites(source)
             require(subdir=="." and project["php_suites"]==suites and runner in suites
                     and php_profile == laravel_tests.identify(source,suites), "测试数据库声明与快照不符")
+            if php_scope is not None:
+                require(php_scope == laravel_tests.phpunit_scope(source, php_profile), "PHPUnit 配置或测试范围已变化")
             if laravel_sqlite:
                 require("db_clients" not in project and task not in project.get("local_suites", {}),
                         "SQLite 原生套件不得复用关联服务")
@@ -925,6 +941,8 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
                     "/tmp/result.xml",
                     *(("--log-events-text", "/tmp/yz-php-events") if pest_events else ()),
                 )
+                if php_scope:
+                    command = laravel_tests.phpunit_command(php_scope, php_suite)
             elif runner in {"jest", "vitest"}:
                 binary = "node_modules/.bin/" + runner
                 if nested and nested.get("workspace"):
@@ -1235,6 +1253,7 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
                     *common,
                     *command,
                     timeout=720 if django else 545 if php_profile or trial else 275 if php or runner == "vitest" else 90,
+                    **({"capture": True} if php_scope and php_scope["coverage"] and php_suite is None else {}),
                     check=False,
                 )
             if proc.returncode in {137, -9}:
@@ -1247,13 +1266,38 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
                 container,
                 "sh",
                 "-c",
-                "test -f /tmp/result.xml && test ! -L /tmp/result.xml && cat /tmp/result.xml",
+                (
+                    "test ! -L /tmp/result.xml || exit 43; test -e /tmp/result.xml || exit 42; "
+                    "test -f /tmp/result.xml || exit 43; cat /tmp/result.xml"
+                    if php_scope
+                    else "test -f /tmp/result.xml && test ! -L /tmp/result.xml && cat /tmp/result.xml"
+                ),
                 capture=True,
                 check=False,
                 timeout=60,
             )
+            if php_scope:
+                extra_files["phpunit_worker"] = hashlib.sha256(container.encode()).hexdigest()
+            if php_scope and php_suite is None and xml.returncode in (0, 42) and not xml.stdout:
+                blocked = laravel_tests.coverage_block(php_scope, proc)
+                if blocked:
+                    blocked["junit_read_exit"] = xml.returncode
+                    if xml.returncode == 0:
+                        blocked["junit"] = dict(bytes=0, sha256=hashlib.sha256(b"").hexdigest())
+                    return dict(
+                        format="phpunit-partial",
+                        complete=False,
+                        workdir=cwd,
+                        image=image,
+                        command=list(command),
+                        exit_code=proc.returncode,
+                        preparation=preparation,
+                        phpunit_partial=dict(protocol="phpunit-partial/v1", full=blocked, suites=[]),
+                        **extra_files,
+                    )
             if xml.returncode or not xml.stdout:
                 from .python_package import missing_junit
+
                 raise ValueError(missing_junit(summary_tail if runner == "pytest" else b"", proc.returncode))
     from .node_report import node_reports
 
@@ -1271,12 +1315,22 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
     from .native_evidence import distill
 
     report.update(extra_files)
+    if php_scope and php_scope["coverage"] and php_suite is None:
+        output = getattr(proc, "stdout", None) or b""
+        warning = re.search(rb"(?m)^(?:\d+\) )?No code coverage driver available(?: that supports line, branch, and path coverage)?\r?$", output)
+        if warning:
+            report["complete"] = False
+            report["phpunit_driver_warning"] = dict(
+                warning=warning[0].decode("ascii").strip(),
+                output_sha256=hashlib.sha256(output).hexdigest(),
+                bytes=len(output),
+            )
     if providers:
         for test in report["tests"]:
             for key in ("name", "suite"):
                 test[key] = pytest_report_text(db, test[key])
     report["junit_sha256"] = hashlib.sha256(xml.stdout).hexdigest()
-    tests = distill(report, project, cwd, external)
+    tests = distill(report, project, cwd, () if php_suite is not None else external)
     failed = sum(t["status"] == "failed" for t in tests)
     match = re.search(rb"(\d+) deselected", summary_tail)
     deselected = int(match[1]) if match else 0

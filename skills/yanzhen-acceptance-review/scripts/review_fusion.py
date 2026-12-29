@@ -12695,7 +12695,345 @@ def verify_sqlite_declarations(root, profile):
           "SQLite 连接来源和驱动不匹配")
 
 
-def verify_sqlite_receipt(project, key, report, source):
+def verify_phpunit_scope(project, source):
+    """Independent XML + Composer agreement. Always reconstruct the approved scope when a snapshot is supplied."""
+    from xml.etree import ElementTree
+
+    profile = project["php_profile"]
+    scope = project.get("phpunit_scope")
+    if not scope:
+        check("phpunit_scope" not in project, "缺少 PHPUnit 范围契约")
+        return
+    path = profile["suite"]
+    names = scope["suites"]
+    optional = scope["optional"]
+    check(
+        set(scope)
+        == {
+            "protocol",
+            "version",
+            "config",
+            "cache",
+            "coverage",
+            "path_coverage",
+            "suites",
+            "inputs",
+            "optional",
+        }
+        and scope["protocol"] == "phpunit-scope/v1"
+        and scope["config"] == path
+        and re.fullmatch(r"[1-9][0-9]+\.[0-9]+\.[0-9]+", scope["version"])
+        and scope["inputs"] == {k: profile["inputs"][k] for k in (path, "composer.json", "composer.lock")}
+        and all(type(scope[k]) is bool for k in ("cache", "coverage", "path_coverage"))
+        and (scope["coverage"] or scope["cache"])
+        and (not scope["path_coverage"] or scope["coverage"])
+        and (
+            names is None
+            or isinstance(names, list)
+            and len(set(names)) == len(names)
+            and all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", n) for n in names)
+        )
+        and isinstance(optional, list)
+        and (not optional or names and scope["coverage"])
+        and all(
+            set(row) == {"suite", "script", "sha256"}
+            and row["suite"] in names
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]*", row["script"])
+            and re.fullmatch("[a-f0-9]{64}", row["sha256"])
+            for row in optional
+        )
+        and len({r["script"] for r in optional}) == len({r["suite"] for r in optional}) == len(optional)
+        and [r["suite"] for r in optional]
+        == [n for n in names or [] if any(r["suite"] == n for r in optional)],
+        "PHPUnit 套件、覆盖率或缓存要求不明确",
+    )
+    if source is None:
+        return scope
+    root = Path(source)
+    lock = read((root / "composer.lock").read_bytes())
+    versions = [
+        item.get("version", "").removeprefix("v")
+        for item in lock["packages-dev"]
+        if item["name"] == "phpunit/phpunit"
+    ]
+    tree = ElementTree.fromstring((root / path).read_text(encoding="utf-8-sig"))
+    groups = tree.findall("./testsuites/testsuite")
+    configured = [g.get("name", "") for g in groups]
+    if (
+        len(tree.findall("testsuites")) != 1
+        or len(set(configured)) != len(configured)
+        or any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", n) for n in configured)
+    ):
+        configured = None
+    order = {x.strip() for x in tree.get("executionOrder", "").split(",")}
+    cov = tree.findall("coverage")
+    paths = bool(cov and cov[0].get("pathCoverage") in ("true", "1"))
+    required = paths or bool(cov and cov[0].findall("report/*"))
+    check(
+        versions == [scope["version"]]
+        and names == configured
+        and scope["path_coverage"] is paths
+        and scope["coverage"] is required
+        and scope["cache"] is bool(order & {"duration", "defects"}),
+        "PHPUnit 测试范围与声明或依赖锁不匹配",
+    )
+    scripts = read((root / "composer.json").read_bytes()).get("scripts", {})
+    found = {}
+    if required and len(cov) == 1 and names and isinstance(scripts, dict):
+        for key, value in sorted(scripts.items()):
+            if isinstance(value, list) and len(value) == 1:
+                value = value[0]
+            if not (
+                re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]*", key)
+                and isinstance(value, str)
+                and re.fullmatch(r"[@A-Za-z0-9_./= \t-]+", value)
+            ):
+                continue
+            line = " ".join(value.split())
+            match = re.fullmatch(r"(?:(?:@php|php) )?(?:\./)?vendor/bin/phpunit (.+)", line)
+            if not match:
+                continue
+            tokens = re.sub(r"(?<!\S)(-c|--configuration|--testsuite)=", r"\1 ", match[1]).split()
+            if (
+                len(tokens) != 5
+                or tokens.count("--no-coverage") != 1
+                or tokens.index("--no-coverage") not in (0, 2, 4)
+            ):
+                continue
+            tokens.remove("--no-coverage")
+            fields = dict(zip(tokens[::2], tokens[1::2]))
+            if not (
+                fields.get("--testsuite") in names
+                and fields.get("--configuration", fields.get("-c", "")).removeprefix("./") == path
+            ):
+                continue
+            name = fields["--testsuite"]
+            found.setdefault(name, dict(script=key, suite=name, sha256=sha(value.encode())))
+    check(optional == [found[n] for n in names or [] if n in found], "未声明同配置分套件免覆盖率执行")
+    return scope
+
+
+def _phpunit_command(suite, scope, name=None):
+    cache = (
+        ["--cache-directory", "/tmp/private-phpunit-cache"]
+        if scope and scope["cache"]
+        else ["--do-not-cache-result"]
+    )
+    partial = ["--testsuite", name, "--no-coverage"] if name is not None else []
+    return [
+        "vendor/bin/phpunit",
+        *cache,
+        "--configuration",
+        suite,
+        *partial,
+        "--log-junit",
+        "/tmp/result.xml",
+    ]
+
+
+def verify_phpunit_partial(project, key, report, source, scope, expected):
+    """A failed, zero-case full invocation is never a completed JUnit result."""
+    partial = report["phpunit_partial"]
+    full = partial["full"]
+    rows = partial["suites"]
+    check(
+        scope
+        and scope["coverage"]
+        and report["format"] == "phpunit-partial"
+        and report["complete"] is False
+        and report["workdir"] == "."
+        and report["image"] == project["runners"][key]
+        and type(report["exit_code"]) is int
+        and report["exit_code"] == 1
+        and report["command"] == _phpunit_command(scope["config"], scope)
+        and set(report)
+        <= {
+            "format",
+            "phpunit_partial",
+            "complete",
+            "image",
+            "workdir",
+            "exit_code",
+            "command",
+            "tests",
+            "metrics",
+            "preparation",
+            "git_links",
+            "phpunit_worker",
+        }
+        and digest(report["preparation"]) == digest(expected)
+        and set(partial) == {"protocol", "scope_digest", "full", "suites", "receipt"}
+        and partial["protocol"] == "phpunit-partial/v1"
+        and partial["scope_digest"] == digest(scope)
+        and set(full) == {"reason", "tests", "junit", "junit_read_exit", "transcript", "output_sha256"}
+        and type(full["junit_read_exit"]) is int
+        and full["junit_read_exit"] == (42 if full["junit"] is None else 0)
+        and type(full["tests"]) is int
+        and full["tests"] == 0
+        and (full["junit"] is None or digest(full["junit"]) == digest(dict(bytes=0, sha256=sha(b""))))
+        and full["reason"] == "coverage_driver_unavailable"
+        and full["output_sha256"] == sha(full["transcript"].encode())
+        and full["transcript"].isascii()
+        and re.fullmatch(
+            r"PHPUnit " + re.escape(scope["version"]) + r" by Sebastian Bergmann and contributors\.\s+"
+            r"Runtime:\s+PHP \d+\.\d+\.\d+\s+Configuration:\s+/tmp/project/"
+            + re.escape(scope["config"])
+            + r"\s+"
+            r"There was 1 PHPUnit test runner warning:\s+1\) "
+            r"No code coverage driver available(?: that supports line, branch, and path coverage)?\s+"
+            r"(?:\x1b\[[0-9;]+m)?No tests executed!(?:\x1b\[0m)?\s*",
+            full["transcript"],
+        )
+        and [r["name"] for r in rows] == (scope["suites"] or [])
+        and partial["receipt"]
+        == digest(
+            [
+                report["phpunit_worker"],
+                report["image"],
+                report["command"],
+                report["exit_code"],
+                report["preparation"],
+                digest(scope),
+                full,
+                rows,
+            ]
+        ),
+        "PHPUnit 原始任务、锁定范围或未执行原因不符",
+    )
+    merged = []
+    workers = {report["phpunit_worker"]}
+    for row in rows:
+        name = row["name"]
+        if not any(r["suite"] == name for r in scope["optional"]):
+            check(row == dict(name=name, state="not_declared"), "未授权的免覆盖率分套件")
+            continue
+        check(row["command"] == _phpunit_command(scope["config"], scope, name), "分套件命令与授权不符")
+        fields = {"name", "command", "state"}
+        if row["state"] == "interrupted":
+            info = row["termination"]
+            check(
+                set(row) == fields | {"termination"} and info["exit_code"] in (137, -9), "分套件中断依据无效"
+            )
+            verify_resource_events({"resources": info["resources"], "complete": False, "tests": []})
+            continue
+        if row["state"] in ("blocked", "timeout"):
+            check(set(row) == fields, "缺失分套件报告时不能列测试结果")
+            continue
+        child = row["report"]
+        check(
+            set(row) == fields | {"report"}
+            and row["state"] == "observed"
+            and child["command"] == row["command"]
+            and child["format"] == "junit"
+            and child["diagnostic_version"] == 1
+            and "phpunit_partial" not in child
+            and child.get("git_links") == report.get("git_links")
+            and child.get("excluded") == []
+            and child["tests"]
+            and all(t.get("status") in ("passed", "failed", "error", "skipped") for t in child["tests"]),
+            "分套件原件、诊断或执行明细不符",
+        )
+        verify_sqlite_receipt(project, key, child, source, subsuite=name)
+        check(child["phpunit_worker"] not in workers, "PHPUnit 分套件混用了同一隔离实例")
+        workers.add(child["phpunit_worker"])
+        verify_native_signals(child, project, source)
+        for ordinal, test in enumerate(child["tests"]):
+            merged.append(
+                dict(
+                    test,
+                    phpunit_suite=name,
+                    source_test_id=test["id"],
+                    id=digest([name, ordinal, test["id"]]),
+                )
+            )
+    check(
+        digest(report["tests"]) == digest(merged)
+        and digest(report["metrics"])
+        == digest({"tests.failed": sum(t["status"] == "failed" for t in merged)}),
+        "PHPUnit 分套件与汇总断言不一致",
+    )
+
+
+def verify_phpunit_gaps(s, record, view):
+    expected = []
+    for task in record["tasks"]:
+        r = task.get("report") or {}
+        if r.get("phpunit_driver_warning"):
+            check(
+                task["id"].startswith("native-phpunit-")
+                and task["state"] == "completed"
+                and task.get("report_ref") == "native.json"
+                and not r["complete"],
+                "覆盖率未核实",
+            )
+            expected.append(
+                dict(
+                    source=task["id"][7:],
+                    kind="environment",
+                    category="environment",
+                    phpunit_issue="coverage_driver_unavailable",
+                    reason="PHPUnit 报告覆盖率驱动不可用，覆盖率未测，保留完整命令实际返回的用例结果。",
+                )
+            )
+            continue
+        if r.get("format") != "phpunit-partial":
+            continue
+        check(
+            task["id"].startswith("native-phpunit-")
+            and task["state"] == "completed"
+            and task.get("report_ref") == "native.json"
+            and not r["complete"],
+            "分套件记录不可独立放行",
+        )
+        parts = []
+        labels = {
+            "not_declared": "未声明免覆盖率执行",
+            "interrupted": "中断",
+            "blocked": "执行受阻",
+            "timeout": "超时",
+        }
+        for row in r["phpunit_partial"]["suites"]:
+            if row["state"] == "observed":
+                child = row["report"]
+                label = (
+                    f"无覆盖率补测 {len(child['tests'])} 项，{child['metrics']['tests.failed']} 失败，"
+                    + ("完整" if child["complete"] else "未完整")
+                )
+            else:
+                label = labels[row["state"]]
+            parts.append(row["name"] + "（" + label + "）")
+        reason = "PHPUnit 缺少匹配的覆盖率驱动，完整任务未执行用例，覆盖率未测。" + (
+            "、".join(parts) or "没有可确认的分套件。"
+        )
+        expected.append(
+            dict(
+                source=task["id"][7:],
+                reason=reason,
+                kind="environment",
+                category="environment",
+                phpunit_issue="coverage_driver_unavailable",
+            )
+        )
+    if not expected:
+        check(not any("phpunit_issue" in g for g in s.get("gaps", [])), "存在无来源的覆盖率缺口")
+        return
+    check(
+        expected
+        == [g for g in s["gaps"] if "phpunit_issue" in g]
+        == [g for g in record["recipe_completion"]["gaps"] if "phpunit_issue" in g]
+        and view["gate"]["decision"] != "allow"
+        and view["coverage"]["state"] == "partial",
+        "PHPUnit 覆盖率缺口缺失或被放行",
+    )
+    for gap in expected:
+        reason = dict(source=gap["source"], code="environment_not_ready", message=gap["reason"])
+        check(
+            reason in view["coverage"]["gaps"] and reason in view["gate"]["reasons"],
+            "缺少 PHPUnit 覆盖率原因",
+        )
+
+
+def verify_sqlite_receipt(project, key, report, source, *, subsuite=None):
     profile = project["php_profile"]
     strategy = profile.get("sqlite") or {}
     suite = profile["suite"]
@@ -12722,6 +13060,7 @@ def verify_sqlite_receipt(project, key, report, source):
     verify_attested_paths(inputs,source)
     if source is not None:
         verify_sqlite_declarations(source,profile)
+    scope=verify_phpunit_scope(project,source)
     if not report:
         return
     image = project["runners"][key]
@@ -12735,9 +13074,23 @@ def verify_sqlite_receipt(project, key, report, source):
     failures = sum(t.get("status") == "failed" for t in tests)
     # PHP probe identity, pinned to the v1 effective Laravel config and PDO checks.
     command = ["php","-r","sha256:3b73b6f7ecc7a4e3dfb02d2b506f6220ba69a31c8357328bfd6e06ac6d277f1b"]
+    if scope:
+        check(re.fullmatch("[a-f0-9]{64}",report.get("phpunit_worker","")), "缺少临时隔离实例指纹")
+    else:
+        check("phpunit_worker" not in report, "缺少批准的 PHPUnit 范围")
+    if "phpunit_driver_warning" in report:
+        warning=report["phpunit_driver_warning"]
+        check(scope and scope["coverage"] and subsuite is None and report["complete"] is False
+              and set(warning)=={"warning","output_sha256","bytes"}
+              and re.fullmatch(r"(?:\d+\) )?No code coverage driver available(?: that supports line, branch, and path coverage)?",warning["warning"])
+              and type(warning["bytes"]) is int and warning["bytes"]>=len(warning["warning"])
+              and re.fullmatch("[a-f0-9]{64}",warning["output_sha256"]),
+              "覆盖率警告缺少依据或被改成完整执行")
+    if "phpunit_partial" in report:
+        check(subsuite is None,"补测不得继续降级")
+        return verify_phpunit_partial(project,key,report,source,scope,[dict(command=command,exit_code=0,record=record)])
     check(report["format"] == "junit" and report["workdir"] == "." and report["image"] == image
-          and report["command"] == ["vendor/bin/phpunit","--do-not-cache-result","--configuration",
-                                    suite,"--log-junit","/tmp/result.xml"]
+          and report["command"] == _phpunit_command(suite,scope,subsuite)
           and digest(prep) == digest([dict(command=command,exit_code=0,record=record)])
           and type(report.get("complete")) is bool and type(report.get("exit_code")) is int
           and re.fullmatch("[a-f0-9]{64}", report.get("junit_sha256",""))
@@ -12755,6 +13108,7 @@ def verify_php_receipt(project,key,report,source):
     prep=report.get("preparation",[])
     if laravel and (profile.get("database") == "sqlite" or "sqlite" in profile):
         return verify_sqlite_receipt(project,key,report,source)
+    check("phpunit_scope" not in project and not {"phpunit_partial","phpunit_driver_warning"} & report.keys(),"缺少独立的 SQLite 套件声明")
     check(not any(r.get("command", [])[:2] == ["php","-r"]
                   or (r.get("record") or {}).get("protocol") == "laravel-sqlite/v1" for r in prep),
           "原生 SQLite 缺少对应方案")
@@ -13275,6 +13629,13 @@ NATIVE_SIGNALS = {
 
 
 def verify_native_signals(report,project,source,manifest=None):
+    if "phpunit_partial" in report:
+        check(report.get("format")=="phpunit-partial" and project.get("phpunit_scope"),"PHPUnit 补测缺少范围")
+        for row in report["phpunit_partial"]["suites"]:
+            if "report" in row:
+                check("phpunit_partial" not in row["report"],"禁止嵌套补测")
+                verify_native_signals(row["report"],project,source,manifest)
+        return
     tests=report.get("tests",[])
     active="diagnostic_version" in report
     check(not project.get("native_diagnostics") or report.get("format") not in ("junit","jest")
@@ -13541,6 +13902,8 @@ def verify_native_context(tasks,p,source):
             continue
         key=task["id"][7:]
         report=task.get("report") or {}
+        check(key.startswith("phpunit-") or not {"phpunit_partial", "phpunit_driver_warning", "phpunit_worker"} & report.keys(),
+              "无关任务不能绑定 PHPUnit 补测")
         verify_native_signals(report,project,source)
         if "tool_diagnostic" in task:
             verify_supplemental(task,project,key,source)
@@ -21100,6 +21463,7 @@ def verify_projection(s, f):
     """Compare user-visible counters and evidence boundaries with individual rows."""
     record, view = f["record.json"], s["result"]
     verify_gate_explanation(s,f)
+    verify_phpunit_gaps(s,record,view)
     tasks = record["tasks"]
     strict = s["plan"].get("evidence_policy")
     generation = record["universal_generation"]
