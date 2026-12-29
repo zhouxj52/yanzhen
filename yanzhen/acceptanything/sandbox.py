@@ -1662,7 +1662,7 @@ class Sandbox:
             arguments=extra,
         )
 
-    def gateway(self):
+    def gateway(self, *, observed_api=None):
         from .exploration import path_ok
 
         # Only the current attempt can establish readiness and grant a lease.
@@ -1752,7 +1752,9 @@ class Sandbox:
                     return False
                 if body.startswith(b"{"):
                     try:
-                        data = response.json()
+                        from ..verifyagent.response_json import response_json
+
+                        data = response_json(response.content)
                     except (ValueError, RecursionError):
                         return False
                     if isinstance(data, dict) and (
@@ -1775,7 +1777,9 @@ class Sandbox:
                 if not page_ok(response):
                     return False
                 try:
-                    data = response.json()
+                    from ..verifyagent.response_json import response_json
+
+                    data = response_json(response.content)
                 except (ValueError, RecursionError):
                     return False
                 if response.request.url.path == "/openapi.json":
@@ -1836,6 +1840,11 @@ class Sandbox:
 
             def alternate():
                 entries = ["/api/", "/api/v1/", "/api/v2/"]
+                if combined and observed_api is not None:
+                    from .frontend_pair import pair_path
+
+                    require(pair_path(observed_api), "缺少界面请求依据")
+                    entries.insert(0, observed_api)
                 if not combined:
                     entries = ["/openapi.json", *entries, "/admin/login/"]
                 for endpoint in entries:

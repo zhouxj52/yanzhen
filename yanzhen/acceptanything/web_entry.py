@@ -288,7 +288,7 @@ def options(root):
     return found
 
 
-def run(sb, item):
+def run(sb, item, *, frontend=None, probe=None):
     from . import web_state
     from .sandbox import dependency_files, deps
 
@@ -378,11 +378,24 @@ def run(sb, item):
         parity="unverified",
     )
     sb.primary = ("application", port)
-    sb.gateway()
+    if frontend:
+        from .frontend_pair import launch_ui
+
+        launch_ui(sb, frontend)
+        sb.gateway(observed_api=probe)
+    else:
+        sb.gateway()
     processes = sb.liveness()
     row = sb.info["recovery"][-1]
     row["processes"] = processes
     names = {"application", "yz-edge"}
+    if frontend:
+        names.add("paired-ui")
+        require(
+            sb.info["ready"].get("ui") == "paired-ui"
+            and not sb.info["ready"].get("partial"),
+            "组合启动未同时核实界面和后端",
+        )
     if stateful:
         names.update(x["service"] for x in item["providers"])
         web_state.after_start(sb, item)

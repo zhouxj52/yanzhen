@@ -323,59 +323,6 @@ def observe(sb):
         )
 
 
-def adopt(sb, fresh):
-    """Preserve state owners, including the journal that Job.progress writes concurrently."""
-    info, project, issues = sb.info, sb.project, sb.issues
-    retired = {
-        k: info[k]
-        for k in (
-            "state",
-            "ready",
-            "services",
-            "site_binding",
-            "readiness_history",
-            "startup",
-            "fallback_probes",
-            "attempts",
-            "warnings",
-        )
-        if k in info
-    }
-    retired["issues"] = list(issues)
-    updated = dict(fresh.info)
-    for key in ("static_builds", "recovery", "attempts"):
-        if key in info:
-            updated[key] = info[key]
-    updated["dependencies"] = [*info["dependencies"], *updated["dependencies"]]
-    # Generic entry retries may already have relinquished one or more leases.
-    # Keep every receipt. Only the final released application is a build swap.
-    updated["retired_deployments"] = [
-        *info.get("retired_deployments", []),
-        *updated.get("retired_deployments", []),
-        retired,
-    ]
-    slots = vars(sb).copy()
-    previous = object.__new__(type(sb))
-    previous.__dict__ = slots
-    # close() clears its own session jars. Never keep a previous identity on the replacement.
-    previous.info = dict(info)
-    previous.project = dict(project)
-    previous.issues = list(issues)
-    sb.__dict__ = {**vars(fresh), "info": info, "project": project, "issues": issues}
-    info.clear()
-    info.update(updated)
-    project.clear()
-    project.update(fresh.project)
-    issues[:] = fresh.issues
-    try:
-        cleanup = previous.close()
-    except Exception as exc:
-        cleanup = [type(exc).__name__]
-    retired["cleanup"] = "incomplete" if cleanup else "clean"
-    if cleanup:
-        issues.append("原实例退役不完整")
-
-
 def trial(sb, selected, prior, row):
     from . import environments, sandbox
 
@@ -424,6 +371,8 @@ def trial(sb, selected, prior, row):
             "新实例状态异常",
         )
         receipt.update(state="verified", finished=now())
+        from .deployment_swap import adopt
+
         adopt(sb, fresh)
         row.update(state="verified", result=digest(receipt))
     finally:

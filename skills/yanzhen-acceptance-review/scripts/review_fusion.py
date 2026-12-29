@@ -7154,6 +7154,10 @@ def replaced_application(env):
     prior=env.get("retired_deployments",[])
     check(isinstance(prior,list) and all(isinstance(x,dict) and x for x in prior),"无效的服务回收证据")
     swaps=[row for row in prior if "services" in row or "issues" in row]
+    if (env.get("recovered") or {}).get("kind")=="pair_frontend":
+        check("release_build" not in env and len(swaps)==1 and swaps[-1] is prior[-1]
+              and prior[-1].get("reason")=="pair_frontend","未找到唯一的界面替换记录")
+        return None
     if "release_build" not in env:
         check(not swaps,"未见发布却有替换实例")
         return None
@@ -7941,6 +7945,196 @@ def state_grammar(opt):
 # END WEB STATE GRAMMAR
 
 
+# BEGIN UI PAIR
+def pair_path(value):
+    return (
+        type(value) is str
+        and re.fullmatch(
+            r"/api/(?:[a-zA-Z][a-zA-Z0-9_-]{0,30}/)*[a-zA-Z][a-zA-Z0-9_-]{0,30}/?",
+            value,
+        )
+        is not None
+        and not re.search(
+            r"(?i)token|secret|auth|callback|hook|logout|signin|signout|login|register|signup|account|user|password|reset|cancel|activate|delete|remove|flush|execute|approve|send|download|upload|unsubscribe|install|confirm|purge|publish|purchase|import|export|check[-_]?out|notify|bill|payment|invite|privilege|permission|session|admin|billing|report|setup|config|health|ready|ping|diagnostic|metrics|debug|cron|sync|status|(?:^|/)[a-f0-9]{20}",
+            value,
+        )
+    )
+
+
+def pair_ui(root, rel):
+    if rel != "." and not web_entry_path(rel):
+        return
+    base = Path(rel)
+    pkg = json.loads(
+        web_entry_file(root, (base / "package.json").as_posix()),
+        object_pairs_hook=web_entry_object,
+    )
+    scripts = pkg.get("scripts", {})
+    key = "dev" if scripts.get("dev") else "start"
+    declared = scripts.get(key)
+    if (
+        not isinstance(declared, str)
+        or not re.fullmatch(
+            r"vite(?: (?:dev|serve))?(?: --host(?: (?:0\.0\.0\.0|localhost|127\.0\.0\.1))?)?(?: --port [0-9]{2,5})?(?: --strictPort)?",
+            declared,
+        )
+        or "pre" + key in scripts
+        or "post" + key in scripts
+        or not any(
+            pkg.get(k, {}).get("vite") for k in ("dependencies", "devDependencies")
+        )
+    ):
+        return
+    if rel != "." and (root / "package.json").is_file():
+        parent = json.loads(
+            web_entry_file(root, "package.json"), object_pairs_hook=web_entry_object
+        )
+        if parent.get("workspaces") or (root / "pnpm-workspace.yaml").is_file():
+            return
+    if any(
+        (root / base / f).exists()
+        for f in (
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "bun.lock",
+            "bun.lockb",
+            "pnpm-workspace.yaml",
+        )
+    ):
+        return
+    names = ["package.json", "package-lock.json", "index.html"]
+    files = {}
+    for name in names:
+        path = (base / name).as_posix()
+        files[path] = hashlib.sha256(web_entry_file(root, path)).hexdigest()
+    lock = json.loads(
+        web_entry_file(root, (base / "package-lock.json").as_posix()),
+        object_pairs_hook=web_entry_object,
+    )
+    if lock.get("lockfileVersion") not in (2, 3) or "node_modules/vite" not in lock.get(
+        "packages", {}
+    ):
+        return
+    return {
+        "directory": rel,
+        "launcher": key,
+        "files": files,
+        "mode": "vite",
+        "port": 5173,
+    }
+
+
+def pair_valid_reads(row, phase, path):
+    if (
+        not row
+        or not pair_path(path)
+        or row.get("path") != path
+        or row.get("phase") != phase
+    ):
+        return False
+    if not (
+        type(row.get("http")) is int
+        and row["http"] == 200
+        and type(row.get("contexts")) is str
+        and re.fullmatch(r"[a-f0-9]{32}", row["contexts"])
+        and type(row.get("reads")) is list
+        and row["reads"]
+    ):
+        return False
+    for event in row["reads"]:
+        if not (
+            set(event) == {"digest", "kind", "status", "size"}
+            and type(event["status"]) is int
+            and type(event["size"]) is int
+            and event["size"] >= 0
+            and re.fullmatch(r"[0-9a-f]{64}", event["digest"])
+        ):
+            return False
+        if phase == "initial":
+            if not (
+                event["kind"] == "missing"
+                and event["status"] in (404, 405, 502, 503, 504)
+                or event["kind"] == "html"
+                and event["status"] == 200
+                and event["size"]
+            ):
+                return False
+        elif (
+            event["kind"] not in ("object", "array")
+            or event["status"] != 200
+            or event["size"] < 2
+        ):
+            return False
+    return True
+
+
+def pair_final(initial, reads, path):
+    return bool(
+        pair_valid_reads(initial, "initial", path)
+        and type(reads) is list
+        and len(reads) == 2
+        and all(pair_valid_reads(r, "paired", path) for r in reads)
+        and len({r["contexts"] for r in [initial, *reads]}) == 3
+        and len({e["kind"] for row in reads for e in row["reads"]}) == 1
+        and not (
+            {e["digest"] for e in initial["reads"]}
+            & {e["digest"] for r in reads for e in r["reads"]}
+        )
+    )
+
+
+# END UI PAIR
+
+
+def verify_pair_receipt(env,row,opt,root=None):
+    check(set(opt)=={"kind","ui","backend","probe"} and opt["kind"]=="pair_frontend",
+          "服务组合类型不匹配")
+    ui,backend,probe=opt["ui"],opt["backend"],opt["probe"]
+    rel=ui["directory"]
+    obs=row["observed"]
+    original=obs["ready"]
+    old=original.get("ui")
+    check(old and not original["application"] and original["probe"]=="/" and original["status"]==200
+          and not original.get("partial") and obs["snapshot"]==env["snapshot"]
+          and pair_valid_reads(obs["missing"][probe],"initial",probe)
+          and [s["root"] for s in env["inferred_apps"] if s["name"]==old]==[rel]
+          and any(s["name"]==old and s["entry"]=="Vite dev" and s["source_readonly"] is True
+                  and s["port"]==5173 for s in row["before"]),
+          "原始界面及其读请求缺少依据")
+    check(set(ui)=={"directory","launcher","files","mode","port"} and ui["mode"]=="vite"
+          and ui["port"]==5173 and ui["launcher"] in ("dev","start")
+          and (rel=="." or web_entry_path(rel)) and rel!=backend["directory"]
+          and set(ui["files"])=={(Path(rel)/n).as_posix() for n in
+                                 ("package.json","package-lock.json","index.html")}
+          and all(re.fullmatch(r"[a-f0-9]{64}",v) for v in ui["files"].values())
+          and backend["runtime"] in ("ts-service","node-service"),
+          "前后端声明不符合组合要求")
+    if root is not None:
+        check(digest(pair_ui(root,rel))==digest(ui),"界面声明和源码不符")
+    check_web_entry(env,row,backend,root,paired=True)
+    trial=row["trial"]
+    if row["state"]=="blocked":
+        roll=row["rollback"]
+        check(roll["ready"]==original and isinstance(roll["cleanup"],list)
+              and isinstance(row["pair_reads"],list) and len(row["pair_reads"])<=2
+              and "error" in row, "组合失败未记录原实例和候选清理状态")
+        return
+    check(row["state"]=="ready" and "rollback" not in row and
+          pair_final(obs["missing"][probe],row["pair_reads"],probe),
+          "未对同一路径做两次独立浏览器读回")
+    leased=env["retired_deployments"][-1]
+    check(leased["reason"]=="pair_frontend" and leased["ready"]==original
+          and leased["services"]==row["before"] and leased["cleanup"] in ("clean","incomplete")
+          and not ({s["container"] for s in row["before"]} & {s["container"] for s in env["services"]}),
+          "缺少独立新建和原实例释放证据")
+    ui_service=next(s for s in env["services"] if s["name"]=="paired-ui")
+    check(ui_service["entry"]=="Vite dev" and ui_service["port"]==5173 and ui_service["workdir"]==rel
+          and ui_service["declaration"]==digest(ui) and ui_service["source_readonly"] is True and
+          any(d["stack"]=="js" and d.get("image")==ui_service["image"] and "package-lock.json" in d["files"]
+              and "package.json" in d["files"] for d in env["dependencies"][trial["dep_start"]:trial["dep_end"]]),
+          "未在候选服务中独立还原前端依赖")
+
+
 def check_data_services(env, row, opt, service):
     stage = row["data_services"]
     detail = {"binding","providers"}
@@ -7978,7 +8172,7 @@ def check_data_services(env, row, opt, service):
     check(set(stage)==detail,"数据源证据字段不符")
 
 
-def check_web_entry(env,row,act,root=None):
+def check_web_entry(env,row,act,root=None,*,paired=False):
     stateful = act["kind"]=="web_state"
     fields = {"kind","protocol","directory","launcher","chain","runtime","argv","port",
               "installation","lock","files","purpose","parity"}
@@ -8035,16 +8229,24 @@ def check_web_entry(env,row,act,root=None):
     live=row["processes"]
     services=env["services"]
     required={"application","yz-edge"}
+    if paired:
+        required.add("paired-ui")
     if stateful:
         required.update(x["service"] for x in act["providers"])
     check(len(live)==len(services)==len(required) and {r["service"] for r in live}=={r["name"] for r in services}==required
           and all(r["running"] is True and r["oom"] is False and r["exit_code"]==0 for r in live)
           and row["response"]==env["ready"] and row["response"]["application"]=="application"
-          and not row["response"].get("ui"),"未核实服务和网关进程或 HTTP 响应")
+          and row["response"].get("ui")==("paired-ui" if paired else None),"未核实服务和网关进程或 HTTP 响应")
     ready=row["response"]
     history=env["readiness_history"][-1]
     status=ready.get("status")
-    if ready.get("partial"):
+    if paired:
+        observed=not ready.get("partial") and status==200 and (
+            ready.get("probe")=="/openapi.json" and history.get("200",0)>0 or
+            ready.get("probe") in ("/api/","/api/v1/","/api/v2/",row["pair_reads"][0]["path"])
+            and any(x.get("path")==ready.get("probe") and x.get("status")==200
+                    and x.get("usable") is True for x in env.get("fallback_probes",[])))
+    elif ready.get("partial"):
         observed=status==200 and any(x.get("path")==ready.get("probe") and x.get("status")==200
                     and x.get("usable") is True for x in env.get("fallback_probes",[]))
     else:
@@ -8124,6 +8326,9 @@ def verify_recovery_trial(env, row, action):
         check(row["state"]==("seeded" if changed else "unconfirmed"),"未核实基础数据变化")
         return
     check(row["state"] not in {"seeded","present","unconfirmed"},"初始化记录指向其他操作")
+    if kind=="pair_frontend":
+        check(trial,"缺少组合试运行区间")
+        verify_pair_receipt(env,row,action)
     if kind in ("web_entry","web_state"):
         check(trial,"缺少服务执行区间")
         check_web_entry(env,row,action)
@@ -8893,6 +9098,8 @@ def verify_deployment_sources(root,p):
         n=row.get("selection",{}).get("choice")
         if not n:continue
         opt=numbered(row["options"],n)
+        if opt["kind"]=="pair_frontend":
+            verify_pair_receipt(env,row,opt,root)
         if opt["kind"] in ("web_entry","web_state"):
             check_web_entry(env,row,opt,root)
         if opt["kind"]=="reference_group":
@@ -8926,6 +9133,10 @@ def verify_recovery(s, p):
     verify_fixture_binding(p,env,history)
     published=[r for r in history if r.get("selection",{}).get("choice") and r["state"]=="verified"
                and numbered(r["options"],r["selection"]["choice"])["kind"]=="release_assets"]
+    paired=[r for r in history if r.get("selection",{}).get("choice") and r["state"]=="ready"
+            and numbered(r["options"],r["selection"]["choice"])["kind"]=="pair_frontend"]
+    check(len(paired)==int((env.get("recovered") or {}).get("kind")=="pair_frontend"),
+          "服务组合缺少唯一模型选择")
     check(len(published)==int(replaced_application(env) is not None),
           "缺少模型选择或原部署回执")
     prepared=[row["landing"]["path"] for row in history if "landing" in row and row.get("state")=="seeded"
