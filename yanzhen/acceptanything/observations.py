@@ -70,6 +70,8 @@ def scoped(state):
     facts.extend(share_facts(state.get("share_report"), parent))
     from .query_contract import query_facts
     facts.extend(query_facts(state.get("query_result"), parent))
+    from .response_contract import rc_facts
+    facts.extend(rc_facts(state.get("response_review"), parent))
     sample = state.get("preference_result")
     kind = auth.get("browser_preference", {})
     if sample and sample.get("parent")==parent and sample.get("contract")==digest(kind.get("contract")) and sample.get("chain")==digest(sample.get("sessions")):

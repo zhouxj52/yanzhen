@@ -1053,6 +1053,14 @@ class Job:
 
                 # The execution policy binds goals and operations regardless of provider.
                 plan["pilot"] = mandate(self.scope.report, self.target, detailed=True, pathways=True)
+                from .response_contract import rc_policy
+
+                try:
+                    if response_rules := rc_policy(plan, self.scope.root.resolve()):
+                        plan["responses"] = response_rules
+                except (OSError, ValueError, KeyError, AttributeError, TypeError, RecursionError) as exc:
+                    self.gap("responses", "无法冻结响应规范 " + type(exc).__name__, kind="planning")
+
                 from .surfaces import surface_policy
                 if policy := surface_policy(plan):
                     plan["surface"] = policy
@@ -1306,6 +1314,18 @@ class Job:
         try:
             await self.frozen_business()
         finally:
+            if self.auto and not asyncio.current_task().cancelling() and self.state["plan"].get("responses"):
+                from .response_contract import reconcile
+
+                try:
+                    report = await asyncio.to_thread(reconcile, self.state, self.state["plan"])
+                    self.state["response_review"] = report
+                    for group in report["samples"]:
+                        if group["state"] in ("difference", "incomplete"):
+                            self.gap("responses", group["case"] + " 接口响应与声明存在差异或证据不足", kind="review")
+                    save(self.state)
+                except Exception as exc:
+                    self.gap("responses", "响应核对异常 " + type(exc).__name__, kind="execution")
             if comparison:
                 try:
                     if not asyncio.current_task().cancelling():

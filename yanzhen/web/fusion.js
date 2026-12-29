@@ -810,6 +810,29 @@ function recoveryPanel(s) {
       '<p class="muted">只比较本次返回的列表。两个普通账号的差异不能单独证明权限规则。</p>'+
       details("身份准备与模型记录",{plan:peer,registration:report?.onboarding})+'</div>');
   }
+  const replies=s.plan?.responses;
+  if(replies?.checks?.length){
+    const states={matched:"已核对项一致",partial:"部分字段可核对",difference:"有差异，待复核",
+      incomplete:"证据不足",unsupported:"声明暂不支持"};
+    const labels={status:"状态码",type:"类型",required:"缺少必填字段",minLength:"最短长度",maxLength:"最长长度"};
+    const samples=replies.checks.map(rule=>{
+      const sample=s.response_review?.samples?.find(row=>row.case===rule.case);
+      const events=(sample?.events||[]).map(ev=>{
+        const target=rule.rules?.[ev.method],diffs=(ev.differences||[]).map(diff=>{
+          const actual=diff.keyword==="required"?"":("，实际 "+diff.actual);
+          return "<p>"+esc(diff.path+" · "+labels[diff.keyword]+" "+diff.expected+actual)+"</p>";
+        }).join("");
+        return '<p>'+esc([ev.step,ev.method,ev.status&&"HTTP "+ev.status,
+          ev.checked+" 项核对",states[ev.state],ev.withheld&&ev.withheld+" 项无法复核"].filter(Boolean).join(" · "))+
+          '</p>'+diffs+'<p class="muted">'+esc(target?.pointer)+'</p>';
+      }).join("");
+      const status=states[sample?.state]||(s.finished||s.interruption?"未完成":"待核对");
+      return '<details><summary>'+esc([rule.case,rule.path,status].join(" · "))+'</summary><p>'+esc(rule.source)+'</p>'+
+        events+details("冻结的响应规范与证据编号",{rule,sample})+'</details>';
+    }).join("");
+    html+=card("接口响应核对",'<div class="basis">'+samples+
+      '<p class="muted">仅核对本次响应的状态码、字段类型、必填项和字符串长度。未解析的规则和已脱敏值单独保留。</p></div>');
+  }
   const queries=s.automation?.query_trials;
   if(queries) {
     const labels={matched:"样本与对照一致",filtered_samples:"限定检索一致 · 未核实全量", difference:"检索结果有差异，待复核", unstable:"前后响应不一致",
