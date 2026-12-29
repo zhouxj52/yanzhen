@@ -7843,6 +7843,1016 @@ def verify_go_vite(p, root=None):
               and ref["output"]==spec["output"] and ref["expected_embed_sha256"]==spec["expected"]
               and service["entry"]=="go build "+spec["entry"] and service["stages"]==["compile","serve"],
               "Go 服务引用了其他入口或未经核实的前端构建")
+_FLASK_DB = {"SQLALCHEMY_DATABASE_URI", "DATABASE_URL", "DATABASE_URI"}
+_FLASK_CACHE = {
+    "REDIS_URL",
+    "REDIS_CACHE_URL",
+    "CACHE_REDIS_URL",
+    "CELERY_BROKER_URL",
+    "CELERY_BROKER",
+    "BROKER_URL",
+}
+_FLASK_STORAGE = {"STORAGE_BACKENDS", "ATTACHMENT_STORAGE"}
+_FLASK_DEFAULTS = {"DEFAULT_TIMEZONE", "DEFAULT_LOCALE"}
+_FLASK_FIELDS = (
+    _FLASK_DB
+    | _FLASK_CACHE
+    | _FLASK_STORAGE
+    | _FLASK_DEFAULTS
+    | {
+        "SECRET_KEY",
+        "BASE_URL",
+        "PUBLIC_URL",
+        "SITE_URL",
+        "EXTERNAL_URL",
+        "CACHE_DIR",
+        "TEMP_DIR",
+        "LOG_DIR",
+        "UPLOAD_FOLDER",
+        "DATA_DIR",
+        "MEDIA_ROOT",
+        "NO_REPLY_EMAIL",
+        "SUPPORT_EMAIL",
+        "ADMIN_EMAIL",
+        "DEFAULT_FROM_EMAIL",
+    }
+)
+_FLASK_EXTENSIONS = {
+    "unaccent",
+    "pg_trgm",
+    "uuid-ossp",
+    "citext",
+    "hstore",
+    "pgcrypto",
+    "btree_gist",
+    "btree_gin",
+}
+_FLASK_REF = r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*:[a-zA-Z_]\w*"
+_FLASK_VERSION = r"[1-9][0-9]?(?:\.[0-9]+){0,2}(?:-alpine(?:[0-9.]+)?)?"
+_FLASK_VARIABLE = r"[A-Z][A-Z0-9_]*_(?:CONFIG|SETTINGS)(?:_FILE|_PATH)?"
+_FLASK_DOC = (
+    r"(?i)(?:readme|development|contributing|install|setup|getting[-_]started)(?:\.(?:md|rst|txt))?"
+)
+
+
+def _flask_sha(text):
+    return isinstance(text, str) and re.fullmatch("[0-9a-f]{64}", text)
+
+
+def _flask_image(text):
+    return isinstance(text, str) and re.fullmatch("sha256:[0-9a-f]{64}", text)
+
+
+def _flask_config(cfg, tree=None):
+    import ast
+
+    fields = cfg["fields"]
+    names = set(fields)
+    var = cfg["variable"]
+    check(
+        set(cfg) == {"fields", "defaults", "variable"}
+        and fields == sorted(names)
+        and names <= _FLASK_FIELDS
+        and len(names & _FLASK_DB) == 1
+        and "SECRET_KEY" in names
+        and (not names & _FLASK_STORAGE or _FLASK_STORAGE <= names)
+        and isinstance(cfg["defaults"], dict)
+        and set(cfg["defaults"]) == names & _FLASK_DEFAULTS
+        and all(
+            re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_+-]*(?:/[a-zA-Z][a-zA-Z0-9_+-]*)*", v)
+            for v in cfg["defaults"].values()
+        )
+        and re.fullmatch(_FLASK_VARIABLE, var)
+        and not var.startswith(("PYTHON", "LD_", "PIP_", "FLASK_")),
+        "Flask 配置字段或外部配置变量无效",
+    )
+    if tree is None:
+        return
+    variables = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Subscript) and ast.unparse(n.value) == "os.environ":
+            x = n.slice
+        elif (
+            isinstance(n, ast.Call)
+            and n.args
+            and ast.unparse(n.func) in ("os.getenv", "os.environ.get")
+        ):
+            x = n.args[0]
+        else:
+            continue
+        if (
+            isinstance(x, ast.Constant)
+            and isinstance(x.value, str)
+            and re.fullmatch(_FLASK_VARIABLE, x.value)
+            and not x.value.startswith(("PYTHON", "LD_", "PIP_", "FLASK_"))
+        ):
+            variables.add(x.value)
+    assignments = [
+        (n.targets[0].id, n.value)
+        for n in tree.body
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
+    ]
+    required = [
+        v
+        for k, v in assignments
+        if k in ("REQUIRED_KEYS", "REQUIRED_SETTINGS", "REQUIRED_CONFIG_KEYS", "REQUIRED_CONFIG")
+    ]
+    check(
+        variables == {var}
+        and len(required) == 1
+        and isinstance(required[0], (ast.Set, ast.List, ast.Tuple))
+        and sorted(x.value for x in required[0].elts if isinstance(x, ast.Constant)) == fields
+        and len(required[0].elts) == len(fields),
+        "Flask 必填字段或环境变量与源码不符",
+    )
+    defaults = {}
+    for k, v in assignments:
+        if k not in ("DEFAULTS", "DEFAULT_SETTINGS", "DEFAULT_CONFIG") or not isinstance(v, ast.Dict):
+            continue
+        for key, val in zip(v.keys, v.values):
+            if isinstance(key, ast.Constant) and key.value in names:
+                check(key.value not in defaults, "Flask 默认配置来源重复")
+                defaults[key.value] = val
+    for key, value in cfg["defaults"].items():
+        check(
+            isinstance(defaults.get(key), ast.Constant) and defaults[key].value == value,
+            "Flask 默认值已替换",
+        )
+    if names & _FLASK_STORAGE:
+        stores = defaults.get("STORAGE_BACKENDS")
+        choice = defaults.get("ATTACHMENT_STORAGE")
+        check(
+            isinstance(stores, ast.Dict)
+            and len(stores.keys) == 1
+            and isinstance(stores.keys[0], ast.Constant)
+            and stores.keys[0].value == "default"
+            and isinstance(stores.values[0], ast.Constant)
+            and isinstance(stores.values[0].value, str)
+            and stores.values[0].value.startswith("fs:/")
+            and isinstance(choice, ast.Constant)
+            and choice.value == "default",
+            "静态存储声明未核实",
+        )
+
+
+def _flask_module(paths, module):
+    check(re.fullmatch(r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*", module, re.ASCII), "Flask 模块无效")
+    candidates = [
+        base + module.replace(".", "/") + suffix
+        for base in ("", "src/")
+        for suffix in (".py", "/__init__.py")
+    ]
+    found = [k for k in candidates if k in paths]
+    check(len(found) == 1, "Flask 工厂或命令缺少唯一来源")
+    return found[0]
+
+
+def _flask_simple_scripts(text):
+    check(chr(34) * 3 not in text and chr(39) * 3 not in text, "多行 TOML 声明需要 Python 3.11 复核")
+    scripts = {}
+    seen = active = False
+    for line in text.splitlines():
+        row = line.partition("#")[0].strip()
+        if not row:
+            continue
+        if row.startswith("["):
+            active = row == "[project.scripts]"
+            check(not (seen and active), "CLI 表重复")
+            seen |= active
+        elif active:
+            match = re.fullmatch(r"""([A-Za-z][\w-]*)\s*=\s*(["'])([\w.:]+)\2""", row, re.ASCII)
+            check(match and match[1] not in scripts, "CLI 声明有歧义，请用 Python 3.11 复核")
+            scripts[match[1]] = match[3]
+    return scripts
+
+
+def _flask_cli(opt, root):
+    """Trace the declared console script and its factory without importing application code."""
+    import ast
+
+    paths = opt["sources"]
+    name, group, operation = opt["command"]
+    text = (root / "pyproject.toml").read_text(encoding="utf-8-sig")
+    # Python 3.10 has no tomllib. Only accept plain, literal script declarations there.
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        scripts = _flask_simple_scripts(text)
+    else:
+        scripts = tomllib.loads(text)["project"]["scripts"]
+    check(
+        scripts.get(name) == opt["cli"] and list(scripts.values()).count(opt["cli"]) == 1,
+        "Flask 脚本与 CLI 声明不符",
+    )
+    lines = (root / opt["document"]).read_text(errors="replace").splitlines()
+    tick = chr(96)
+    line = opt["line"]
+    check(
+        line <= len(lines)
+        and tick + " ".join(opt["command"]) + tick in lines[line - 1]
+        and not re.search(
+            r"\b(?:never|avoid|not|deprecated|obsolete|reset|drop|destroy|delete)\b|不要|禁止|弃用",
+            lines[line - 1],
+            re.IGNORECASE,
+        ),
+        "Flask 初始化命令与文档行不符",
+    )
+
+    def load(module):
+        path = _flask_module(paths, module)
+        return ast.parse((root / path).read_bytes()).body
+
+    module, cli = opt["cli"].split(":")
+    groups = [
+        d
+        for n in load(module)
+        if isinstance(n, ast.FunctionDef) and n.name == group
+        for d in n.decorator_list
+        if isinstance(d, ast.Call) and ast.unparse(d.func) == cli + ".group"
+    ]
+    check(len(groups) == 1, "Flask 命令组未注册")
+    lazy = [k.value for k in groups[0].keywords if k.arg == "import_name"]
+    target, handler = module, group
+    if lazy:
+        check(
+            len(lazy) == 1
+            and isinstance(lazy[0], ast.Constant)
+            and re.fullmatch(_FLASK_REF, lazy[0].value, re.ASCII),
+            "Flask 延迟注册不明确",
+        )
+        target, handler = lazy[0].value.split(":")
+        check(target.split(".")[0] == module.split(".")[0], "Flask 命令指向其他包")
+    check(_flask_module(paths, target) == opt["declaration"], "Flask 命令处理器来源不符")
+
+    def no_args(n):
+        return (
+            len(n.args.args) + len(n.args.posonlyargs) == len(n.args.defaults)
+            and None not in n.args.kw_defaults
+        )
+
+    commands = [
+        n
+        for n in load(target)
+        if isinstance(n, ast.FunctionDef)
+        and n.name == operation.replace("-", "_")
+        and no_args(n)
+        and any(
+            isinstance(d, ast.Call)
+            and ast.unparse(d.func) == handler + ".command"
+            and not d.args
+            and not d.keywords
+            for d in n.decorator_list
+        )
+    ]
+    check(len(commands) == 1, "建库命令未注册或要求附加参数")
+
+    def bind(node, mod, local=()):
+        ref = ast.unparse(node) if node else ""
+        key, dot, suffix = ref.partition(".")
+        package = mod if _flask_module(paths, mod).endswith("/__init__.py") else mod.rpartition(".")[0]
+        imported = {}
+        for stmt in [*load(mod), *local]:
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    k = alias.asname or alias.name.split(".")[0]
+                    imported[k] = alias.name if alias.asname else k
+            if isinstance(stmt, ast.ImportFrom):
+                base = stmt.module or ""
+                if stmt.level:
+                    prefix = package.split(".")
+                    base = ".".join(prefix[: len(prefix) + 1 - stmt.level] + ([base] if base else []))
+                for alias in stmt.names:
+                    imported[alias.asname or alias.name] = base + "." + alias.name
+        return imported.get(key, mod + "." + key) + dot + suffix
+
+    def lookup(ref):
+        mod, _, symbol = ref.rpartition(".")
+        nodes = [
+            n
+            for n in load(mod)
+            if getattr(n, "name", None) == symbol
+            or isinstance(n, (ast.Assign, ast.AnnAssign))
+            and lhs(n) == symbol
+        ]
+        check(len(nodes) == 1, "Flask 入口声明不唯一")
+        return mod, nodes[0]
+
+    def lhs(node):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            return getattr(node.targets[0], "id", None)
+        if isinstance(node, ast.AnnAssign):
+            return getattr(node.target, "id", None)
+
+    def keyword(call, key):
+        return next((k.value for k in call.keywords if k.arg == key), None)
+
+    _, definition = lookup(module + "." + cli)
+    if isinstance(definition, ast.FunctionDef):
+        groups = [
+            n
+            for n in definition.decorator_list
+            if isinstance(n, ast.Call) and bind(n.func, module) == "click.group"
+        ]
+        check(len(groups) == 1, "CLI 组声明缺失")
+        call = groups[0]
+        ref = bind(keyword(call, "cls"), module)
+    else:
+        call = definition.value
+        check(isinstance(call, ast.Call), "Flask CLI 实例缺失")
+        ref = bind(call.func, module)
+    if ref != "flask.cli.FlaskGroup":
+        module, subclass = lookup(ref)
+        check(
+            isinstance(subclass, ast.ClassDef)
+            and len(subclass.bases) == 1
+            and not subclass.decorator_list
+            and bind(subclass.bases[0], module) == "flask.cli.FlaskGroup"
+            and not keyword(call, "create_app"),
+            "Flask CLI 类型不符",
+        )
+        constructors = [
+            s.value
+            for n in subclass.body
+            if isinstance(n, ast.FunctionDef) and n.name == "__init__"
+            for s in n.body
+            if isinstance(s, ast.Expr)
+            and isinstance(s.value, ast.Call)
+            and ast.unparse(s.value.func) == "super().__init__"
+        ]
+        check(len(constructors) == 1, "Flask CLI 工厂未绑定")
+        call = constructors[0]
+    factory = bind(keyword(call, "create_app"), module)
+    visited = set()
+    while factory not in visited:
+        visited.add(factory)
+        mod, fn = lookup(factory)
+        check(
+            isinstance(fn, ast.FunctionDef)
+            and not fn.decorator_list
+            and no_args(fn)
+            and isinstance(fn.body[-1], ast.Return),
+            "Flask 工厂签名无效",
+        )
+        expr = fn.body[-1].value
+        if isinstance(expr, ast.Name):
+            values = [n.value for n in fn.body if lhs(n) == expr.id]
+            check(len(values) == 1, "Flask 工厂返回值不明确")
+            expr = values[0]
+        check(isinstance(expr, ast.Call), "Flask 工厂没有构造实例")
+        created = bind(expr.func, mod, fn.body)
+        if mod + ":" + fn.name + "()" == opt["entry"]:
+            break
+        check(
+            not expr.args
+            and not expr.keywords
+            and all(
+                isinstance(n, (ast.Import, ast.ImportFrom))
+                or isinstance(n, ast.Expr)
+                and isinstance(n.value, ast.Constant)
+                and isinstance(n.value.value, str)
+                for n in fn.body[:-1]
+            ),
+            "Flask 工厂转发关系不明确",
+        )
+        factory = created
+    else:
+        raise ValueError("Flask 工厂存在循环引用")
+    queue, visited = [created], set()
+    while queue:
+        ref = queue.pop()
+        if ref in {"flask.Flask", "flask.app.Flask"}:
+            check(
+                not any(
+                    (root / prefix / leaf).exists()
+                    for prefix in ("", "src")
+                    for leaf in ("flask.py", "flask/__init__.py")
+                ),
+                "Flask 被项目本地模块遮蔽",
+            )
+            return
+        if ref not in visited:
+            visited.add(ref)
+            try:
+                mod, cls = lookup(ref)
+            except ValueError:
+                continue
+            if isinstance(cls, ast.ClassDef) and not cls.decorator_list:
+                queue.extend(bind(base, mod) for base in cls.bases)
+    raise ValueError("工厂没有返回 Flask 实例")
+
+
+def _flask_ci(opt, root):
+    """Read the job's own steps and services; do not combine unrelated jobs."""
+    import shlex
+    from itertools import pairwise
+
+    providers, extensions = set(), set()
+    for path in opt["sources"]:
+        if not path.startswith(".github/workflows/"):
+            continue
+        text = (root / path).read_text(encoding="utf-8-sig")
+        lines = [s.rstrip() for s in text.splitlines() if s.strip() and not s.lstrip().startswith("#")]
+        spans = [i for i, line in enumerate(lines) if re.fullmatch(r"\s*jobs:\s*", line)]
+        check(len(spans) == 1, "CI 服务缺少可核对的任务范围")
+        start = spans[0] + 1
+        check(start < len(lines), "CI 无任务")
+        indent = len(lines[start]) - len(lines[start].lstrip())
+        offsets = [i for i, s in enumerate(lines) if i >= start and len(s) - len(s.lstrip()) <= indent]
+        offsets.append(len(lines))
+        bound = False
+        for i, j in pairwise(offsets):
+            steps, service_lines = [], []
+            service_indent = run_indent = None
+            for line in lines[i + 1 : j]:
+                depth = len(line) - len(line.lstrip())
+                if service_indent is not None and depth <= service_indent:
+                    service_indent = None
+                if run_indent is not None and depth <= run_indent:
+                    run_indent = None
+                if re.match(r"^\s+services\s*:", line):
+                    service_indent = depth
+                if service_indent is not None:
+                    service_lines.append(line)
+                run = re.match(r"^\s+(?:-\s+)?run\s*:\s*(.*)", line)
+                if run:
+                    run_indent = line.index("run")
+                    steps.append(run[1].strip())
+                elif run_indent is not None:
+                    steps.append(line.strip())
+            block = "\n".join(steps)
+            if not service_lines or not re.search(r"\bpytest\b", block):
+                continue
+            images = re.findall(
+                r"""(?:^|[\s,{])(?:image|[a-z][\w-]*)\s*:\s*["']?(?:(?:docker\.io/|mirror\.gcr\.io/)(?:library/)?)?(postgres|redis):("""
+                + _FLASK_VERSION
+                + r""")(?=$|[\s,"'}])""",
+                "\n".join(service_lines),
+                re.MULTILINE,
+            )
+            services = dict(images)
+            check(len(images) == len(services), "数据库或缓存服务定义重复")
+            if "postgres" not in services:
+                continue
+            redis = services.get("redis")
+            if not redis and re.search(
+                r"\b(?:apt-get|apt|apk)\s+(?:install|add)\b.*\bredis-server\b", block
+            ):
+                redis = "7.4-alpine"
+            if opt["redis"] and not redis:
+                continue
+            bound = True
+            providers.add((services["postgres"], redis if opt["redis"] else None))
+            local = set()
+            for step in steps:
+                if not re.search(r"(?i)\bCREATE\s+EXTENSION\b", step):
+                    continue
+                argv = shlex.split(step, comments=True)
+                check(
+                    len(argv) >= 3 and argv[0] == "psql" and argv[-2] in ("-c", "--command"),
+                    "扩展声明缺少明确的数据库命令",
+                )
+                match = re.fullmatch(
+                    r'(?i)CREATE\s+EXTENSION\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"([-\w]+)"|(\w+))\s*;?',
+                    argv[-1].strip(),
+                )
+                check(match, "扩展命令含额外语句")
+                local.add(match[1] or match[2].lower())
+            if local:
+                check(not extensions or extensions == local, "测试任务声明了不同的扩展")
+                extensions.update(local)
+        check(bound, "CI 服务与测试命令不属于同一任务")
+    check(
+        providers == {(opt["postgres"], opt["redis"])} and sorted(extensions) == opt["extensions"],
+        "数据库、缓存或扩展声明不符",
+    )
+
+
+def _flask_option(opt, env, root=None, manifest=None):
+    keys = {
+        "kind",
+        "version",
+        "snapshot",
+        "runtime",
+        "parity",
+        "entry",
+        "cli",
+        "command",
+        "document",
+        "line",
+        "declaration",
+        "settings",
+        "config",
+        "postgres",
+        "redis",
+        "extensions",
+        "sources",
+    }
+    check(
+        set(opt) == keys
+        and opt["kind"] == "flask_services"
+        and type(opt["version"]) is int
+        and opt["version"] == 1
+        and opt["parity"] == "unverified"
+        and _flask_image(opt["runtime"])
+        and _flask_sha(opt["snapshot"])
+        and opt["snapshot"] == env["snapshot"],
+        "Flask 候选版本或快照错误",
+    )
+    _flask_config(opt["config"])
+    cache = bool(_FLASK_CACHE & set(opt["config"]["fields"]))
+    check(
+        re.fullmatch(_FLASK_VERSION, opt["postgres"])
+        and (opt["redis"] is not None) == cache
+        and (not cache or re.fullmatch(_FLASK_VERSION, opt["redis"]))
+        and opt["extensions"] == sorted(set(opt["extensions"]))
+        and set(opt["extensions"]) <= _FLASK_EXTENSIONS,
+        "Flask 服务版本或扩展授权错误",
+    )
+    cmd = opt["command"]
+    check(
+        isinstance(cmd, list)
+        and len(cmd) == 3
+        and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*", cmd[0])
+        and cmd[1] in ("db", "database")
+        and cmd[2] in ("prepare", "init", "init-db", "create", "create-all")
+        and re.fullmatch(_FLASK_REF, opt["cli"], re.ASCII)
+        and re.fullmatch(_FLASK_REF + r"\(\)", opt["entry"], re.ASCII)
+        and positive_id(opt["line"])
+        and re.fullmatch(_FLASK_DOC, opt["document"]),
+        "Flask 命令、行号或入口不合规",
+    )
+    files = opt["sources"]
+    check(
+        isinstance(files, dict)
+        and {"pyproject.toml", opt["settings"], opt["declaration"], opt["document"]} <= files.keys()
+        and any(re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", k) for k in files)
+        and all(
+            k in ("pyproject.toml", opt["document"])
+            or re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", k)
+            or re.fullmatch(r"(?:[a-zA-Z_]\w*/)*[a-zA-Z_]\w*\.py", k)
+            for k in files
+        ),
+        "Flask 来源清单缺少声明或含无关输入",
+    )
+    verify_attested_paths(files, root)
+    if manifest is not None:
+        check(
+            all(manifest.get(k, {}).get("sha256") == v for k, v in files.items()),
+            "Flask 来源与归档快照不符",
+        )
+    for field in ("entry", "cli"):
+        _flask_module(files, opt[field].split(":")[0])
+    pkg = opt["cli"].split(":")[0].split(".")[0]
+    settings = Path(opt["settings"])
+    check(
+        settings.name in ("config.py", "configuration.py", "settings.py", "defaults.py")
+        and not set(settings.parts) & {"vendor", "tests", "test", "fixtures", "examples"}
+        and any(settings.is_relative_to(Path(prefix) / pkg) for prefix in ("", "src"))
+        and opt["declaration"].endswith(".py"),
+        "Flask 配置与声明路径无效",
+    )
+    if root is not None:
+        import ast
+
+        root = Path(root).resolve(strict=True)
+        check(
+            all((root / path).resolve(strict=True) == root / path for path in files),
+            "Flask 声明不允许跨链接读取",
+        )
+        try:
+            _flask_config(opt["config"], ast.parse((root / settings).read_bytes()))
+            _flask_cli(opt, root)
+            _flask_ci(opt, root)
+        except (SyntaxError, AttributeError) as exc:
+            raise ValueError("Flask 配置或启动声明无法解析") from exc
+
+
+def _flask_runtime(env, opt, bound, source, manifest):
+    deps = env["dependencies"][:bound]
+    found = False
+    resolution = None
+    for item in deps:
+        if item.get("stack") != "py":
+            continue
+        if item.get("source") == "resolution":
+            resolution = item
+        if item.get("source") in ("cached", "built") and item.get("image") == opt["runtime"]:
+            check(
+                item["files"] == ["requirements.txt"]
+                and _flask_sha(item["manifest"])
+                and resolution
+                and resolution.get("profile") in ("runtime", "full")
+                and resolution.get("directory", ".") == "."
+                and _flask_sha(resolution["manifest_sha256"])
+                and resolution["sources"].get("pyproject.toml") == opt["sources"]["pyproject.toml"],
+                "Flask 镜像与 Python 清单不一致",
+            )
+            verify_attested_paths(resolution["sources"], source)
+            if manifest is not None:
+                check(
+                    all(
+                        manifest.get(k, {}).get("sha256") == v for k, v in resolution["sources"].items()
+                    ),
+                    "Python 依赖来源与快照不符",
+                )
+            found = True
+    check(found, "Flask 运行镜像没有对应的依赖准备记录")
+
+
+def _flask_provider(service, kind, version, deps, required):
+    requested = kind + ":" + version
+    actual = service["provider"]
+    check(
+        service["requested"] == requested and service["source_readonly"] is False,
+        "Flask 数据服务与指定镜像不符",
+    )
+    if actual not in (requested, "mirror.gcr.io/library/" + requested):
+        check(
+            re.fullmatch("yz-runtime:[a-f0-9]{64}", actual)
+            and any(
+                item.get("source") == "oci-bridge"
+                and item.get("stack") == "runtime"
+                and item.get("state") == "confirmed"
+                and item.get("requested") == requested
+                and item.get("tag") == actual
+                and item.get("image") == service["image"]
+                for item in deps
+            ),
+            "Flask 数据服务的镜像桥接回执缺失",
+        )
+    probe = service["probe"]
+    check(
+        set(probe) == {"state", "method", "attempts", "timeouts", "duration_ms"}
+        and probe["method"] == ("database-query" if kind == "postgres" else "ping")
+        and all(state_tables(probe[k]) for k in ("attempts", "timeouts", "duration_ms"))
+        and probe["attempts"] > 0
+        and probe["attempts"] >= probe["timeouts"]
+        and (
+            (probe["state"] == "ready" and probe["attempts"] > probe["timeouts"])
+            or (not required and probe["state"] in ("detached", "exited", "oom", "timeout"))
+        ),
+        "Flask 数据服务探测未完成或失败被误记为就绪",
+    )
+
+
+def _flask_ready(env, receipt, row, origin, plan):
+    ready = env["ready"]
+    check(
+        digest(ready) == digest(row["response"]) == digest(receipt["response"])
+        and ready["application"] == "application"
+        and ready["ui"] is None
+        and type(ready["status"]) is int
+        and set(ready)
+        in (
+            {"application", "ui", "status", "probe"},
+            {"application", "ui", "status", "probe", "partial"},
+        ),
+        "Flask 就绪回执与本轮 HTTP 响应不一致",
+    )
+    history = env["readiness_history"][-1]
+    if "partial" in ready:
+        check(
+            ready["partial"] is True
+            and ready["status"] == 200
+            and ready["probe"] in ("/api/", "/api/v1/", "/api/v2/", "/admin/login/", "/openapi.json")
+            and any(
+                item.get("path") == ready["probe"]
+                and item.get("status") == 200
+                and item.get("usable") is True
+                for item in env.get("fallback_probes", [])
+            ),
+            "Flask 备用入口未核实",
+        )
+    else:
+        status = ready["status"]
+        check(
+            ready["probe"] == "/"
+            and positive_id(history.get(str(status)))
+            and (
+                status == 200
+                or status in (301, 302, 303, 307, 308)
+                and positive_id(history.get("redirect_200"))
+                and history.get("landing", {}).get("status") == 200
+            ),
+            "Flask 主页未独立读回",
+        )
+    target = plan.get("target") or {}
+    url = target.get("base_url")
+    check(
+        url
+        and url == plan["input"]["url"]
+        and re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}/", url)
+        and 0 < urlsplit(url).port < 65536
+        and sha(url.encode()) == origin["lease_sha256"]
+        and target["environment"] == "test"
+        and target["authorized"] is True
+        and target["project_id"] == plan["project"]["id"],
+        "Flask 网关授权未绑定本轮隔离目标",
+    )
+
+
+def _flask_trial(plan, env, row, opt, place):
+    from datetime import datetime
+
+    trial = row["trial"]
+    rows = trial["flask_service_rows"]
+    receipt = place.get("flask_initialization")
+    origin = place.get("flask_origin")
+    start, end = trial["dep_start"], trial["dep_end"]
+    check(
+        type(start) is int
+        and type(end) is int
+        and 0 <= start <= end <= len(env["dependencies"])
+        and set(trial)
+        == {
+            "dep_start",
+            "dep_end",
+            "duration_ms",
+            "started",
+            "ended",
+            "services",
+            "flask_proof",
+            "flask_service_rows",
+        }
+        and state_tables(trial["duration_ms"])
+        and datetime.fromisoformat(trial["started"]) <= datetime.fromisoformat(trial["ended"])
+        and isinstance(rows, list)
+        and digest(rows) == trial["services"]
+        and trial["flask_proof"] == digest([opt, receipt, origin, rows]),
+        "Flask 试运行时段或冻结证据不符",
+    )
+    ready = row["state"] == "ready"
+    check(
+        (ready and "error" not in row and place is env)
+        or (
+            row["state"] == "blocked"
+            and "response" not in row
+            and re.fullmatch("[a-zA-Z_][a-zA-Z0-9_]*", row["error"])
+        ),
+        "Flask 试运行终态不明确",
+    )
+    if receipt is None:
+        # Refusal before network allocation/verification is a possible failure.
+        check(
+            not ready and origin is None and (not rows or digest(rows) == digest(row["before"])),
+            "没有分配凭据却记录已启动的 Flask 服务",
+        )
+        return
+    check(
+        receipt["plan"] == digest(opt)
+        and receipt["runtime"] == opt["runtime"]
+        and receipt["isolation"] == "fresh"
+        and receipt["application"] == "application"
+        and receipt["network"] == "internal"
+        and receipt["parity"] == "unverified"
+        and type(receipt["version"]) is int
+        and receipt["version"] == 1
+        and "gateway_origin" not in place,
+        "Flask 初始化与计划、运行镜像或隔离策略不符",
+    )
+    phase = receipt["state"]
+    check(
+        phase in ("preparing", "initializing", "blocked", "ready")
+        and (phase == "ready") == ready
+        and (ready or "ready" not in place),
+        "Flask 初始化状态与调度结果不一致",
+    )
+    fields = {"version", "plan", "state", "network", "application", "isolation", "parity", "runtime"}
+    required = ["database"] + (["cache"] if opt["redis"] else []) + ["application", "yz-edge"]
+    names = [s["name"] for s in rows]
+    check(
+        names == required[: len(names)]
+        and (not ready or names == required)
+        and all(_flask_image(s["image"]) and _flask_sha(s["container"]) for s in rows)
+        and len({s["container"] for s in rows}) == len(rows)
+        and not ({s["container"] for s in rows} & {s["container"] for s in row["before"]}),
+        "Flask 服务顺序、唯一性或新实例证明不符",
+    )
+    if place is env:
+        current = env["services"]
+        check(
+            [s["name"] for s in current] == names
+            and all(
+                digest({key: live[key] for key in frozen}) == digest(frozen)
+                for live, frozen in zip(current, rows)
+            ),
+            "Flask 当前实例与启动阶段的冻结记录不同",
+        )
+    services = {s["name"]: s for s in rows}
+    extras = {"application": {"entry", "port", "migration", "stages"}, "yz-edge": set()}
+    check(
+        all(
+            set(item)
+            == {"image", "container", "source_readonly", "name"}
+            | extras.get(name, {"provider", "requested", "probe"})
+            for name, item in services.items()
+        ),
+        "Flask 启动服务混入未声明的输入或缺少收据字段",
+    )
+    for name, kind in (("database", "postgres"), ("cache", "redis")):
+        if name in services:
+            _flask_provider(
+                services[name],
+                kind,
+                opt[kind],
+                env["dependencies"][:end],
+                name in receipt or names[-1] != name,
+            )
+        if name in receipt:
+            fields.add(name)
+            check(
+                name in services and receipt[name] == services[name]["container"],
+                "Flask 数据服务实例不一致",
+            )
+        elif phase != "preparing" and name in required:
+            raise ValueError("Flask 启动前缺少数据服务")
+    if "database" in receipt:
+        fields.add("extensions")
+        ext = opt["extensions"]
+        check(
+            digest(receipt["extensions"])
+            == digest(
+                {
+                    "version": 1,
+                    "requested": ext,
+                    "observed": ext,
+                    "probe": "pg_extension" if ext else "not-requested",
+                }
+            ),
+            "Flask PostgreSQL 扩展没有完整读回",
+        )
+    check("cache" not in names or "database" in receipt, "缓存服务早于数据库就绪")
+    if origin is not None:
+        check(
+            origin["kind"] == "flask_services"
+            and origin["plan"] == receipt["plan"]
+            and "database" in receipt
+            and (not opt["redis"] or "cache" in receipt),
+            "Flask 网关与初始化阶段不匹配",
+        )
+        common = {"kind", "plan", "state"}
+        if origin["state"] == "issued":
+            check(
+                set(origin) == common | {"listener", "lease_sha256"}
+                and type(origin["listener"]) is int
+                and origin["listener"] == 8000
+                and _flask_sha(origin["lease_sha256"])
+                and "yz-edge" in names,
+                "Flask 网关端口或凭据不符",
+            )
+        else:
+            check(
+                set(origin) == common and origin["state"] == "waiting" and not ready,
+                "Flask 网关尚未获得授权",
+            )
+    else:
+        check(phase == "preparing", "缺少 Flask 网关回执")
+    if phase == "preparing":
+        check("application" not in names, "缺少前置状态时启动了应用")
+    else:
+        fields |= {"before", "assets_mounted"}
+        check(
+            state_tables(receipt["before"]) and type(receipt["assets_mounted"]) is bool,
+            "Flask 初始表计数或资源挂载无效",
+        )
+        if receipt["assets_mounted"]:
+            assets = env["flask_assets"]
+            check(
+                assets["status"] == "ready"
+                and assets["phase"] == "delivered"
+                and assets["python"] == opt["runtime"]
+                and bool(assets["files"])
+                and positive_id(assets["references"]),
+                "Flask 前端挂载缺少交付凭据",
+            )
+        if phase == "initializing":
+            check("application" not in names, "初始化失败的服务不应处于可用状态")
+        else:
+            fields.add("container")
+            app = services["application"]
+            check(
+                receipt["before"] == 0
+                and receipt["container"] == app["container"]
+                and app["source_readonly"] is True
+                and app["image"] == opt["runtime"]
+                and app["entry"] == ["python", "-m", "flask", "--app", opt["entry"], "run"]
+                and app["migration"] == opt["command"]
+                and type(app["port"]) is int
+                and app["port"] == 8000
+                and app["stages"] == ["migrate", "serve"],
+                "Flask 服务未使用声明入口、原建库命令或只读快照",
+            )
+            if "yz-edge" in names:
+                check(services["yz-edge"]["source_readonly"] is False, "网关不得挂载项目源码")
+            if ready:
+                fields |= {"after", "response"}
+                check(
+                    positive_id(receipt["after"]) and origin["state"] == "issued",
+                    "Flask 初始化后没有业务表或网关未发放",
+                )
+                _flask_ready(env, receipt, row, origin, plan)
+            else:
+                fields.add("error")
+                check(receipt["error"] == row["error"], "Flask 启动失败原因不符")
+    check(set(receipt) == fields, "Flask 初始化记录缺失或混入越级字段")
+
+
+def verify_flask_services(plan, source=None, files=None):
+    """Verify the deployment experiment only. Never grant business coverage here."""
+    env = (plan.get("automation") or {}).get("environment") or {}
+    history = env.get("recovery", [])
+    places = [
+        x
+        for x in [env, *env.get("retired_deployments", [])]
+        if "flask_initialization" in x or "flask_origin" in x
+    ]
+    claimed = (env.get("recovered") or {}).get("kind") == "flask_services"
+    selected = []
+    manifest = None
+    cache = set()
+    for row in history:
+        options = row.get("options") or []
+        candidates = [opt for opt in options if opt.get("kind") == "flask_services"]
+        choice = (row.get("selection") or {}).get("choice")
+        trial = row.get("trial") or {}
+        if not candidates:
+            check(
+                not ({"flask_proof", "flask_service_rows"} & trial.keys()),
+                "未提供 Flask 候选却存在启动凭据",
+            )
+            continue
+        check(
+            len(candidates) == 1
+            and row["observed"]["snapshot"] == env["snapshot"] == plan["project"]["source_sha256"]
+            and env["environment"] == "isolated"
+            and row["binding"] == digest([row["observed"], options])
+            and row["input_digest"]
+            == digest(
+                {
+                    "instruction": row["instruction"],
+                    "observed": row["observed"],
+                    "options": {str(i): v for i, v in enumerate(options, 1)},
+                }
+            ),
+            "Flask 候选来源与模型请求不符",
+        )
+        opt = candidates[0]
+        if digest(opt) not in cache:
+            if manifest is None and files and "web.zip" in files:
+                with zipfile.ZipFile(BytesIO(files["web.zip"])) as web:
+                    manifest = read(web.read("source-manifest.json"))
+            _flask_option(opt, env, source, manifest)
+            cache.add(digest(opt))
+        check(
+            positive_id(row["call"])
+            and bool(row["instruction"])
+            and (choice is None or type(choice) is int),
+            "Flask 候选缺少模型选择",
+        )
+        chosen = choice and numbered(options, choice) is opt
+        _flask_runtime(
+            env, opt, trial["dep_start"] if chosen else len(env["dependencies"]), source, manifest
+        )
+        if chosen:
+            selected.append((row, opt))
+        else:
+            check(
+                not ({"flask_proof", "flask_service_rows"} & trial.keys())
+                and (
+                    choice
+                    or (
+                        choice is None
+                        and row["state"] == "unavailable"
+                        and "trial" not in row
+                        and "response" not in row
+                    )
+                    or (
+                        type(choice) is int
+                        and choice == 0
+                        and row["state"] == "declined"
+                        and "trial" not in row
+                        and "response" not in row
+                    )
+                ),
+                "没有选中 Flask 却记录执行或授予成功",
+            )
+    check(
+        len(selected) <= 1
+        and len(places) <= len(selected)
+        and claimed == bool(selected and selected[0][0]["state"] == "ready"),
+        "Flask 初始化缺少唯一选择、终态或部署回执",
+    )
+    if selected:
+        row, opt = selected[0]
+        place = places[0] if places else {}
+        if places:
+            check(isinstance(place.get("flask_initialization"), dict), "Flask 网关缺少对应初始化")
+        _flask_trial(plan, env, row, opt, place)
+        if claimed:
+            check(
+                env["recovered"] == {"kind": "flask_services", "parity": "unverified"},
+                "Flask 部署不能视为生产等价或业务验收通过",
+            )
 
 
 def verify_gateway_origin(p, root=None):
@@ -9818,7 +10828,8 @@ def verify_recovery_trial(env, row, action):
           and type(trial["duration_ms"]) is int and trial["duration_ms"]>=0 and trial["started"]<=trial["ended"],
           "恢复执行区间不合法")
     if row["state"]!="ready":return
-    check(trial["services"]==digest(services), "恢复服务与实例清单不同")
+    frozen = trial["flask_service_rows"] if kind == "flask_services" else services
+    check(trial["services"] == digest(frozen), "恢复服务与实例清单不同")
     if kind not in ("declared_listener","doctrine_migrate","isolated_build_tools","source_wheel"):return
     app=[x for x in services if x["name"]=="application"]
     check(len(app)==1 and app[0]["source_readonly"] is True,"缺少单一只读服务")
@@ -18992,6 +20003,7 @@ def review(path, source=None):
     )
     verify_sol_calls(s)
     verify_inventory(s, p)
+    verify_flask_services(p, source, f)
     verify_responses(s,p,source)
     check_draft_trace(s,p)
     verify_native_context(s.get("native",[]),p,source)
