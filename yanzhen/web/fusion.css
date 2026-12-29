@@ -1232,8 +1232,13 @@ button:focus-visible {
 .drafts > p {
   margin: 0 0 12px;
 }
-.drafts > .item {
+.drafts > .item, .draft-group .item {
   padding-inline: 0;
+}
+.draft-group > summary {
+  line-height: 1.6;
+  padding-block: 8px;
+  cursor: pointer;
 }
 .draft-trace {
   font-size: 14px;

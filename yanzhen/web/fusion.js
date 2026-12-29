@@ -1031,7 +1031,7 @@ function sampleNote(r) {
   const label = {same:"样本一致", denied:"对照身份被拒绝", difference:"样本有差异，待核对", unstable:"复读不稳定"};
   const scope = r.action.kind === "compare_pages"
     ? "两条记录的标题与对照标题"
-    : "当前响应 " + r.action.baseline.rows + " 条 · " + r.action.baseline.fields.join("、");
+    : r.action.baseline ? "当前响应 " + r.action.baseline.rows + " 条 · " + r.action.baseline.fields.join("、") : "未记录初始样本";
   return [actorLabel(r.actor) + " → " + actorLabel(a.peer),scope,a.checks.length + " 次读取",label[a.state] || "样本未核实"].join(" · ");
 }
 const previousLabel = {
@@ -1076,6 +1076,11 @@ function draftTraces(s) {
   const interrupted = s.interruption || ["interrupted", "cancelled"].includes(s.status);
   const closed = !interrupted && s.workflow_state === "COMPLETED" && s.sha256 &&
     ["completed", "blocked"].includes(s.status);
+  const reviewIndex=s.draft_trace;
+  if(closed && reviewIndex?.version===1 && reviewIndex.parent===s.digest &&
+     reviewIndex.rows?.length===entries.length && reviewIndex.rows.every((r,i)=>r.id===entries[i].draft.id)){
+    reviewIndex.rows.forEach((r,i)=>{entries[i].progress=r;});
+  }
   const pref=preferenceTrace(s);
   if(pref?.run && pref.run.parent===s.digest && s.digest){
     const acted=(pref.run.sessions||[]).some(r=>r.events?.some(x=>x.phase==="enable"));
@@ -1168,6 +1173,11 @@ function draftTraces(s) {
       r.http && "HTTP " + r.http,
       !done && ({thinking:"规划中", dispatched:"执行中", blocked:"受阻"}[r.status] || "未完成")];
     const notes = [r.move?.purpose, r.reason].filter(Boolean);
+    if (r.restricted_view?.kind==="navigation_only") {
+      const v=r.restricted_view;
+      notes.push(v.path+" 已显示，"+(v.denied||[]).length+" 次后台请求受限。仅作入口线索。");
+    }
+    if (done && r.location_reads) notes.push("对象复查 "+r.location_reads.filter(o=>o.outcome==="same").length+" / 2 次匹配");
     if (done && r.after?.sample) notes.push(sampleNote(r));
     if (done && read) notes.push(read.slot + " · 页面命中 " + read.matches + " 次");
     if (done && obj) {
@@ -1190,10 +1200,38 @@ function draftTraces(s) {
         (t.state === "control_missing" ? "。404 无法单独证明访问被拒。" : ""),
       t, false, t.observations?.length);
   }
+  for (const t of entries) {
+    if (t.progress) {
+      t.acted=t.progress.progress==="attempt"||t.progress.progress==="readback";
+      t.observed=t.progress.progress==="readback";
+      for(const r of t.timeline) {
+        if(r.record?.call && t.progress.readbacks.includes(r.record.call)) r.observed=true;
+      }
+    } else if(interrupted) {
+      t.observed=false;
+      for (const r of t.timeline) r.observed=false;
+    }
+  }
   return entries;
 }
 
+const draftPhases={readback:"有直接读回",attempt:"已尝试业务操作",limited_view:"仅见受限页面",preparation:"仅有过程记录",design:"仅完成设计"};
+const draftReasons={missing_basis:"依据不足",missing_identity:"缺少身份",missing_data:"缺少数据",missing_entry:"未发现入口",
+  environment:"环境未就绪",external:"需要外部服务",no_progress:"未取得新证据",no_goal_reason:"批次结束，未说明此项原因",
+  model_unknown:"组内有模型请求结果未知",time_budget:"本批探索时间用尽",requests_exhausted:"本批请求额度用尽",
+  interrupted:"批次中断",operation_blocked:"有操作受阻",restricted_navigation:"后台请求受限",model_observed:"模型结束观察",
+  no_protocol:"无适用的执行协议",not_dispatched:"未派发"};
+function draftReason(row) {
+  if (!row || row.context==="model_observed") return "";
+  const label=draftReasons[row.context]||"原因待核对";
+  return row.attribution==="model"?"模型判断 · "+label:label;
+}
+
 function draftStatus(t) {
+  if(t.progress) {
+    const reason=t.progress.stop||!t.acted?draftReason(t.progress):"";
+    return [draftPhases[t.progress.progress],reason].filter(Boolean).join(" · ");
+  }
   const assigned = t.draft.cases?.length ? "共用依据的用例 " + t.draft.cases.join("、") : "";
   const status = t.observed ? "有读回记录" : t.acted ? "有业务尝试" : t.timeline.length ? "有过程记录" : "";
   return [assigned, status].filter(Boolean).join(" · ") || "暂无关联操作";
@@ -1206,6 +1244,24 @@ function draftList(s, discovery) {
   const inherited = traces.filter(t => typeof t.draft.call === "string" && t.draft.call.startsWith("sealed:")).length;
   const fromArchive = inherited ? '<p class="muted">本轮新设计 ' + (traces.length - inherited) +
     ' 条，复核后沿用 ' + inherited + ' 条。历史执行结果未计入本轮。</p>' : "";
+  if(traces.length && traces.every(t=>t.progress)){
+    const counts=Object.entries(draftPhases).map(([key,label])=>{
+      const n=traces.filter(t=>t.progress.progress===key).length;
+      return n?label+" "+n:"";
+    }).filter(Boolean).join("　");
+    const groups=new Map();
+    for(const t of rest) {
+      const reason=draftReason(t.progress)||draftPhases[t.progress.progress];
+      if(!groups.has(reason)) groups.set(reason,[]);
+      groups.get(reason).push(t);
+    }
+    const list=rows=>rows.map(t=>item("draft:"+t.index,t.draft.flow.title,draftStatus(t))).join("");
+    return '<details class="drafts"><summary>模型业务草案 · '+traces.length+' 条</summary>'+
+      '<p>'+esc(counts)+'</p><p class="muted">按实际进度归类。样本读回不代表整条用例通过。</p>'+
+      fromArchive+list(linked)+Array.from(groups,([reason,rows])=>
+        '<details class="draft-group"><summary>'+esc(reason)+" · "+rows.length+'</summary>'+list(rows)+'</details>').join("")+
+      details("规划批次", discovery.draft_batches)+"</details>";
+  }
   return '<details class="drafts"><summary>模型业务草案 · ' + traces.length + ' 条</summary>' +
     '<p class="muted">其中 ' + linked.length + ' 条有关联业务尝试或读回。分项记录不代表整条用例已通过。</p>' +
     fromArchive + linked.concat(rest).map(t => item("draft:" + t.index, t.draft.flow.title, draftStatus(t))).join("") +
@@ -1257,7 +1313,8 @@ function draftDetail(s, index) {
     (r.note ? "<p>" + esc(r.note) + "</p>" : "") + details("操作原件", r.record) + "</details>").join("");
   panel(f.title, '<div class="draft-trace"><p class="muted">' + esc(draftStatus(t)) +
     ' · 仅列本次任务的直接关联记录</p>' + origin + '<h3>预期结果</h3><p>' + esc(f.expected) +
-    '</p>' + pairs + focus + gap + '<h3>执行记录</h3>' +
+    '</p>' + pairs + focus + gap +
+    (t.progress?details("进度来源与直接关联编号",t.progress):"")+'<h3>执行记录</h3>' +
     (records || '<p>暂无直接关联的分项或探索记录。</p>') +
     '<h3>用例设计</h3><p>' + esc((f.roles || []).join("、")) +
     '</p><ul>' + text(f.preconditions) + '</ul><ol>' + text(f.steps) +
