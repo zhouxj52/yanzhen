@@ -11,6 +11,7 @@ from .child_contract import (
     child_document,
     child_operation,
 )
+from .marker_scope import filter_endpoint
 from .surfaces import surface_origin
 
 # BEGIN COLLABORATION PROTOCOL
@@ -384,6 +385,7 @@ def share_origin(state, opt):
         "owner": owner,
         "reader": reader,
         "prior": prior["digest"],
+        **({"parameter":r["read_scope"]["parameter"]} if "read_scope" in r else {}),
     }
 
 
@@ -510,6 +512,8 @@ def share_request(opt, origin, phase, child=None):
         child["path"] if child else opt[view].replace("{parent}", str(origin["parent"]))
     )
     child_condition(re.fullmatch(r"/api/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+", path))
+    if view=="parent" and "parameter" in origin:
+        path=filter_endpoint(path,origin["parameter"],origin["marker"])
     joining = key == "add_reader"
     return {
         "phase": key,

@@ -247,7 +247,11 @@ async def trial(tmp, mode="", old=False):
     reqs = []
 
     async def route(req):
-        assert "fresh" not in req.cookies and not req.query
+        assert "fresh" not in req.cookies
+        if mode == "filtered" and req.path == "/api/items":
+            assert req.method == "GET" and dict(req.query) == {"search": marker}
+        else:
+            assert not req.query
         actor = req.cookies["role"]
         assert actor in ("trialalpha", "trialbeta")
         own = actor == "trialalpha"
@@ -333,6 +337,28 @@ async def trial(tmp, mode="", old=False):
         job = setup(tmp, host, old)
         s = job.state
         marker = s["actions"][1]["observed_value"]["body"]["name"]
+        if mode == "filtered":
+            from yanzhen.acceptanything import surfaces
+
+            p = s["plan"]
+            param = {
+                "name": "search",
+                "pointer": "/paths/~1items/get/parameters/0",
+                "quote": "Search items by name.",
+            }
+            case = p["automation"]["discovery"]["cases"][0]
+            case["read_scope"] = {"parameter": param}
+            p["surface"] = surfaces.surface_policy(p)
+            for a, r in zip(
+                p["scenarios"][case["id"]]["actions"], s["actions"], strict=True
+            ):
+                if a["method"] == "GET":
+                    a["url"] = "api/items?search=" + marker
+                    r["action"] = deepcopy(a)
+                    r["observed_value"]["url"] = host + "/" + a["url"]
+            s["digest"] = s["approval"]["digest"] = s["peer_result"]["parent"] = digest(
+                p
+            )
         if mode in ("linked", "private", "skip_child", "different_child"):
             await lib["flow"].run(job, lambda: None)
             review["verify_children"](s, s["plan"])
@@ -377,6 +403,7 @@ def fixture(monkeypatch, tmp_path):
     [
         ("", "observed", 1),
         ("owner_first", "observed", 1),
+        ("filtered", "observed", 1),
         ("decline", "stopped", 0),
         ("prior_members", "precondition_missing", 0),
         ("partial", "precondition_missing", 0),

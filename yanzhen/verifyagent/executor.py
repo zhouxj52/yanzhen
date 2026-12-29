@@ -390,8 +390,9 @@ class ToolExecutor:
                     if not isinstance(a.value["creation"],str) or not re.fullmatch("[0-9a-f]{64}",a.value["creation"]):
                         raise ValueError("创建契约指纹不完整")
                     scope["creation"]=a.value["creation"]
+                scoped = "marker_query" in a.value
                 if (not self.bindings or a.method not in (("POST","PUT") if scope else ("POST",)) or not a.json_body
-                    or set(a.value) != {"collection_write", *scope}
+                    or set(a.value) != {"collection_write", *scope} | ({"marker_query"} if scoped else set())
                     or type(a.value["collection_write"]) is not int
                     or a.value["collection_write"] not in {1,2}):
                     raise ValueError("集合写入必须来自冻结用例")
@@ -400,6 +401,29 @@ class ToolExecutor:
                     and e.source_type=="response" and e.provenance.get("row_count")]
                 url=self.policy.validate(self.resolve(a.url,a.actor))
                 prior_rows=[row for row in self.run.trace if row["contract_id"]==self.current_contract]
+                if scoped:
+                    # A declared search is evidence only for its own result set.
+                    # Require the exact same unique marker and empty scope at this
+                    # origin. Never forward the filter to the mutating request.
+                    key=a.value["marker_query"]
+                    field=next(iter(a.json_body))
+                    marker=a.json_body[field]
+                    if (not scope or self.target.namespace_header or a.actor!="member" or
+                        len(prior)!=1 or len(prior_rows)!=1 or len(a.json_body)!=1
+                        or field not in ("name","title","subject","label")
+                        or not isinstance(key,str) or not re.fullmatch("[a-zA-Z][a-zA-Z0-9_-]{0,48}",key)
+                        or not isinstance(marker,str) or not re.fullmatch("qa-[0-9a-f]{16}",marker)
+                        or not re.fullmatch(r"/api/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+",urlsplit(url).path)
+                        or urlsplit(url).query or urlsplit(url).fragment
+                        or prior_rows[0]["action"]["actor"]!=a.actor
+                        or prior_rows[0]["action"]["url"]!=a.url+"?"+key+"="+marker
+                        or (prior_rows[0].get("observed_value") or {}).get("body")!=[]
+                        or prior_rows[0]["observed_value"].get("partial_collection")
+                        or prior[0].provenance["row_count"]["field"]!=field):
+                        raise ValueError("检索限定未确认，冻结计划不允许写入")
+                    from .collection_scope import verify_totals
+                    verify_totals(prior_rows[0]["observed_value"].get("list_totals",{}),0)
+                    url=url+"?"+key+"="+marker
                 prior_ids={row["evidence_id"] for row in prior_rows if row["ok"]
                     and row["action"]["kind"]=="http_request" and row["action"]["method"]=="GET"
                     and row["observed_value"].get("url")==url and row["observed_value"].get("status")==200}
@@ -454,7 +478,7 @@ class ToolExecutor:
                 if not response or response.status!=200 or page.url!=previous:
                     raise ValueError("回读页面重定向或未就绪")
                 if isinstance(a.value,dict):
-                    from urllib.parse import urlsplit,parse_qs
+                    from urllib.parse import parse_qs
                     if "listing" in a.value and (urlsplit(page.url).path != a.value["listing"] or urlsplit(page.url).fragment):
                         raise ValueError("检索离开约定列表")
                     if parse_qs(urlsplit(page.url).query, keep_blank_values=True).get(a.value["query"])!=[a.value["expected"]]:
@@ -462,7 +486,6 @@ class ToolExecutor:
             if getattr(self,"server_forms",False) and (not response or response.status!=200):
                 raise ValueError("重读对象失败")
             if self.bindings and a.value == "share_id":
-                from urllib.parse import urlsplit
                 key = urlsplit(self.policy.validate(page.url)).path.rstrip("/").split("/")[-1]
                 if not response or response.status != 200 or not re.fullmatch(r"[\w-]+",key):
                     raise ValueError("未取得业务对象标识")

@@ -105,6 +105,7 @@ def surface_policy(plan):
                 "case": cid,
                 "owner": "member",
                 "path": opt["path"],
+                **({"read_scope":case["read_scope"]} if case.get("read_scope") else {}),
                 "goal": case["goal"],
                 "peers": ["peer"]
                 if cid in auto.get("peer_comparison", {}).get("cases", [])
@@ -174,6 +175,10 @@ def surface_origin(s, spec):
     neg = probe["row_count"]
     field = neg["field"]
     events = [r for r in s.get("actions", []) if r["contract_id"] == cid]
+    from .marker_scope import scoped_get
+    if len(actions)!=4 or not isinstance(actions[1].get("json_body"),dict):
+        return None
+    read_path=scoped_get(spec,spec["path"],actions[1]["json_body"].get(field,""))
     if (
         len(events) != 4
         or len(actions) != 4
@@ -186,7 +191,7 @@ def surface_origin(s, spec):
             and r.get("evidence_id")
             and digest(r["action"]) == digest(x)
             and x["actor"] == spec["owner"]
-            and "/" + x["url"] == spec["path"]
+            and "/" + x["url"] == (read_path if x["method"]=="GET" else spec["path"])
             and x["kind"] == "http_request"
             for r, x in zip(events, actions, strict=True)
         )
@@ -219,7 +224,7 @@ def surface_origin(s, spec):
             or read.get("status") != 200
             or read.get("partial_collection")
             or read.get("method") != "GET"
-            or read.get("url") != p["target"]["base_url"].rstrip("/") + spec["path"]
+            or read.get("url") != p["target"]["base_url"].rstrip("/") + read_path
         ):
             return None
         listing = read.get("body")
@@ -233,6 +238,8 @@ def surface_origin(s, spec):
             and x[field] not in (control, "[REDACTED]")
             for x in listing
         ):
+            return None
+        if "read_scope" in spec and not number and listing:
             return None
         if not surface_complete(read, probe):
             return None

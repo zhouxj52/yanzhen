@@ -812,7 +812,7 @@ function recoveryPanel(s) {
   }
   const queries=s.automation?.query_trials;
   if(queries) {
-    const labels={matched:"样本与对照一致", difference:"检索结果有差异，待复核", unstable:"前后响应不一致",
+    const labels={matched:"样本与对照一致",filtered_samples:"限定检索一致 · 未核实全量", difference:"检索结果有差异，待复核", unstable:"前后响应不一致",
       incomplete:"响应不完整", unbound:"缺少同一对象的读回证据", executing:"核对中"};
     const observed={same:"同一条记录",empty:"返回空列表",filter_ignored:"对照条件下仍有该记录",
       other_matches:"对照条件下返回其他记录",control_hit:"出现未提交标记",identity_difference:"对象编号变化",
@@ -834,7 +834,7 @@ function recoveryPanel(s) {
     })).join("");
     html+=card("接口检索对照",'<div class="basis">'+(selected||'<p>'+
       esc(queries.rounds?.some(r=>r.error)?"部分设计未完成":"未选择检索样本")+'</p>')+
-      '<p class="muted">对已保存值和未提交值分别检索两次，再清除筛选。结果只适用于本次样本。</p></div>');
+      '<p class="muted">对已保存值和未提交值分别检索两次。仅在列表范围可核实时清除筛选并复查。结果只适用于本次样本。</p></div>');
   }
   const shared=s.share_report;
   if(shared){

@@ -45,6 +45,8 @@ def offers(scope):
                 continue
             options = contract.query_doc(scope.root.resolve(), doc)
             options = [q for q in options if safe(q["quote"]) and safe(q["name"])]
+            if "read_scope" in case:
+                options=[x for x in options if x==case["read_scope"]["parameter"]]
             if options:
                 yield contract.query_offer(case, doc, options)
         except (
@@ -268,7 +270,7 @@ async def run(job, save):
             except Exception as exc:  # noqa: BLE001 - keep the remaining cases
                 row["error"] = type(exc).__name__
             row["state"] = contract.query_outcome(row)
-            if row["state"] != "matched":
+            if row["state"] not in {"matched","filtered_samples"}:
                 job.gap(
                     "queries",
                     row["case"] + " 检索样本未能一致复现，详见分步记录",

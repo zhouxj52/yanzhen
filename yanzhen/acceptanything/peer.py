@@ -174,6 +174,7 @@ def menu(discovery):
             "goal": case["goal"],
             "path": item["path"],
             "read": item["read_text"]["quote"],
+            **({"scope":"仅检索本次测试标记","parameter":case["read_scope"]["parameter"]} if case.get("read_scope") else {}),
             "write": item.get("summary"),
             "source": item["source"],
             "line": item["read_text"]["line"],
@@ -356,6 +357,8 @@ def spec(plan, cid):
     field = control["field"]
     marker = actions[1]["json_body"][field]
     path = option["path"]
+    from .marker_scope import scoped_get
+    read_path = scoped_get(case,path,marker)
     require(
         cid in journal["cases"]
         and case["kind"] == "collection-flow"
@@ -366,7 +369,7 @@ def spec(plan, cid):
         and [x["id"] for x in actions] == case["steps"]
         and all(
             x["kind"] == "http_request"
-            and x["url"] == path[1:]
+            and x["url"] == (read_path if x["method"]=="GET" else path)[1:]
             and x["actor"] == "member"
             for x in actions
         )
@@ -381,7 +384,7 @@ def spec(plan, cid):
     )
     return {
         "case": cid,
-        "path": path,
+        "path": read_path,
         "field": field,
         "marker": marker,
         "control": control["marker"],

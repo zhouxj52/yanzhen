@@ -6,22 +6,23 @@ Its output has no URL, selector, request body, script or pass/fail capability.
 
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import re
 import secrets
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from pydantic import Field
 import yaml
+from pydantic import Field
 
 from ..verifyagent.schema import Strict, digest
 from ..verifyagent.security import Redactor
-from .exploration import safe
+from . import marker_scope
 from .basis import resource_relevance
-from .forms import permission
+from .exploration import safe
 from .formats import require
+from .forms import permission
 from .journey import Journey, JourneyPlan, compile_journeys
 
 
@@ -642,7 +643,7 @@ def phases(writer, reader):
     )
 
 
-def compile_case(scope, target, design, option, reader_refs, call, source):
+def compile_case(scope, target, design, option, reader_refs, call, source, read_scope=None):
     action_path = option["path"]
     writer, reader = design.writer, design.reader
     require(
@@ -667,6 +668,12 @@ def compile_case(scope, target, design, option, reader_refs, call, source):
     wrong = "qa-" + secrets.token_hex(8)
     require(wrong != marker, "对照标记重复")
     body[design.field] = marker
+    reader_path = action_path
+    if read_scope:
+        require(writer == reader == "member" and marker_scope.filter_field(option)==design.field
+                and read_scope["parameter"] in marker_scope.query_doc(scope.root.resolve(),option)
+                and read_scope["source_sha256"]==option["version"], "检索限定与来源或身份不符")
+        reader_path = marker_scope.filter_endpoint(action_path,read_scope["parameter"],marker)
     steps = []
     checks = []
     labels = {
@@ -683,7 +690,7 @@ def compile_case(scope, target, design, option, reader_refs, call, source):
             id=phase,
             kind="http_request",
             actor=actor,
-            url=action_path[1:],
+            url=(action_path if create else reader_path)[1:],
             method=option.get("write", "POST") if create else "GET",
         )
         if create:
@@ -691,7 +698,9 @@ def compile_case(scope, target, design, option, reader_refs, call, source):
                 json_body=body,
                 value=write_binding(option, 1 if writer == reader else 2),
             )
-        steps.append((labels[phase], action))
+            if read_scope:
+                action["value"]["marker_query"] = read_scope["parameter"]["name"]
+        steps.append((labels[phase]+("（仅检索本次标记）" if read_scope and not create else ""), action))
         at = None if phase == "reader_again" else phase
         checks.append(
             (
@@ -750,7 +759,8 @@ def compile_case(scope, target, design, option, reader_refs, call, source):
             design.title,
             steps,
             checks,
-            "接口声明支持读写，读取范围与可见性需要独立业务确认",
+            ("列表总量未核实，仅核对文档声明的检索条件所返回的样本，不计全量覆盖"
+             if read_scope else "接口声明支持读写，读取范围与可见性需要独立业务确认"),
             "collection-flow",
         )
         require(len(scope.sentences) > sizes[0], "无法引用契约")
@@ -761,6 +771,8 @@ def compile_case(scope, target, design, option, reader_refs, call, source):
             control_kind="row_count",
             reader_basis=writer != reader,
         )
+        if read_scope:
+            case["read_scope"]=read_scope
         if source:
             case["obligation"] = source["id"]
         journey = Journey(
@@ -790,11 +802,11 @@ async def plan(scope, target, state, model, save):
     if not target.identities:
         journal["state"] = "identity_unavailable"
         return {}
-    from ..verifyagent.security import TargetPolicy
-    from ..verifyagent.projects import MANAGED_ORIGINS
-    from ..verifyagent.sessions import cookies, scoped_api_auth
     from ..verifyagent.executor import ToolExecutor
+    from ..verifyagent.projects import MANAGED_ORIGINS
     from ..verifyagent.schema import Run
+    from ..verifyagent.security import TargetPolicy
+    from ..verifyagent.sessions import cookies, scoped_api_auth
 
     require(
         target.base_url.rstrip("/") in MANAGED_ORIGINS, "仅在本次临时服务内探测集合"
@@ -819,6 +831,7 @@ async def plan(scope, target, state, model, save):
                 if ref and actor in target.identities:
                     readers[actor] = ref
             identities = []
+            read_scope = None
             for actor in target.identities:
                 if not (
                     cookies(target, actor)
@@ -836,9 +849,12 @@ async def plan(scope, target, state, model, save):
                     probe.update(status=result["status"], body=digest(result["body"]))
                     if result["status"] != 200:
                         continue
-                    from ..verifyagent.schema import Probe
                     from ..verifyagent.pointers import count_rows
+                    from ..verifyagent.schema import Probe
 
+                    if type(result["body"]) is list:
+                        probe.update(length=len(result["body"]),totals=result.get("list_totals",{}),
+                                     continuation=bool(result.get("partial_collection")))
                     for key in option["options"]:
                         count_rows(
                             result,
@@ -854,6 +870,22 @@ async def plan(scope, target, state, model, save):
                     identities.append(actor)
                 except Exception as exc:
                     probe["reason"] = type(exc).__name__
+                    if (isinstance(exc,ValueError) and set(target.identities)=={"member"}
+                            and not target.namespace_header and probe.get("status")==200
+                            and "length" in probe and probe["length"]>0 and not probe.get("continuation")
+                            and probe.get("totals")):
+                        from ..verifyagent.collection_scope import verify_totals
+
+                        try:
+                            verify_totals(probe["totals"],probe["length"])
+                        except ValueError:
+                            probe["reason"]="unproven_list_scope"
+                            try:
+                                read_scope = await marker_scope.recovery(scope,tool,actor,option,probe)
+                            except Exception as error:  # noqa: BLE001 - optional observation must not suppress other resources
+                                probe["filter_error"]=type(error).__name__
+                            if read_scope:
+                                identities.append(actor)
             if not identities:
                 continue
             readers = {a: ref for a, ref in readers.items() if a in identities}
@@ -870,6 +902,7 @@ async def plan(scope, target, state, model, save):
                 reader_refs=readers,
                 source=refs[0] if refs else None,
                 drafts=[r["id"] for r in matches],
+                **({"read_scope": read_scope} if read_scope else {}),
             )
             pool.append(entry)
     finally:
@@ -902,6 +935,8 @@ async def plan(scope, target, state, model, save):
                 actors=x["actors"],
                 reader_refs=x["reader_refs"],
                 material=(source["text"] if source else None),
+                **({"read_scope":{"parameter":x["read_scope"]["parameter"],
+                                  "limit":"未筛选列表总量不一致，单独查询两条随机标记均证实为空。本用例只能验证新建后用完整字段值检索同一对象并重读。不要推断全量数量。"}} if x.get("read_scope") else {}),
                 drafts=[
                     b["flow"]["title"]
                     for b in scope.report.get("blueprints", [])
@@ -995,6 +1030,7 @@ async def plan(scope, target, state, model, save):
                         row["reader_refs"],
                         receipt["call"],
                         source,
+                        row.get("read_scope"),
                     )
                     used.add(key)
                     plans[journey.requirement] = journey

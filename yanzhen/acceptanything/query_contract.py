@@ -145,6 +145,14 @@ def query_offer(case, doc, options):
         "goal": case["goal"],
         "path": doc["path"],
         "listing": doc["read_text"]["quote"],
+        **(
+            {
+                "scope": "marker_filter",
+                "exception": "只读检索样本各两次，原列表总量未能核实，不执行清空后全量对照。",
+            }
+            if "read_scope" in case
+            else {}
+        ),
         "source": doc["source"],
         "version": doc["version"],
         "options": options,
@@ -211,7 +219,9 @@ def query_contracts(plan):
                     "call": batch["call"],
                     "choice": choice,
                     "option": row["options"][choice["option"] - 1],
-                    "sequence": ["baseline", first, other, first, other, "cleared"],
+                    "sequence": [first, other, first, other]
+                    if row.get("scope") == "marker_filter"
+                    else ["baseline", first, other, first, other, "cleared"],
                 }
             )
     return result
@@ -297,7 +307,14 @@ def query_outcome(row):
     if not row.get("origin"):
         return "unbound"
     events = row.get("events", [])
-    if len(events) != 6 or any(x.get("observation") == "incomplete" for x in events):
+    sequence = row.get("contract", {}).get("sequence", [])
+    filtered = sequence in (
+        ["saved", "absent", "saved", "absent"],
+        ["absent", "saved", "absent", "saved"],
+    )
+    if len(events) != (4 if filtered else 6) or any(
+        x.get("observation") == "incomplete" for x in events
+    ):
         return "incomplete"
     seen = {}
     for event in events:
@@ -307,11 +324,14 @@ def query_outcome(row):
             return "unstable"
         seen[key] = snap
     if (
-        any(seen[k][1] != "same" for k in ("baseline", "saved"))
+        any(
+            seen[k][1] != "same"
+            for k in (("saved",) if filtered else ("baseline", "saved"))
+        )
         or seen["absent"][1] != "empty"
     ):
         return "difference"
-    return "matched"
+    return "filtered_samples" if filtered else "matched"
 
 
 def query_facts(result, parent):

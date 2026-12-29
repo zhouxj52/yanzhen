@@ -2329,6 +2329,140 @@ def verify_linked_views(s,p,d):
     check(len(planned)==len(set(planned)) and set(planned)==set(cases),"多计或漏计了分组视图检验")
 
 
+# BEGIN FILTER SCOPE
+def filter_endpoint(base, option, value):
+    if (
+        not re.fullmatch(r"/api/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+", base)
+        or type(option) is not dict
+        or set(option) != {"name", "quote", "pointer"}
+        or not query_word(option["name"], option["quote"])
+        or not re.fullmatch(
+            r"/paths/(?:~1[A-Za-z0-9_-]+)+/get/parameters/(?:0|[1-9][0-9]*)",
+            option["pointer"],
+        )
+        or not base.endswith(option["pointer"].split("/")[2].replace("~1", "/"))
+        or not re.fullmatch("qa-[0-9a-f]{16}", value)
+    ):
+        raise ValueError("无法绑定到已声明的检索字段、路径或标记")
+    return base + "?" + option["name"] + "=" + value
+
+
+def filter_field(item):
+    if (
+        not item.get("read_text")
+        or item.get("pointer") != "/body"
+        or not item.get("source", "").endswith(".json")
+        or item.get("created") != 201
+        or not re.fullmatch("[0-9a-f]{64}", item.get("declaration", ""))
+        or not re.fullmatch(r"/api/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+", item["path"])
+        or len(item.get("options", {})) != 1
+    ):
+        return
+    field = next(iter(item["options"]))
+    if field in {"title", "name", "subject", "label"} and not item["options"][field]:
+        return field
+
+
+def scoped_get(case, base, marker):
+    if "read_scope" not in case:
+        return base
+    return filter_endpoint(base, case["read_scope"]["parameter"], marker)
+
+
+def filtered_pair(trial, opt):
+    param = trial["parameter"]
+    field = filter_field(opt)
+    samples = trial["checks"]
+    markers = set()
+    if (
+        not field
+        or trial.get("kind") != "marker_filter"
+        or set(trial) != {"kind", "parameter", "checks"}
+        or not re.search(r"(?i)\b" + re.escape(field) + r"s?\b", param["quote"])
+        or type(samples) is not list
+        or len(samples) != 2
+    ):
+        return False
+    for row in samples:
+        if (
+            set(row) != {"path", "marker", "status", "body", "totals", "length"}
+            or row["path"] != filter_endpoint(opt["path"], param, row["marker"])
+            or row["marker"] in markers
+            or type(row["status"]) is not int
+            or row["status"] != 200
+            or type(row["length"]) is not int
+            or row["length"] != 0
+            or row["body"] != digest([])
+            or type(row["totals"]) is not dict
+        ):
+            return False
+        pg = row["totals"]
+        if (
+            not set(pg)
+            <= {
+                "x-pagination-total-pages",
+                "x-pagination-result-count",
+                "x-total-count",
+                "x-total",
+                "x-total-items",
+                "x-wp-total",
+                "x-total-pages",
+                "x-wp-totalpages",
+            }
+            or len(set(pg) & {"x-pagination-total-pages", "x-pagination-result-count"})
+            == 1
+            or any(
+                type(n) is not int
+                or n
+                not in (
+                    {0, 1}
+                    if k
+                    in {"x-pagination-total-pages", "x-total-pages", "x-wp-totalpages"}
+                    else {0}
+                )
+                for k, n in pg.items()
+            )
+        ):
+            return False
+        markers.add(row["marker"])
+    return True
+
+
+def sample_scope(doc, trial):
+    return {
+        "kind": "marker_filter",
+        "parameter": trial["parameter"],
+        "source_sha256": doc["version"],
+        "probes": digest(trial),
+    }
+
+
+# END FILTER SCOPE
+
+def verify_marker_filter(ledger, c, opt, root=None):
+    if "read_scope" not in c:
+        return
+    probe,=[row for row in ledger.get("probes",[]) if row.get("resource")==c["resource"]
+        and row.get("actor")=="member"]
+    trial=probe.get("filter_trial")
+    check(c.get("assumption") and set(c["actors"])=={"member"} and probe["reason"]=="unproven_list_scope"
+          and probe["continuation"] is False and not probe.get("observed_collection")
+          and probe["status"]==200 and type(probe["length"])is int and probe["length"]>0
+          and re.fullmatch("[a-f0-9]{64}",probe["body"]) and "filter_error" not in probe
+          and trial and filtered_pair(trial,opt)
+          and digest(sample_scope(opt,trial))==digest(c["read_scope"]),"检索范围缺少两个不同标记的空列表回执")
+    pg=probe["totals"]
+    totals={"x-pagination-result-count","x-total-count","x-total","x-total-items","x-wp-total"}
+    pages={"x-pagination-total-pages","x-total-pages","x-wp-totalpages"}
+    check(type(pg)is dict and set(pg)<=totals|pages and all(type(v)is int and v>=0 for v in pg.values())
+          and (len(set(pg)&{"x-pagination-total-pages","x-pagination-result-count"})==1
+             or any(v!=(1 if k in pages else probe["length"])for k,v in pg.items())),
+          "原列表未证明有范围冲突")
+    if root is not None:
+        candidates=query_doc(root,opt)
+        check(trial["parameter"] in candidates,"原接口没有对应的检索声明")
+
+
 def verify_collections(s, p, d):
     cases = {c["id"]: c for c in d["cases"] if c["kind"] == "collection-flow"}
     ledger = d.get("collections", {})
@@ -2398,6 +2532,10 @@ def verify_collections(s, p, d):
             key = pick["resource"]
             writer, reader, field = pick["writer"], pick["reader"], pick["field"]
             ref = offered[key]
+            check(("read_scope" in ref)==("read_scope" in c) and digest(ref.get("read_scope"))==digest(c.get("read_scope")), "检索范围与模型候选不一致")
+            if "read_scope" in c:
+                check(not p["target"].get("namespace_header") and set(p["target"]["identities"])=={"member"} and writer==reader=="member", "检索身份未绑定")
+                verify_marker_filter(ledger,c,options[key-1])
             check(
                 1 <= key <= len(options)
                 and key == c["resource"]
@@ -2409,7 +2547,7 @@ def verify_collections(s, p, d):
                 == {writer, reader}
                 <= set(ref["actors"])
                 <= set(p["target"]["identities"])
-                and all((key, a) in probes for a in {writer, reader}),
+                and ("read_scope" in c or all((key, a) in probes for a in {writer, reader})),
                 "集合资源、角色或模型选择不一致",
             )
             check(key not in selected_resources, "集合规划重复覆盖同一资源")
@@ -2473,6 +2611,11 @@ def verify_collections(s, p, d):
             )
             payload = actions[-3]["json_body"]
             marker = payload[field]
+            reader_url=scoped_get(c,option["path"],marker)
+            if "read_scope" in c:
+                trial=next(x["filter_trial"] for x in ledger["probes"] if x["actor"]==writer and x["resource"]==key)
+                check(field==filter_field(option) and marker not in [x["marker"] for x in trial["checks"]],
+                      "不得复用发现阶段标记")
             check(
                 re.fullmatch("qa-[0-9a-f]{16}", marker)
                 and payload == {**option["options"][field], field: marker},
@@ -2484,12 +2627,13 @@ def verify_collections(s, p, d):
                 create = phase == "create"
                 check(
                     a["actor"] == actor
-                    and a["url"] == option["path"][1:]
+                    and a["url"] == (option["path"] if create else reader_url)[1:]
                     and a["kind"] == "http_request"
                     and a["method"] == (option.get("write","POST") if create else "GET")
                     and (
                         a["value"] == {"collection_write": len(set(c["actors"])), **(
-                            {"creation":option["declaration"]} if "declaration" in option else {})}
+                            {"creation":option["declaration"]} if "declaration" in option else {}),
+                            **({"marker_query":c["read_scope"]["parameter"]["name"]} if "read_scope" in c else {})}
                         if create
                         else not a["json_body"]
                     ),
@@ -8246,6 +8390,10 @@ def verify_deployment_sources(root,p):
         check(digest(p["collaboration"])==digest(share_policy(p,root)),"协作选项与原始合约不同")
     for item in p.get("automation",{}).get("discovery",{}).get("collections",{}).get("candidates",[]):
         verify_creation_option(item,root)
+    ledger=p.get("automation",{}).get("discovery",{}).get("collections",{})
+    for case in p.get("automation",{}).get("discovery",{}).get("cases",[]):
+        if "read_scope" in case:
+            verify_marker_filter(ledger,case,ledger["candidates"][case["resource"]-1],root)
     env=p.get("automation",{}).get("environment") or {}
     for row in p.get("automation",{}).get("transfers",{}).get("rounds",[]):
         for opt in row["options"]:
@@ -10802,10 +10950,12 @@ def peer_results(row, p, s, chosen, option, contract):
     from datetime import datetime
     cid=row["case"]
     actions=p["scenarios"][cid]["actions"]
+    case=next((x for x in p["automation"].get("discovery",{}).get("cases",[]) if x["id"]==cid),{})
+    endpoint=scoped_get(case,option["path"],actions[1]["json_body"][contract["probes"][-1]["row_count"]["field"]])
     check(row["digest"]==digest({k:v for k,v in row.items() if k!="digest"})
           and row["binding"]==digest([contract,actions,chosen,option])
           and len(actions)==4 and [x["method"] for x in actions]==["GET",option.get("write","POST"),"GET","GET"]
-          and all(x["actor"]=="member" and x["url"]==option["path"][1:] for x in actions),
+          and all(x["actor"]=="member" and x["url"]==(endpoint if x["method"]=="GET" else option["path"])[1:] for x in actions),
           "同级对照没有绑定到同一份创建方案")
     events=row["events"]
     pair=["peer","member"] if chosen["first"]=="peer" else ["member","peer"]
@@ -10820,7 +10970,7 @@ def peer_results(row, p, s, chosen, option, contract):
     recorded=(isinstance(body,dict) and body.get(key)==marker and result.get("status")==option["created"])
     expected_order = order if recorded else order[:2]
     check([(e["phase"],e["actor"]) for e in events]==expected_order and
-          all(e["transport"]=="fresh" and e["method"]=="GET" and e["path"]==option["path"] for e in events),
+          all(e["transport"]=="fresh" and e["method"]=="GET" and e["path"]==endpoint for e in events),
           "不匹配的观察顺序、角色或路径")
     stamps=[datetime.fromisoformat(e["time"]) for e in events]
     check(stamps==sorted(stamps) and stamps[0]>=datetime.fromisoformat(s["approval"]["confirmed_at"]),
@@ -10913,6 +11063,7 @@ def verify_peer(s,p):
             c,opt=available[cid]
             read=opt["read_text"]
             check(v==dict(case=cid,goal=c["goal"],path=opt["path"],read=read["quote"],
+                          **({"scope":"仅检索本次测试标记","parameter":c["read_scope"]["parameter"]} if c.get("read_scope") else {}),
                           write=opt.get("summary"),source=opt["source"],line=read["line"],version=opt["version"]),
                   "对照模型使用了无来源的列表说明")
             offered.append(cid)
@@ -11012,6 +11163,7 @@ def surface_policy(plan):
         if not opt.get("read_text") or opt["pointer"] not in {"/body","/body/data","/body/results"}:
             continue
         rows.append({"type":"api", "case":cid, "owner":"member", "path":opt["path"],
+                     **({"read_scope":case["read_scope"]} if case.get("read_scope") else {}),
                      "goal":case["goal"], "peers":["peer"] if cid in auto.get("peer_comparison",{}).get("cases",[]) else []})
     contract = (auto.get("role_collection") or {}).get("contract")
     if (contract and set(contract["actors"]) <= set(plan["target"]["identities"])
@@ -11051,10 +11203,13 @@ def surface_origin(s, spec):
     neg = probe["row_count"]
     field=neg["field"]
     events = [r for r in s.get("actions",[]) if r["contract_id"]==cid]
+    if len(actions)!=4 or not isinstance(actions[1].get("json_body"),dict):
+        return None
+    read_path=scoped_get(spec,spec["path"],actions[1]["json_body"].get(field,""))
     if (len(events)!=4 or len(actions)!=4 or len({x.get("evidence_id") for x in events})!=4 or [x["method"] for x in actions][::2]!=["GET","GET"]
             or actions[1]["method"] not in {"POST","PUT"} or actions[3]["method"]!="GET"
             or not all(r["ok"] and r.get("evidence_id") and digest(r["action"])==digest(x)
-                       and x["actor"]==spec["owner"] and "/"+x["url"]==spec["path"] and x["kind"]=="http_request"
+                       and x["actor"]==spec["owner"] and "/"+x["url"]==(read_path if x["method"]=="GET" else spec["path"]) and x["kind"]=="http_request"
                        for r,x in zip(events,actions,strict=True))):
         return None
     marker = actions[1]["json_body"].get(field)
@@ -11072,7 +11227,7 @@ def surface_origin(s, spec):
     for number in (0,2,3):
         read = events[number]["observed_value"]
         if (not isinstance(read,dict) or read.get("status")!=200 or read.get("partial_collection")
-                or read.get("method")!="GET" or read.get("url")!=p["target"]["base_url"].rstrip("/")+spec["path"]):
+                or read.get("method")!="GET" or read.get("url")!=p["target"]["base_url"].rstrip("/")+read_path):
             return None
         listing = read.get("body")
         for key in probe["pointer"].split("/")[2:]:
@@ -11081,6 +11236,8 @@ def surface_origin(s, spec):
             listing = listing.get(key)
         if not isinstance(listing,list) or not all(isinstance(x,dict) and isinstance(x.get(field),str)
                                                     and x[field] not in (control,"[REDACTED]") for x in listing):
+            return None
+        if "read_scope" in spec and not number and listing:
             return None
         if not surface_complete(read,probe):
             return None
@@ -12013,6 +12170,14 @@ def query_offer(case, doc, options):
         "goal": case["goal"],
         "path": doc["path"],
         "listing": doc["read_text"]["quote"],
+        **(
+            {
+                "scope": "marker_filter",
+                "exception": "只读检索样本各两次，原列表总量未能核实，不执行清空后全量对照。",
+            }
+            if "read_scope" in case
+            else {}
+        ),
         "source": doc["source"],
         "version": doc["version"],
         "options": options,
@@ -12079,7 +12244,9 @@ def query_contracts(plan):
                     "call": batch["call"],
                     "choice": choice,
                     "option": row["options"][choice["option"] - 1],
-                    "sequence": ["baseline", first, other, first, other, "cleared"],
+                    "sequence": [first, other, first, other]
+                    if row.get("scope") == "marker_filter"
+                    else ["baseline", first, other, first, other, "cleared"],
                 }
             )
     return result
@@ -12165,7 +12332,14 @@ def query_outcome(row):
     if not row.get("origin"):
         return "unbound"
     events = row.get("events", [])
-    if len(events) != 6 or any(x.get("observation") == "incomplete" for x in events):
+    sequence = row.get("contract", {}).get("sequence", [])
+    filtered = sequence in (
+        ["saved", "absent", "saved", "absent"],
+        ["absent", "saved", "absent", "saved"],
+    )
+    if len(events) != (4 if filtered else 6) or any(
+        x.get("observation") == "incomplete" for x in events
+    ):
         return "incomplete"
     seen = {}
     for event in events:
@@ -12175,11 +12349,14 @@ def query_outcome(row):
             return "unstable"
         seen[key] = snap
     if (
-        any(seen[k][1] != "same" for k in ("baseline", "saved"))
+        any(
+            seen[k][1] != "same"
+            for k in (("saved",) if filtered else ("baseline", "saved"))
+        )
         or seen["absent"][1] != "empty"
     ):
         return "difference"
-    return "matched"
+    return "filtered_samples" if filtered else "matched"
 
 
 def query_facts(result, parent):
@@ -12228,6 +12405,8 @@ def query_inputs(p, root=None):
             issued.add(cid)
             case,doc=ids[cid]
             opts=offer["options"]
+            if "read_scope" in case:
+                check(opts==[case["read_scope"]["parameter"]],"查询参数不在限定检索范围内")
             check(type(opts) is list and opts and digest(offer)==digest(query_offer(case,doc,opts))
                   and len({q["name"].casefold() for q in opts})==len(opts)
                   and len({q["pointer"] for q in opts})==len(opts),"检索参数重复或脱离资源")
@@ -12304,9 +12483,9 @@ def verify_query_observations(s,p):
         origin=query_witness(s,c)
         check(set(row)<={"case","contract","origin","events","state","error"}
               and digest(c)==digest(row["contract"]) and row["case"]==c["case"]
-              and 0<=len(row["events"])<=6,"检索选项或顺序不符")
+              and 0<=len(row["events"])<=len(c["sequence"]),"检索选项或顺序不符")
         if "error" in row:
-            check(re.fullmatch(r"[A-Za-z_]\w{0,99}",row["error"]) and len(row["events"])<6,
+            check(re.fullmatch(r"[A-Za-z_]\w{0,99}",row["error"]) and len(row["events"])<len(c["sequence"]),
                   "检索异常不能提升为一致")
         check(not row.get("origin") and not row["events"] and (not origin or "error" in row)
               or origin and digest(row["origin"])==digest(origin),"检索未见同一用户的创建与复读回执")
@@ -12326,7 +12505,7 @@ def verify_query_observations(s,p):
                 check_query_sample(ev["sample"],origin)
             check(ev["observation"]==query_expected(ev,origin),"检索结果与标记不符")
         check(row["state"]==query_outcome(row) and
-              (not origin or "error" in row or len(row["events"])==6 or
+              (not origin or "error" in row or len(row["events"])==len(c["sequence"]) or
                 row["events"] and "error" in row["events"][-1]),"检索缺少重读、对照或清除验证")
 
 
@@ -12701,6 +12880,7 @@ def share_origin(state, opt):
         "owner": owner,
         "reader": reader,
         "prior": prior["digest"],
+        **({"parameter":r["read_scope"]["parameter"]} if "read_scope" in r else {}),
     }
 
 
@@ -12827,6 +13007,8 @@ def share_request(opt, origin, phase, child=None):
         child["path"] if child else opt[view].replace("{parent}", str(origin["parent"]))
     )
     child_condition(re.fullmatch(r"/api/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+", path))
+    if view=="parent" and "parameter" in origin:
+        path=filter_endpoint(path,origin["parameter"],origin["marker"])
     joining = key == "add_reader"
     return {
         "phase": key,
