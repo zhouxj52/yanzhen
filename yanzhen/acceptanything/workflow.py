@@ -1052,9 +1052,7 @@ class Job:
                 from .pilot import mandate
 
                 # The execution policy binds goals and operations regardless of provider.
-                plan["pilot"] = mandate(self.scope.report, self.target, detailed=True)
-                if plan["pilot"].get("agenda_version")==1:
-                    plan["pilot"]["pathway_version"]=1
+                plan["pilot"] = mandate(self.scope.report, self.target, detailed=True, pathways=True)
                 from .surfaces import surface_policy
                 if policy := surface_policy(plan):
                     plan["surface"] = policy

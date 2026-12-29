@@ -277,13 +277,7 @@ def test_preserve_options_and_available_targets():
 
 
 def test_real_browser_plan_to_prompt_round_trip(isolated, monkeypatch):
-    mandate = pilot.mandate
     original = pilot.Explorer.run
-    monkeypatch.setattr(
-        pilot,
-        "mandate",
-        lambda *args, **kwargs: dict(mandate(*args, **kwargs), pathway_version=1),
-    )
     s = {}
 
     async def instrument(agent, j):
@@ -295,7 +289,7 @@ def test_real_browser_plan_to_prompt_round_trip(isolated, monkeypatch):
         agent.planner.finish()
 
     monkeypatch.setattr(pilot.Explorer, "run", instrument)
-    policy, d, log = asyncio.run(agenda["real_browser"]())
+    policy, d, log = asyncio.run(agenda["real_browser"](pathways=True))
     review["verify_business_plan"](s, s["plan"])
     assert log["batches"][0]["plan"] == route()
     review["verify_pilot_inputs"](policy, d, log)
@@ -354,3 +348,26 @@ def test_mobile_summary_keeps_review_and_unexecuted_advice_distinct(isolated):
             assert not errors
         finally:
             browser.close()
+
+
+def test_planning_authority_is_rederived_and_never_implicitly_enabled():
+    s = state()
+    d = s["plan"]["automation"]["discovery"]
+    target = Target(
+        name="本地",
+        base_url="http://127.0.0.1:9600/",
+        authorized=True,
+        environment="test",
+    )
+    ordinary = pilot.mandate(d, target, detailed=True)
+    assert "pathway_version" not in ordinary
+    assert "pathway_version" not in pilot.mandate(
+        {}, target, detailed=True, pathways=True
+    )
+    policy = pilot.mandate(d, target, detailed=True, pathways=True)
+    assert policy["pathway_version"] == 1
+    for attack in (True, 2, None):
+        with pytest.raises(ValueError):
+            pilot.Explorer(
+                target, d, dict(policy, pathway_version=attack), None, None, None
+            )

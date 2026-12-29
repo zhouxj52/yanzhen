@@ -119,7 +119,7 @@ def route_history(steps):
     return result
 
 
-def mandate(discovery, target, *, detailed=False):
+def mandate(discovery, target, *, detailed=False, pathways=False):
     """Bind the goal inventory and actor pool before any exploration."""
     return {
         "version": 2,
@@ -135,6 +135,7 @@ def mandate(discovery, target, *, detailed=False):
         **({"sample_version": 1, "location_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
         **({"structured_version": 1, "submission_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"agenda_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
+        **({"pathway_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"turn_window_s": 900} if detailed and discovery.get("blueprints") else {}),
         **({"field_recheck": 1} if detailed and discovery.get("reference_data") else {}),
         **({"role_recheck": 1} if detailed and
@@ -522,7 +523,11 @@ class Explorer:
     def __init__(self, target, discovery, policy, model, lease, save):
         self.target, self.discovery, self.policy = target, discovery, policy
         self.model, self.lease, self.save = model, lease, save
-        current = mandate(discovery, target, detailed=policy.get("decision_version")==2)
+        current = mandate(discovery, target, detailed=policy.get("decision_version")==2,
+                          pathways=policy.get("pathway_version")==1)
+        require("pathway_version" not in policy or (type(policy["pathway_version"]) is int
+                and policy.get("agenda_version")==policy.get("context_version")==1),
+                "模型批次计划需要已验证的用例和执行记录")
         # Old sealed policies must never silently acquire new tools.
         self.reader = None
         self.created_records, self.trail = {}, None

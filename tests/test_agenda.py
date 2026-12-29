@@ -151,7 +151,7 @@ def test_checked_observation_uses_only_completed_steps_and_no_page_text():
         s["actions"][0]["ok"] = False
 
 
-async def real_browser():
+async def real_browser(*, pathways=False):
     reads = []
 
     async def route(req):
@@ -214,7 +214,7 @@ async def real_browser():
             "steps": [{"actor": "anonymous", "path": "/catalog/new", "status": 200}]
         },
     }
-    policy = pilot.mandate(d, target, detailed=True)
+    policy = pilot.mandate(d, target, detailed=True, pathways=pathways)
     log = {
         "parent": digest(policy),
         "steps": [],
