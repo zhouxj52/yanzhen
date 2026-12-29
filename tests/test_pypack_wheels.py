@@ -166,3 +166,48 @@ def test_plain_legacy_requirements_preserve_existing_base_choice(tmp_path, monke
     record = []
     sandbox.deps(tmp_path, "py", record)
     assert "base_image" not in record[0]
+
+
+@pytest.mark.parametrize(
+    "dockerfile, expected",
+    [
+        ("FROM python:3.12-slim", True),
+        ("FROM --platform=$BUILDPLATFORM docker.io/library/python:3.12 AS build", True),
+        ("FROM python:3.12 AS a\nFROM python:3.12-slim AS b", True),
+        ("FROM python:3.11 AS a\nFROM python:3.12 AS b", False),
+        ("FROM python:$PYTHON_VERSION", False),
+        ("FROM example.com/vendor/python:3.12", False),
+        ("# FROM python:3.12", False),
+        ("FROM node:22", False),
+    ],
+)
+def test_explicit_docker_python_and_unrelated_builds_use_distinct_paths(
+    tmp_path, monkeypatch, dockerfile, expected
+):
+    (tmp_path / "Dockerfile").write_text(dockerfile)
+    (tmp_path / "requirements.txt").write_text("flask")
+    calls = []
+
+    def obtain(tag, aliases):
+        calls.append(tag)
+        return "sha256:" + "1" * 64, "yz-runtime:" + "2" * 64
+
+    monkeypatch.setattr(sandbox, "obtain", obtain)
+    monkeypatch.setattr(sandbox, "local", lambda _tag: "sha256:" + "a" * 64)
+    monkeypatch.setattr(python_wheels, "verify_cached", lambda **kw: True)
+    record = []
+    sandbox.deps(tmp_path, "py", record)
+    assert calls == (["python:3.12-slim"] if expected else [])
+    assert ("base_image" in record[0]) is expected
+
+
+def test_unsupported_explicit_docker_python_is_not_silently_replaced(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "Dockerfile").write_text("FROM python:3.8.13 AS runtime")
+    (tmp_path / "requirements.txt").write_text("flask")
+    monkeypatch.setattr(
+        sandbox, "obtain", lambda *a: pytest.fail("no silent substitution")
+    )
+    with pytest.raises(ValueError, match="3.8.13"):
+        sandbox.deps(tmp_path, "py", [])

@@ -203,16 +203,28 @@ def _candidates(spec, minor):
     return [f"{minor}.{n}" for n in sorted(patches) if spec.contains(f"{minor}.{n}")]
 
 
+def _docker_python(dockerfile):
+    """Only infer from a unique literal official Python version, never a build arg."""
+    versions = set(
+        re.findall(
+            r"(?aim)^[ \t]*FROM[ \t]+(?:--platform=\S+[ \t]+)?(?:docker\.io/library/)?"
+            r"python:(3\.\d+)(\.\d+)?(?:-[\w.-]+)?(?:[ \t]+AS[ \t]+[\w.-]+)?[ \t]*\r?$",
+            dockerfile,
+        )
+    )
+    return next(iter(versions)) if len(versions) == 1 else None
+
+
 def interpreter(requires, dockerfile=""):
     """Choose a compatible series, then check the actual patch in the image."""
     require(isinstance(requires, str), "requires-python 必须是版本范围")
     spec = SpecifierSet(requires)
-    declared = re.findall(
-        r"(?im)^FROM (?:docker.io/library/)?python:(3\.\d+)(\.\d+)?(?:-[\w.-]+)?\s*$",
-        dockerfile,
-    )
-    if len(set(declared)) == 1:
-        minor, patch = declared[0]
+    if declared := _docker_python(dockerfile):
+        minor, patch = declared
+        require(
+            requires or minor in SUPPORTED,
+            "Dockerfile 声明的 Python 版本 " + minor + patch + " 不在可用镜像范围内",
+        )
         if minor in SUPPORTED and (
             (patch and spec.contains(minor + patch))
             or (not patch and _candidates(spec, minor))
@@ -263,6 +275,7 @@ class Package:
     runtime: bool
     dynamic: bool
     build: bool = False
+    declared_image: bool = False
 
     @property
     def profile(self):
@@ -314,12 +327,13 @@ def resolve(root, *, runtime=False, build=False):
     except ValueError:
         raise ValueError("requires-python 必须是可核对的版本范围") from None
     dockerfile = root / "Dockerfile"
-    version = interpreter(
-        requires,
+    docker_text = (
         dockerfile.read_text(errors="replace")
         if local_file(root, Path("Dockerfile"))
-        else "",
+        else ""
     )
+    version = interpreter(requires, docker_text)
+    declared_image = _docker_python(docker_text) is not None
     lock = Requirements()
     for file in ("pyproject.toml", "poetry.lock", "Dockerfile"):
         if local_file(root, Path(file)):
@@ -344,7 +358,8 @@ def resolve(root, *, runtime=False, build=False):
             version,
             False,
             bool(project.get("dynamic")),
-            True,
+            build=True,
+            declared_image=declared_image,
         )
     locked = poetry(root)
     if locked:
@@ -381,6 +396,7 @@ def resolve(root, *, runtime=False, build=False):
         version,
         runtime,
         bool(project.get("dynamic")),
+        declared_image=declared_image,
     )
 
 

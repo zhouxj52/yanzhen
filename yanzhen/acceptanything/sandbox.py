@@ -254,7 +254,7 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
     if kind == "py":
         if (root / "poetry.lock").exists():
             key += b"\0" + (root / "poetry.lock").read_bytes()
-        if package.version != "3.12" or package.requires or package.dynamic:
+        if package.version != "3.12" or package.requires or package.dynamic or package.declared_image:
             tag = "python:" + package.version + "-slim"
             try:
                 image, runtime = obtain(tag, ["mirror.gcr.io/library/" + tag])
