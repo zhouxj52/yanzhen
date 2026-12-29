@@ -7525,7 +7525,7 @@ def web_entry_script(pkg, key):
     return names, "ts-service", ["node", "--import=tsx", "./" + source[2]], None
 
 
-def web_entry_option(root, directory, key):
+def web_entry_option(root, directory, key, *, stateful=False):
     if key not in ("start", "dev", "serve", "start:dev", "dev:server", "start:server"):
         return
     if directory != "." and not web_entry_path(directory):
@@ -7544,10 +7544,18 @@ def web_entry_option(root, directory, key):
         take(member / "package.json"), object_pairs_hook=web_entry_object
     )
     logical = web_entry_script(package, key)
+    if stateful and not logical:
+        link = web_entry_chain(package.get("scripts", {}), key)
+        if link:
+            entry = re.fullmatch(
+                r"node (?:\./)?((?:[\w.-]+/)*[\w.-]+\.(?:js|mjs|cjs))", link[1]
+            )
+            if entry and web_entry_path(entry[1]):
+                logical = link[0], "node-service", ["node", "./" + entry[1]], None
     if not logical:
         return
     names, runtime, argv, port = logical
-    if "db:init" in package["scripts"]:
+    if not stateful and "db:init" in package["scripts"]:
         # A separate installation plan is needed. Never implicitly skip or run it.
         return
     if runtime == "next-dev":
@@ -7627,9 +7635,358 @@ def web_entry_option(root, directory, key):
 # END WEB ENTRY GRAMMAR
 
 
+# BEGIN WEB STATE GRAMMAR
+WEB_STATE_BINDINGS = {
+    "postgres": (
+        {"pg", "postgres", "@prisma/adapter-pg"},
+        {"DATABASE_URL", "POSTGRES_URL", "POSTGRESQL_URL"},
+        "16-alpine",
+        "database",
+    ),
+    "redis": (
+        {"redis", "ioredis", "@redis/client"},
+        {"REDIS_URL", "REDIS_CONNECTION_URL"},
+        "7-alpine",
+        "cache",
+    ),
+}
+WEB_STATE_MIGRATIONS = {
+    "db:migrate",
+    "migrate",
+    "db:init",
+    "migrate:deploy",
+    "db:migrate:deploy",
+    "migrate:up",
+}
+
+
+def state_command(pkg, script):
+    launch = web_entry_chain(pkg["scripts"], script)
+    if not launch:
+        return
+    chain, raw = launch
+    m = re.fullmatch(
+        r"(node|tsx|node --import[= ]tsx) (?:\./)?((?:[A-Za-z0-9_.-]+/)*[\w.-]+\.(?:js|mjs|cjs|ts|mts|cts))",
+        raw,
+    )
+    if m and web_entry_path(m[2]):
+        if m[1] == "node" and re.search(r"\.(?:js|cjs|mjs)$", m[2]):
+            return chain, ["node", "./" + m[2]]
+        if m[1] != "node" and any(
+            "tsx" in pkg.get(dep, {}) for dep in ("dependencies", "devDependencies")
+        ):
+            return chain, ["node", "--import=tsx", "./" + m[2]]
+
+
+def state_file(path):
+    return (
+        web_entry_path(path)
+        and not re.search(
+            r"(?i)(?:^|[./_-])(?:spec|stories|tests?|testdata|benchmark|fixture|example|mock|mocks|playwright|vite|vitest|jest|cypress|storybook)(?:[./_-]|$)|\.d\.ts$",
+            path,
+        )
+        and re.search(r"\.(?:tsx?|jsx?|mts|cts|mjs|cjs)$", path)
+    )
+
+
+def state_refs(raw):
+    # Read static uses, not strings/comments or a value in .env. Preserve the
+    # physical line number even when a multi-line block comment precedes it.
+    tokens = re.compile(
+        r"""(?ms)/\*.*?(?:\*/|\Z)|//[^\r\n]*|"""
+        r""""(?:\\.|[^"\\])*"|"""
+        + r"'(?:\\.|[^'\\])*'|"
+        + r"""`(?:\\.|[^\\`])*`|"""
+        + r"""(?<![\w.$])process\.env(?:\.([A-Z_0-9]+)\b|\[['"]([A-Z_0-9]+)['"]\])"""
+    )
+    line, offset = 1, 0
+    for token in tokens.finditer(raw):
+        line += raw.count("\n", offset, token.start())
+        offset = token.start()
+        field = token[1] or token[2]
+        if field:
+            yield line, field
+
+
+def state_sources(root, folder, base):
+    """Follow static local imports only. A neighboring service must not supply bindings."""
+    if base["runtime"] == "next-dev":
+        stack = [
+            p
+            for prefix in ("app", "pages", "src/app", "src/pages")
+            for p in (folder / prefix).rglob("*")
+            if p.is_file()
+            and (prefix.endswith("pages") or p.stem in ("route", "layout", "page"))
+        ]
+    else:
+        stack = [folder / base["argv"][-1]]
+    visited = set()
+    extensions = (".js", ".ts", ".mjs", ".cjs", ".tsx", ".jsx", ".mts", ".cts")
+    while stack:
+        file = stack.pop()
+        if file in visited or not file.is_relative_to(folder):
+            continue
+        visited.add(file)
+        relative = file.relative_to(folder).as_posix()
+        if (
+            not state_file(relative)
+            or not file.is_file()
+            or any(
+                (parent / "package.json").exists()
+                for parent in file.parents
+                if parent != folder and parent.is_relative_to(folder)
+            )
+        ):
+            continue
+        path = file.relative_to(root).as_posix()
+        content = web_entry_file(root, path)
+        raw = content.decode("utf-8-sig")
+        yield path, raw, hashlib.sha256(content).hexdigest()
+        for local in state_imports(raw):
+            target = file.parent
+            for part in Path(local).parts:
+                if part == "..":
+                    if target == folder:
+                        break
+                    target = target.parent
+                elif re.fullmatch(r"[\w.-]+", part):
+                    target /= part
+                else:
+                    break
+            else:
+                possible = (
+                    [target]
+                    if target.suffix
+                    else [target.with_suffix(x) for x in extensions]
+                    + [target / ("index" + x) for x in extensions]
+                )
+                if target.suffix in {".js", ".mjs", ".cjs"} and not target.exists():
+                    possible = [
+                        target.with_suffix(
+                            {".js": ".ts", ".mjs": ".mts", ".cjs": ".cts"}[
+                                target.suffix
+                            ]
+                        )
+                    ]
+                found = [p for p in possible if p.is_file() and not p.is_symlink()]
+                if len(found) == 1:
+                    stack.extend(found)
+
+
+def state_imports(text):
+    tokens = re.compile(
+        r"""(?ms)/\*.*?(?:\*/|\Z)|//[^\r\n]*|"""
+        + r"""(?<![\w.$])(?:from\s+|import\s+|(?:import|require)\s*\(\s*)['"](\.\.?/[\w./-]+)['"]|"""
+        + r""""(?:\\.|[^"\\])*"|"""
+        + r"'(?:\\.|[^'\\])*'|"
+        + r"""`(?:\\.|[^\\`])*`"""
+    )
+    return [t[1] for t in tokens.finditer(text) if t[1]]
+
+
+def web_state_option(root, directory, key):
+    root = root.resolve(strict=True)
+    base = web_entry_option(root, directory, key, stateful=True)
+    if not base:
+        return
+    folder = root / directory
+    pkg = json.loads(
+        web_entry_file(root, (folder / "package.json").relative_to(root).as_posix()),
+        object_pairs_hook=web_entry_object,
+    )
+    libs = pkg.get("dependencies", {})
+    if not isinstance(libs, dict):
+        return
+    eligible = {
+        kind
+        for kind, (drivers, _, _, _) in WEB_STATE_BINDINGS.items()
+        if drivers.intersection(libs)
+    }
+    if not eligible:
+        return
+    matches = {}
+    for path, raw, fingerprint in sorted(
+        state_sources(root, folder, base), key=lambda r: r[0]
+    ):
+        for n, name in state_refs(raw):
+            if not any(name in WEB_STATE_BINDINGS[k][1] for k in eligible):
+                continue
+            matches.setdefault(name, []).append(
+                {"file": path, "line": n, "sha256": fingerprint}
+            )
+    providers = []
+    for kind in sorted(eligible):
+        drivers, keys, version, name = WEB_STATE_BINDINGS[kind]
+        use = keys.intersection(matches)
+        if not use:
+            continue
+        if len(use) != 1:
+            return
+        field = next(iter(use))
+        providers.append(
+            {
+                "service": name,
+                "kind": kind,
+                "field": field,
+                "version": version,
+                "drivers": sorted(drivers.intersection(libs)),
+                "source": matches[field],
+            }
+        )
+    if not providers:
+        return
+    migration = None
+    jobs = sorted(WEB_STATE_MIGRATIONS.intersection(pkg["scripts"]))
+    if jobs:
+        if not any(x["kind"] == "postgres" for x in providers):
+            return
+        for script in jobs:
+            command = state_command(pkg, script)
+            if not command:
+                return
+            chain, argv = command
+            if migration and migration["argv"] != argv:
+                return
+            source = (folder / argv[-1]).relative_to(root).as_posix()
+            content = web_entry_file(root, source)
+            if not migration:
+                migration = {
+                    "script": script,
+                    "chain": chain,
+                    "argv": argv,
+                    "file": source,
+                    "sha256": hashlib.sha256(content).hexdigest(),
+                }
+    return {
+        **base,
+        "kind": "web_state",
+        "providers": providers,
+        "migration": migration,
+        "scope": "new_internal_services",
+    }
+
+
+def state_tables(value):
+    return type(value) is int and value >= 0
+
+
+def state_grammar(opt):
+    """Shape checks for review without a source tree. Full review rederives the offer as well."""
+    kinds = []
+    if not (
+        opt.get("scope") == "new_internal_services"
+        and type(opt.get("providers")) is list
+        and opt["providers"]
+    ):
+        return False
+    for dep in opt["providers"]:
+        if (
+            set(dep) != {"field", "service", "kind", "version", "drivers", "source"}
+            or dep["kind"] not in WEB_STATE_BINDINGS
+        ):
+            return False
+        valid, fields, version, service = WEB_STATE_BINDINGS[dep["kind"]]
+        if (
+            dep["field"] not in fields
+            or dep["service"] != service
+            or dep["version"] != version
+            or not dep["drivers"]
+            or dep["drivers"] != sorted(set(dep["drivers"]) & valid)
+            or not dep["source"]
+            or type(dep["source"]) is not list
+        ):
+            return False
+        for item in dep["source"]:
+            p = Path(item["file"])
+            if (
+                set(item) != {"file", "line", "sha256"}
+                or not p.is_relative_to(opt["directory"])
+                or not web_entry_path(item["file"])
+                or not state_file(p.relative_to(opt["directory"]).as_posix())
+                or type(item["line"]) is not int
+                or item["line"] < 1
+                or not re.fullmatch("[a-f0-9]{64}", item["sha256"])
+            ):
+                return False
+        kinds.append(dep["kind"])
+    if kinds != sorted(set(kinds)):
+        return False
+    migration = opt["migration"]
+    if migration is None:
+        return True
+    if (
+        set(migration) != {"script", "chain", "argv", "file", "sha256"}
+        or "postgres" not in kinds
+        or migration["script"] not in WEB_STATE_MIGRATIONS
+        or not migration["chain"]
+        or migration["chain"][0] != migration["script"]
+        or len(set(migration["chain"])) != len(migration["chain"])
+        or not all(re.fullmatch("[a-z][a-z0-9:_-]*", n) for n in migration["chain"])
+        or not re.fullmatch("[a-f0-9]{64}", migration["sha256"])
+    ):
+        return False
+    cmd = migration["argv"]
+    return (
+        type(cmd) is list
+        and cmd[:-1] in (["node"], ["node", "--import=tsx"])
+        and re.fullmatch(r"\./(?:[\w.-]+/)*[\w.-]+\.(?:js|mjs|cjs|ts|mts|cts)", cmd[-1])
+        is not None
+        and (len(cmd) == 3 or not cmd[-1].endswith(("ts", "mts", "cts")))
+        and web_entry_path(cmd[-1][2:])
+        and (Path(opt["directory"]) / cmd[-1]).as_posix() == migration["file"]
+    )
+
+
+# END WEB STATE GRAMMAR
+
+
+def check_data_services(env, row, opt, service):
+    stage = row["data_services"]
+    detail = {"binding","providers"}
+    if any(v["kind"]=="postgres" for v in opt["providers"]):
+        detail |= {"before","after"}
+        check(state_tables(stage.get("before")) and stage["before"]==0
+              and state_tables(stage.get("after")), "数据库缺少前后核对")
+    expected=[]
+    for item in opt["providers"]:
+        provider=next(x for x in env["services"] if x["name"]==item["service"])
+        requested=item["kind"]+":"+item["version"]
+        receipt=provider["probe"]
+        check(provider["requested"]==requested and not provider["source_readonly"]
+              and provider["provider"] in (requested,"mirror.gcr.io/library/"+requested)
+              and re.fullmatch("[0-9a-f]{64}",provider["container"])
+              and re.fullmatch("sha256:[0-9a-f]{64}",provider["image"])
+              and receipt["state"]=="ready" and receipt["method"]==(
+                  "database-query" if item["kind"]=="postgres" else "ping")
+              and all(state_tables(receipt[k]) for k in ("attempts","timeouts","duration_ms"))
+              and receipt["attempts"]>receipt["timeouts"], "缺少数据服务就绪记录")
+        expected.append({"service":item["service"],"receipt":digest(provider)})
+    check(stage["binding"]==digest(opt) and expected==stage["providers"], "临时数据源与启动回执不符")
+    if opt["migration"]:
+        detail.add("migration")
+        m=stage["migration"]
+        check(set(m)=={"source","container","started","ended","tables","image","exit_code","cleanup"}
+              and m["source"]==digest(opt["migration"]) and m["image"]==service["image"]
+              and re.fullmatch("[a-f0-9]{64}",m["container"])
+              and all(m["container"]!=s.get("container") for s in env["services"])
+              and m["cleanup"]=="removed"
+              and row["trial"]["started"]<=m["started"]<=m["ended"]<=row["trial"]["ended"]
+              and state_tables(m["tables"]) and 0<m["tables"]<=stage["after"]
+              and type(m["exit_code"]) is int and m["exit_code"]==0,
+              "迁移缺少独立表计数、执行记录或回收证据")
+    check(set(stage)==detail,"数据源证据字段不符")
+
+
 def check_web_entry(env,row,act,root=None):
-    check(set(act)=={"kind","protocol","directory","launcher","chain","runtime","argv","port",
-                      "installation","lock","files","purpose","parity"} and act["kind"]=="web_entry" and
+    stateful = act["kind"]=="web_state"
+    fields = {"kind","protocol","directory","launcher","chain","runtime","argv","port",
+              "installation","lock","files","purpose","parity"}
+    if stateful:
+        fields.update(("providers","migration","scope"))
+        check(state_grammar(act),"数据依赖缺少有效的声明")
+    else:
+        check(act["kind"]=="web_entry" and "data_services" not in row,"错误的启动方式")
+    check(set(act)==fields and
           type(act["protocol"]) is int and act["protocol"]==1 and act["purpose"]=="isolated_observation"
           and act["parity"]=="unverified" and act["lock"] in WEB_ENTRY_LOCKS
           and act["launcher"] in ("start","dev","serve","start:dev","dev:server","start:server")
@@ -7652,6 +8009,12 @@ def check_web_entry(env,row,act,root=None):
               and web_entry_path(argv[2][2:]),"TypeScript 服务命令不符合声明")
         files.add((Path(app)/argv[2]).as_posix())
         check(set(act["files"])==files,"服务脚本与入口文件未绑定")
+    elif stateful and act["runtime"]=="node-service":
+        check(port==8080 and len(argv)==2 and argv[0]=="node"
+              and re.fullmatch(r"\./(?:[\w.-]+/)*[\w.-]+\.(?:js|mjs|cjs)",argv[1])
+              and web_entry_path(argv[1][2:]),"Node 服务命令不符合声明")
+        files.add((Path(app)/argv[1]).as_posix())
+        check(set(act["files"])==files,"服务脚本与入口文件未绑定")
     else:
         extra=set(act["files"])-files
         check(act["runtime"]=="next-dev" and argv[:2]==["next","dev"]
@@ -7662,7 +8025,8 @@ def check_web_entry(env,row,act,root=None):
                                     Path(n).relative_to(app).as_posix()) for n in extra),
               "站点缺少布局或页面入口")
     if root is not None:
-        check(digest(web_entry_option(root,app,act["launcher"]))==digest(act),
+        provider = web_state_option if stateful else web_entry_option
+        check(digest(provider(root,app,act["launcher"]))==digest(act),
               "服务运行入口、清单或依赖锁与源码不同")
     if row["state"]!="ready":
         check(row["state"]=="blocked" and not row.get("response"),"未成功启动却标记为就绪")
@@ -7670,7 +8034,9 @@ def check_web_entry(env,row,act,root=None):
     live=row["processes"]
     services=env["services"]
     required={"application","yz-edge"}
-    check(len(live)==len(services)==2 and {r["service"] for r in live}=={r["name"] for r in services}==required
+    if stateful:
+        required.update(x["service"] for x in act["providers"])
+    check(len(live)==len(services)==len(required) and {r["service"] for r in live}=={r["name"] for r in services}==required
           and all(r["running"] is True and r["oom"] is False and r["exit_code"]==0 for r in live)
           and row["response"]==env["ready"] and row["response"]["application"]=="application"
           and not row["response"].get("ui"),"未核实服务和网关进程或 HTTP 响应")
@@ -7690,6 +8056,8 @@ def check_web_entry(env,row,act,root=None):
           and service["workdir"]==app and service["port"]==port and service["declaration"]==digest(act)
           and service["mode"]==act["runtime"] and service["parity"]=="unverified",
           "试运行与选中声明不匹配")
+    if stateful:
+        check_data_services(env,row,act,service)
     trial=row["trial"]
     packages=env["dependencies"][trial["dep_start"]:trial["dep_end"]]
     check(any(dep["stack"]=="js" and dep.get("image")==service["image"] and act["lock"] in dep["files"]
@@ -7755,7 +8123,7 @@ def verify_recovery_trial(env, row, action):
         check(row["state"]==("seeded" if changed else "unconfirmed"),"未核实基础数据变化")
         return
     check(row["state"] not in {"seeded","present","unconfirmed"},"初始化记录指向其他操作")
-    if kind=="web_entry":
+    if kind in ("web_entry","web_state"):
         check(trial,"缺少服务执行区间")
         check_web_entry(env,row,action)
     if not trial and kind not in ("declared_listener","doctrine_migrate","isolated_build_tools","source_wheel"):return
@@ -8524,7 +8892,7 @@ def verify_deployment_sources(root,p):
         n=row.get("selection",{}).get("choice")
         if not n:continue
         opt=numbered(row["options"],n)
-        if opt["kind"]=="web_entry":
+        if opt["kind"] in ("web_entry","web_state"):
             check_web_entry(env,row,opt,root)
         if opt["kind"]=="reference_group":
             verify_reference_sources(root,opt)

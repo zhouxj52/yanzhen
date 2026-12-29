@@ -646,7 +646,7 @@ function identitySurvey(attempt) {
 function recoveryPanel(s) {
   const env=s.automation?.environment, attempts=env?.recovery || [];
   const cmd=s.automation?.command, result=s.command_result;
-  const methods={web_entry:"按启动脚本恢复站点",fixture_member:"准备普通用户样本",release_assets:"发布前端资源",declared_sample:"加载声明的示例数据",first_run:"首次站点初始化",reference_group:"准备业务基础数据",local_suite:"独立服务与测试输入",local_member:"准备独立测试身份",initial_preferences:"完成首次设置",isolated_build_tools:"补齐锁定构建工具",declared_listener:"验证服务入口和监听",declared_seed:"初始化业务字典",doctrine_migrate:"迁移临时数据库",inspect:"检查部署依据",go_deployment:"Go 服务与数据库",django_settings:"Django 启动配置",artisan_migrate:"临时库迁移",go_module:"独立 Go 模块",composer_runtime:"PHP 运行时选版",declared_config:"部署模板",ci_sqlite:"CI 测试配置",source_wheel:"离线构建依赖",staged_node:"发布清单",workspace_node:"工作区服务",wizard:"首次安装",listen:"监听端口",entry:"服务入口"};
+  const methods={web_state:"准备数据服务与应用",web_entry:"按启动脚本恢复站点",fixture_member:"准备普通用户样本",release_assets:"发布前端资源",declared_sample:"加载声明的示例数据",first_run:"首次站点初始化",reference_group:"准备业务基础数据",local_suite:"独立服务与测试输入",local_member:"准备独立测试身份",initial_preferences:"完成首次设置",isolated_build_tools:"补齐锁定构建工具",declared_listener:"验证服务入口和监听",declared_seed:"初始化业务字典",doctrine_migrate:"迁移临时数据库",inspect:"检查部署依据",go_deployment:"Go 服务与数据库",django_settings:"Django 启动配置",artisan_migrate:"临时库迁移",go_module:"独立 Go 模块",composer_runtime:"PHP 运行时选版",declared_config:"部署模板",ci_sqlite:"CI 测试配置",source_wheel:"离线构建依赖",staged_node:"发布清单",workspace_node:"工作区服务",wizard:"首次安装",listen:"监听端口",entry:"服务入口"};
   const states={fixture_ready:"临时身份已复核，未发送邮件",scheduled:"已列入执行计划",provisioned:"已独立登录核验",initializing:"正在初始化",seeded:"已核实数据变化",present:"已有数据，未重复初始化",unconfirmed:"已执行，数据待核对",observed:"已观察",planning:"模型研判中",unavailable:"选择无效或无响应",selected:"执行中",declined:"未采用",ready:"入口有响应",verified:"身份已核对",blocked:"未就绪"};
   const labels={baseline:"初始集合",create:"创建记录",find:"按标记查询",miss:"无匹配对照",list:"重新读取集合"};
   const trialStatus={pass:"两轮一致",review:"结果有差异",blocked:"证据不足"};
@@ -1041,11 +1041,16 @@ function recoveryPanel(s) {
           opt?.kind==="release_assets" && t.trial?.state==="rolled_back" ? "保留原实例" : states[t.state]||t.state;
         return '<details><summary>'+esc([methods[opt?.kind]||"恢复评估",status,t.response?.status && "HTTP "+t.response.status, t.after_collection?.count!=null&&t.before_collection?.count!=null&&("记录 "+t.before_collection.count+" → "+t.after_collection.count),(t.trial?.duration_ms??t.duration_ms)!=null && (((t.trial?.duration_ms??t.duration_ms)/1000).toFixed(1)+" s")].filter(Boolean).join(" · "))+
           '</summary><p>'+esc(t.selection?.purpose || t.error || "")+'</p>'+identitySurvey(t)+
-          (opt?.kind==="web_entry"?
+          (["web_state","web_entry"].includes(opt?.kind)?
              '<p>'+esc([opt.directory,(opt.chain||[]).join(" → "),opt.lock].join(" · "))+'</p><p>'+
-             esc([opt.runtime==="next-dev"?"Next.js 开发站点":"TypeScript 服务", "端口 "+opt.port,
+             esc([opt.runtime==="next-dev"?"Next.js 开发站点":opt.runtime==="node-service"?"Node.js 服务":"TypeScript 服务", "端口 "+opt.port,
                t.state==="ready"?"服务与网关已核实":"未确认启动"].join(" · "))+
-             '</p><p class="muted">仅用于隔离试运行，未核对生产部署。</p>':"")+
+             '</p>'+(opt.kind==="web_state"?'<p>'+esc((opt.providers||[]).map(x=>x.kind+' · '+x.field+
+               ((t.data_services?.providers||[]).some(v=>v.service===x.service)?" 已就绪":" 未确认")).join("　"))+'</p>'+
+               (opt.migration?'<p>'+esc([opt.migration.script,t.data_services?.migration?.exit_code!=null&&("退出码 "+t.data_services.migration.exit_code),
+                t.data_services?.migration?.tables!=null&&("表数 "+t.data_services.before+" → "+t.data_services.migration.tables),
+                t.data_services?.after!=null&&("启动后 "+t.data_services.after)].filter(Boolean).join(" · "))+'</p>':""):"")+
+             '<p class="muted">仅用于隔离试运行，未核对生产部署。</p>':"")+
           (opt?.kind==="fixture_member"?'<p>来自 '+esc(opt.source+' · 第 '+opt.line+' 行')+'。仅准备测试身份，不计入真实邮箱验证。</p>'+(t.landings?.length?details("同一入口的身份对照",t.landings.map(v=>({身份:v.actor,入口:v.start||"/",实际到达:v.path,响应:v.status,要求邮箱验证:v.gate?"是":"否"}))):""):"")+details("失败现场、候选配置与回执",t)+'</details>';
       }).join("")+'</div>');
   }

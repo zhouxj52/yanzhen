@@ -122,7 +122,7 @@ def web_entry_script(pkg, key):
     return names, "ts-service", ["node", "--import=tsx", "./" + source[2]], None
 
 
-def web_entry_option(root, directory, key):
+def web_entry_option(root, directory, key, *, stateful=False):
     if key not in ("start", "dev", "serve", "start:dev", "dev:server", "start:server"):
         return
     if directory != "." and not web_entry_path(directory):
@@ -141,10 +141,18 @@ def web_entry_option(root, directory, key):
         take(member / "package.json"), object_pairs_hook=web_entry_object
     )
     logical = web_entry_script(package, key)
+    if stateful and not logical:
+        link = web_entry_chain(package.get("scripts", {}), key)
+        if link:
+            entry = re.fullmatch(
+                r"node (?:\./)?((?:[\w.-]+/)*[\w.-]+\.(?:js|mjs|cjs))", link[1]
+            )
+            if entry and web_entry_path(entry[1]):
+                logical = link[0], "node-service", ["node", "./" + entry[1]], None
     if not logical:
         return
     names, runtime, argv, port = logical
-    if "db:init" in package["scripts"]:
+    if not stateful and "db:init" in package["scripts"]:
         # A separate installation plan is needed. Never implicitly skip or run it.
         return
     if runtime == "next-dev":
@@ -281,11 +289,19 @@ def options(root):
 
 
 def run(sb, item):
+    from . import web_state
     from .sandbox import dependency_files, deps
 
+    stateful = item.get("kind") == "web_state"
+
     def verify():
+        expected = (
+            web_state.web_state_option(sb.root, item["directory"], item["launcher"])
+            if stateful
+            else web_entry_option(sb.root, item["directory"], item["launcher"])
+        )
         require(
-            item == web_entry_option(sb.root, item["directory"], item["launcher"]),
+            item == expected,
             "服务脚本、入口文件或依赖声明已经变化",
         )
 
@@ -315,13 +331,18 @@ def run(sb, item):
     else:
         prepare += "test ! -e node_modules; cp -R /deps/node_modules .; "
     prepare += 'cd "/tmp/project/$3"; shift 3; '
+    member = Path(item["directory"]).relative_to(item["installation"]).as_posix()
+    assignment = (
+        web_state.initialize(sb, item, image, prepare, member, verify)
+        if stateful
+        else {}
+    )
     if item["runtime"] == "next-dev":
         # Ask Node for the exact in-tree package. No inherited bin paths, npm
         # lifecycle hooks, npx downloads, or script evaluation.
         prepare += 'test "$1" = next; shift; file=$(node -p \'require.resolve("next/dist/bin/next")\'); exec node "$file" "$@"'
     else:
         prepare += 'test "$1" = node; shift; exec node "$@"'
-    member = Path(item["directory"]).relative_to(item["installation"]).as_posix()
     args = [
         "-ec",
         prepare,
@@ -343,6 +364,7 @@ def run(sb, item):
             "NO_UPDATE_NOTIFIER": "1",
             "npm_config_offline": "true",
             "CI": "true",
+            **assignment,
         },
         source=True,
         entry="/bin/sh",
@@ -361,6 +383,9 @@ def run(sb, item):
     row = sb.info["recovery"][-1]
     row["processes"] = processes
     names = {"application", "yz-edge"}
+    if stateful:
+        names.update(x["service"] for x in item["providers"])
+        web_state.after_start(sb, item)
     require(
         len(processes) == len(names)
         and {k["service"] for k in processes} == names

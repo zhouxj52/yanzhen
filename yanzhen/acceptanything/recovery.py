@@ -181,6 +181,7 @@ def alternatives(sb):
             service_profiles,
             symfony_runtime,
             web_entry,
+            web_state,
         )
 
         for provider, arg in (
@@ -189,6 +190,7 @@ def alternatives(sb):
             (django_recovery.options, sb),
             (go_deploy.alternatives, sb),
             (service_profiles.choices, sb),
+            (web_state.options, sb.root),
             (web_entry.options, sb.root),
         ):
             options.extend(discover(provider.__module__.split(".")[-1], provider, arg, default=[]))
@@ -283,7 +285,7 @@ def retry(sb, option):
         serve_php(sb, runtime=option)
     elif option["kind"] == "staged_node":
         launch_staged(sb, option)
-    elif option["kind"] == "web_entry":
+    elif option["kind"] in {"web_entry", "web_state"}:
         from . import web_entry
         web_entry.run(sb, option)
     elif option["kind"] == "workspace_node":
@@ -318,6 +320,12 @@ async def choose(model, journal, observed, choices, save):
         "observed": observed,
         "options": {str(i + 1): v for i, v in enumerate(choices)},
     }
+    if any(o["kind"] == "web_state" for o in choices):
+        request["instruction"] += (
+            "web_state 可为服务同时新建临时 PostgreSQL 或 Redis，具体依赖来自包声明及环境变量引用。"
+            "若有 migration 会在独占空库中运行声明的本地迁移并复查表数量。只能用临时地址，不提供原配置值。"
+            "对比其他候选及实际错误，优先还原当前服务需要的依赖，不要把就绪等同业务通过。"
+        )
     if any(o["kind"] == "web_entry" for o in choices):
         request["instruction"] += (
             "web_entry 可依据清单、入口和锁文件，尝试运行独立的 TypeScript 服务或 Next.js 开发站点。"
