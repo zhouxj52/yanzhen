@@ -516,12 +516,16 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
         bind_db = django and not (direct and project.get("django_test_profile"))
         php_profile = project.get("php_profile") if php else None
         laravel = php_profile and php_profile.get("kind")=="artisan_test"
+        laravel_sqlite = bool(laravel and php_profile.get("database") == "sqlite")
         pest_events = bool(laravel and php_profile.get("pest"))
         if laravel:
             from . import laravel_tests, environments
             suites=environments.php_suites(source)
             require(subdir=="." and project["php_suites"]==suites and runner in suites
                     and php_profile == laravel_tests.identify(source,suites), "测试数据库声明与快照不符")
+            if laravel_sqlite:
+                require("db_clients" not in project and task not in project.get("local_suites", {}),
+                        "SQLite 原生套件不得复用关联服务")
         elif php_profile:
             from . import symfony_runtime
             require(php_profile in symfony_runtime.options(source), "PHP 配置与快照不符")
@@ -873,7 +877,9 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
             elif php:
                 binary = "phpunit"
                 if laravel:
-                    common, receipt=laravel_tests.prepare(common,php_profile,db,docker)
+                    common, receipt = laravel_tests.prepare(
+                        common, php_profile, db, docker, image=image
+                    )
                     preparation.append(receipt)
                     binary = "vendor/bin/pest" if php_profile.get("pest") else "vendor/bin/phpunit"
                 elif php_profile:
@@ -1262,6 +1268,8 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
             and report.get("node_exit_consistent", True)
             and all(preparation_succeeded(p) for p in preparation)
             and proc.returncode == int(bool(failed))
+            # A fail-fast PHPUnit report contains only tests executed before the stop.
+            and not (laravel_sqlite and failed and php_profile["sqlite"]["stop_early"])
             and all(t["status"] in ("passed", "failed") for t in tests)
         ),
         metrics={"tests.failed": failed},

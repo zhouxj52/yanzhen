@@ -7617,6 +7617,20 @@ def verify_materials(env, project, root=None):
         check(len(listed)==row["modules"] and digest(listed)==row["listing"],
               "Go 镜像逐模块复核与快照不一致")
 
+    profile = project.get("php_profile") or {}
+    if profile.get("kind") == "artisan_test" and profile.get("database") == "sqlite":
+        suites = project.get("php_suites") or {}
+        check(len(suites) == 1, "原生 SQLite 需要唯一套件")
+        runner = project["runners"].get(next(iter(suites)))
+        manifests = {k:profile["inputs"].get(k) for k in ("composer.json","composer.lock")}
+        check(image(runner) and all(good(h) for h in manifests.values()) and any(
+            row.get("source") == "composer-lock" and row.get("state") == "installed"
+            and row.get("stack") == "php" and row.get("framework") == "laravel"
+            and row.get("dev") is True and row.get("scripts") is row.get("plugins") is False
+            and row.get("inputs") == manifests and row.get("image") == runner
+            and row.get("vendor") == "vendor" and row.get("runtime_check") == "check-platform-reqs"
+            for row in records
+        ), "原生 SQLite 未绑定锁定的开发依赖镜像")
     client=project.get("db_clients")
     if client is not None:
         check(client in records and client["source"]=="native-db-tools" and client["state"]=="ready"
@@ -9908,10 +9922,181 @@ def pest_receipt(profile, source):
     return {"tests/Pest.php"} | ({"tests/bootstrap.php"} if info["bootstrap"].endswith("tests/bootstrap.php") else set())
 
 
+def verify_sqlite_declarations(root, profile):
+    """Re-read the XML, lock and schema owner. Do not execute PHP or load project plugins."""
+    from xml.etree import ElementTree
+
+    root = Path(root).resolve(strict=True)
+    strategy = profile["sqlite"]
+    check(not any((root / f).exists() or (root / f).is_symlink()
+                  for f in (".env", ".env.testing", ".env.test", "bootstrap/cache/config.php"))
+          and all((root / k).resolve() == root / k for k in profile["inputs"]),
+          "SQLite 测试与现有配置或链接冲突")
+    spec = read((root / "composer.json").read_bytes())
+    lock = read((root / "composer.lock").read_bytes())
+    check("laravel/framework" in spec.get("require", {})
+          and "phpunit/phpunit" in spec.get("require-dev", {})
+          and "pestphp/pest" not in spec["require-dev"]
+          and spec.get("config", {}).get("vendor-dir", "vendor") == "vendor"
+          and any(p["name"] == "laravel/framework" for p in lock["packages"])
+          and any(p["name"] == "phpunit/phpunit" for p in lock["packages-dev"]),
+          "SQLite 缺少固定框架和开发测试依赖")
+    raw = (root / profile["suite"]).read_text(encoding="utf-8-sig")
+    check("<!DOCTYPE" not in raw and "<!ENTITY" not in raw, "测试 XML 不接受实体声明")
+    try:
+        tree = ElementTree.fromstring(raw)
+    except ElementTree.ParseError as exc:
+        raise ValueError("无法解析 PHPUnit 声明") from exc
+    check(tree.tag == "phpunit" and tree.get("bootstrap") in ("vendor/autoload.php", "./vendor/autoload.php")
+          and len(tree.findall("php")) == 1 and not tree.findall("./testsuites/testsuite/exclude")
+          and not tree.findall("./extensions/*")
+          and all(not k.startswith("stopOn") or k in ("stopOnFailure","stopOnError","stopOnDefect")
+                  or v in ("false","0") for k, v in tree.attrib.items())
+          and strategy["stop_early"] is any(k in ("stopOnFailure","stopOnDefect") and v not in ("0", "false")
+                                             for k, v in tree.attrib.items()), "PHPUnit 入口或停止条件不同")
+    values = {}
+    for item in tree.find("php"):
+        key = item.get("name", "")
+        check(item.tag in ("env","server") and re.fullmatch("[A-Z][A-Z0-9_]*", key)
+              and key not in values and {"name","value"} <= item.attrib.keys() <= {"name","value","force"}
+              and key not in ("APP_KEY","APP_CONFIG_CACHE","APP_BASE_PATH")
+              and (key in ("DB_CONNECTION","DB_DATABASE")
+                   or not key.startswith(("DB_", "DATABASE_", "TEST_DB_", "TEST_DATABASE_", "PG",
+                                          "POSTGRES_", "MYSQL_"))),
+              "PHPUnit 出现未确认的测试环境变量")
+        if key == "DB_DATABASE":
+            check(item.tag == "env" and item.get("force", "false") in ("false", "0"),
+                  "PHPUnit 强制覆盖隔离测试库")
+        values[key] = item.get("value")
+    check(values.get("APP_ENV") == profile["app_env"] and values.get("DB_CONNECTION") == "sqlite"
+          and values.get("DB_DATABASE") == (":memory:" if strategy["storage"] == "memory" else ""),
+          "SQLite 未由测试套件明确指定")
+    declared = Path(strategy["source"])
+    check(any(re.fullmatch(r"tests?(?:/[\w-]+)*", folder := (node.text or "").strip().removeprefix("./"))
+              and Path(folder) in declared.parents and not node.get("phpVersion")
+              and re.fullmatch(r"[\w-]*\.php", suffix := node.get("suffix","Test.php"))
+              and declared.name.endswith(suffix)
+              for node in tree.findall("./testsuites/testsuite/directory")),
+          "SQLite 结构依据不属于已选测试目录")
+    def code(path):
+        text = (root / path).read_text(encoding="utf-8-sig")
+        return re.sub(r"""('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")|/\*.*?\*/|(?://|#)[^\n]*""",
+                      lambda m: m[1] or " ", text, flags=re.S)
+    trait = strategy["trait"]
+    body = code(declared)
+    check(re.search(r"(?m)^\s*use\s+Illuminate\\Foundation\\Testing\\" + trait + r"\s*;", body)
+          and body.startswith("<?php") and "<<<" not in body
+          and re.search(r"\bpublic\s+function\s+test\w*\s*\(", body)
+          and re.search(r"\bclass\s+\w+\s+extends\s+[\w\\]+\s*\{[^}]*\buse\s+" + trait + r"\s*;", body),
+          "SQLite 未找到测试管理数据库结构的依据")
+    config = [p for p in ("config/database.php","app/Config/database.php") if (root / p).is_file()]
+    check(len(config) == 1 and config[0] in profile["inputs"], "SQLite 配置不唯一")
+    text = code(config[0])
+    parts = re.split(r"\breturn\s*\[", text)
+    check(text.startswith("<?php") and "<<<" not in text and "?>" not in text and len(parts) == 2,
+          "SQLite 配置未明确返回连接清单")
+    text = parts[1]
+    paths, stack = {}, []
+    for match in re.finditer(r"""('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")(\s*=>\s*(\[)?)?|[\[\]]""", text):
+        if match[2]:
+            path = tuple(stack) + (match[1][1:-1],)
+            if path in (("default",), ("connections",), ("connections","sqlite")):
+                check(path not in paths, "SQLite 连接或默认项重复")
+                paths[path] = match.start()
+            if match[3]:
+                stack.append(path[-1])
+        elif match[0] == "[":
+            stack.append(None)
+        elif match[0] == "]":
+            if not stack:
+                break
+            stack.pop()
+    blocks = re.findall(r"""['"]sqlite['"]\s*=>\s*\[([^\[\]]*)\]""", text)
+    check(("default",) in paths and ("connections","sqlite") in paths
+          and len(blocks) == len(re.findall(r"""['"]sqlite['"]\s*=>""", text)) == 1
+          and re.search(r"""['"]connections['"]\s*=>\s*\[""", text)
+          and re.match(r"""['"]default['"]\s*=>\s*(?:\w+\s*\(\s*)?env\(\s*['"]DB_CONNECTION['"]\s*[,)]""",
+                       text[paths[("default",)]:]),
+          "缺少可独立绑定的 SQLite 连接")
+    block = blocks[0]
+    keys = re.findall(r"""['"]([^'"]+)['"]\s*=>""", block)
+    if strategy["storage"] == "tmpfs":
+        check(re.search(
+            r"""['"]database['"]\s*=>\s*(?:\w+\s*\(\s*)?env\(\s*['"]DB_DATABASE['"]\s*\)?\s*,\s*"""
+            r"""(?:storage|database)_path\(\s*['"](?:[\w-]+/)*[\w-]+\.(?:sqlite3?|db)['"]\s*\)\s*\)\s*(?:,|$)""",
+            block), "空数据库声明未找到 Laravel 本地 SQLite 文件依据")
+    check(len(keys) == len(set(keys)) == block.count("=>") and "..." not in block
+          and not {"host","username","port","password","read","write"} & set(keys)
+          and re.search(r"""['"]driver['"]\s*=>\s*['"]sqlite['"]\s*(?:,|$)""", block)
+          and re.search(r"""['"]database['"]\s*=>\s*(?:\w+\s*\(\s*)?env\(\s*['"]DB_DATABASE['"]\s*[,)]""", block)
+          and ("url" not in keys or re.search(
+              r"""['"]url['"]\s*=>\s*env\(\s*['"](?:DB_URL|DATABASE_URL)['"]\s*\)\s*(?:,|$)""", block)),
+          "SQLite 连接来源和驱动不匹配")
+
+
+def verify_sqlite_receipt(project, key, report, source):
+    profile = project["php_profile"]
+    strategy = profile.get("sqlite") or {}
+    suite = profile["suite"]
+    inputs = profile["inputs"]
+    check(set(profile) == {"kind","framework","database","connection","suite","server_key","app_env",
+                           "fixture","inputs","key","sqlite"}
+          and profile["kind"] == "artisan_test" and profile["framework"] == "laravel"
+          and profile["database"] == profile["connection"] == "sqlite"
+          and profile["key"] == "DB_DATABASE" and profile["server_key"] is False
+          and profile["app_env"] in ("test","testing") and profile["fixture"] is None
+          and "db_clients" not in project and key not in project.get("local_suites",{})
+          and suite in ("phpunit.xml","phpunit.xml.dist","phpunit.dist.xml")
+          and key == "phpunit-" + sha(suite.encode())[:12] and project["php_suites"] == {key:suite}
+          and re.fullmatch("sha256:[0-9a-f]{64}", project["runners"].get(key, ""))
+          and set(strategy) == {"protocol","storage","schema","trait","source","stop_early"}
+          and strategy["protocol"] == "laravel-sqlite/v1" and strategy["schema"] == "suite"
+          and strategy["storage"] in ("memory","tmpfs") and type(strategy["stop_early"]) is bool
+          and strategy["trait"] in ("RefreshDatabase","DatabaseMigrations")
+          and re.fullmatch(r"tests?(?:/[\w-]+)+\.php", strategy["source"])
+          and len(inputs) == 7
+          and set(inputs) - {suite,"composer.json","composer.lock","artisan","bootstrap/app.php",
+                             strategy["source"]} in ({"config/database.php"},{"app/Config/database.php"}),
+          "原生 SQLite 协议、运行器或输入不匹配")
+    verify_attested_paths(inputs,source)
+    if source is not None:
+        verify_sqlite_declarations(source,profile)
+    if not report:
+        return
+    image = project["runners"][key]
+    prep = report.get("preparation", [])
+    record = dict(protocol="laravel-sqlite/v1", scope="native-only", network="none",
+                  readonly_source=True, scratch="tmpfs", image=image, driver="sqlite",
+                  connection="sqlite", variable="DB_DATABASE", suite=suite, inputs=inputs,
+                  storage=strategy["storage"], schema="suite", probe="laravel-pdo-database-list",
+                  output_sha256=sha(b"laravel-sqlite-ready\n"))
+    tests = report.get("tests", [])
+    failures = sum(t.get("status") == "failed" for t in tests)
+    # PHP probe identity, pinned to the v1 effective Laravel config and PDO checks.
+    command = ["php","-r","sha256:3b73b6f7ecc7a4e3dfb02d2b506f6220ba69a31c8357328bfd6e06ac6d277f1b"]
+    check(report["format"] == "junit" and report["workdir"] == "." and report["image"] == image
+          and report["command"] == ["vendor/bin/phpunit","--do-not-cache-result","--configuration",
+                                    suite,"--log-junit","/tmp/result.xml"]
+          and digest(prep) == digest([dict(command=command,exit_code=0,record=record)])
+          and type(report.get("complete")) is bool and type(report.get("exit_code")) is int
+          and re.fullmatch("[a-f0-9]{64}", report.get("junit_sha256",""))
+          and type(report.get("metrics",{}).get("tests.failed")) is int
+          and report["metrics"]["tests.failed"] == failures
+          and (not report["complete"] or tests and report["exit_code"] == int(bool(failures))
+               and not (strategy["stop_early"] and failures)
+               and all(t["status"] in ("passed","failed") for t in tests)),
+          "原生 SQLite 缺少隔离、查询或套件执行证据，或提前停止却标记为完整")
+
+
 def verify_php_receipt(project,key,report,source):
     profile=project.get("php_profile") or {}
     laravel=profile.get("kind")=="artisan_test"
     prep=report.get("preparation",[])
+    if laravel and (profile.get("database") == "sqlite" or "sqlite" in profile):
+        return verify_sqlite_receipt(project,key,report,source)
+    check(not any(r.get("command", [])[:2] == ["php","-r"]
+                  or (r.get("record") or {}).get("protocol") == "laravel-sqlite/v1" for r in prep),
+          "原生 SQLite 缺少对应方案")
     if not laravel:
         check(not any((r.get("record") or {}).get("connection") and
                       r.get("command",[])[:2]==["php","artisan"] for r in prep),
