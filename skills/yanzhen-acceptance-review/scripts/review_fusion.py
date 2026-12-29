@@ -3637,7 +3637,7 @@ def review_turn_window(policy, batch):
           "探索时段或收尾位置不符")
 
 
-SAMPLE_ACTIONS={"compare_pages","compare_json"}
+SAMPLE_ACTIONS={"compare_pages","compare_json","compare_content"}
 SAMPLE_FIELDS=("id slug name title label type category status state active description start end start_date "
     "end_date date_from date_to timezone is_public published created_at updated_at items count total").split()
 
@@ -3663,6 +3663,82 @@ def sample_path(path):
         r"(?i)delete|remove|logout|sign.?out|token|password|email|reset|invite|billing|purchase|upload|send|webhook|external|checkout|subscribe|payment|install|admin|register|auth|flush|cancel|confirm|order-now|destroy|export|import|activate|submit|pay|buy|execute|unsubscribe|drop|clear|purge",path)
 
 
+# BEGIN VISIBLE SAMPLE
+VISIBLE_GUIDE = (
+    "compare_content 可在本页用主读者、另一身份、另一身份、主读者四次独立复查正文。"
+    "baseline 的 blocks 为可见正文块数，first 为首块类型，times 为带时间标签的块数，"
+    "emphasis 为含加粗内容的块序号，从 1 开始。仅记录摘要，不能猜测原文或把顺序等同语义。"
+    "适合核对有明确要求的页面内容、展现或跨身份差异，不能用于代替编辑或提交。"
+)
+
+
+def visible_shape(value):
+    if (
+        type(value) is not dict
+        or set(value) != {"heading", "blocks"}
+        or type(value["blocks"]) is not list
+        or len(value["blocks"]) < 2
+    ):
+        return False
+
+    def sha(v):
+        return type(v) is str and bool(re.fullmatch("[a-f0-9]{64}", v))
+
+    types = {"paragraph", "time", "heading", "term", "definition", "quotation", "code"}
+    if not sha(value["heading"]):
+        return False
+    seen = set()
+    for b in value["blocks"]:
+        if (
+            type(b) is not dict
+            or set(b) != {"kind", "text", "weight", "emph", "time"}
+            or not sha(b["text"])
+            or b["text"] == value["heading"]
+            or type(b["kind"]) is not str
+            or b["kind"] not in types
+            or type(b["weight"]) is not int
+            or not 1 <= b["weight"] <= 1000
+            or type(b["emph"]) is not bool
+            or type(b["time"]) is not bool
+            or b["kind"] == "time"
+            and not b["time"]
+        ):
+            return False
+        seen.add(b["text"])
+    return len(seen) >= 2 and any(
+        x["kind"] not in ("heading", "term") for x in value["blocks"]
+    )
+
+
+def visible_summary(data):
+    if not visible_shape(data):
+        return None
+    return {
+        "fingerprint": digest(data),
+        "blocks": len(data["blocks"]),
+        "first": data["blocks"][0]["kind"],
+        "times": sum(x["time"] for x in data["blocks"]),
+        "emphasis": [
+            i
+            for i, x in enumerate(data["blocks"], 1)
+            if x["weight"] >= 600 or x["emph"]
+        ],
+    }
+
+
+def visible_candidates(prompt):
+    # Project shape and positions only. Keep the complete fingerprints in the
+    # original offer and the archived reads, never multiply them by actor in the prompt.
+    for k, option in list(prompt["choices"].items()):
+        if option["kind"] == "compare_content":
+            prompt["choices"][k] = dict(
+                option, baseline=visible_summary(option["baseline"])
+            )
+
+
+# END VISIBLE SAMPLE
+
+
 def review_sample_option(policy,step,a):
     path=a["path"]
     before=step["before"]
@@ -3676,6 +3752,11 @@ def review_sample_option(policy,step,a):
               and path not in ("/api","/api/") and sample_path(path[4:] if path.startswith("/api/") else path),
               "接口路径未批准")
         sample_shape(base)
+    elif a["kind"]=="compare_content":
+        root,_,num = path.rstrip("/").rpartition("/")
+        direct = path!="/" and (sample_path(path) or (
+            root and "//" not in path and len(path)<=159 and sample_path(root) and re.fullmatch("[0-9]{1,23}",num)))
+        check(policy.get("visible_version")==1 and direct and visible_shape(base), "正文、地址或初始观测无效")
     else:
         check(a["kind"]=="compare_pages" and sample_path(path) and set(base)=={"family","records"}
               and len(base["records"])==2 and len({r["title"] for r in base["records"]})==2
@@ -3713,8 +3794,9 @@ def review_comparison(policy,step,used):
     primary,peer=step["actor"],a["peer"]
     path=a["path"]
     data=a["baseline"]
-    if a["kind"]=="compare_json":
-        order=[(actor,"json",path) for actor in (primary,peer,peer,primary)]
+    if a["kind"] in {"compare_json","compare_content"}:
+        label = "json" if a["kind"]=="compare_json" else "content"
+        order=[(actor,label,path) for actor in (primary,peer,peer,primary)]
     else:
         x,y=data["records"]
         order=[(primary,"list",path),(primary,"first",x["path"]),(primary,"second",y["path"]),
@@ -3737,6 +3819,9 @@ def review_comparison(policy,step,used):
         if view=="json":
             check(set(r)==keys|{"observed"},"接口样本字段异常")
             sample_shape(r["observed"])
+            matched=r["observed"]==data
+        elif view=="content":
+            check(set(r)==keys|{"observed"} and visible_shape(r["observed"]), "正文字段不符")
             matched=r["observed"]==data
         else:
             check(set(r)==keys|{"observations","matches"} and r["observations"],"页面缺少字段摘要")
@@ -3764,13 +3849,17 @@ def review_comparison(policy,step,used):
                for r in rows) else "unavailable")
     elif states[0]!="same":
         state="unstable"
-    elif a["kind"]=="compare_json" and any(rows[i]["observed"]!=rows[-1-i]["observed"] for i in range(2)):
+    elif a["kind"] in {"compare_json","compare_content"} and any(rows[i]["observed"]!=rows[-1-i]["observed"] for i in range(2)):
         state="unstable"
     elif a["kind"]=="compare_pages" and primary==peer and any(rows[i]["matches"]!=rows[-1-i]["matches"] for i in range(3)):
         state="unstable"
     else:
         state="difference" if "difference" in states else "same"
     checks=[dict(actor=r["actor"],view=r["view"],status=r.get("status"),outcome=r["outcome"]) for r in rows]
+    if a["kind"]=="compare_content":
+        for part,row in zip(checks,rows,strict=True):
+            if "observed" in row:
+                part["layout"]=visible_summary(row["observed"])
     check(digest(after)==digest(dict(actor=primary,path=path,counts={},channel="sample",sample=dict(state=state,
           peer=peer,checks=checks))),"样本对照结论与读回不一致")
 
@@ -4002,6 +4091,7 @@ ATTEMPT_KINDS = {
     "read_api",
     "compare_pages",
     "compare_json",
+    "compare_content",
 }
 HOLD_REASONS = {
     "missing_basis",
@@ -4363,6 +4453,11 @@ def verify_pilot_inputs(policy, discovery, j):
         check(type(policy["submission_version"]) is int and policy["submission_version"]==1
               and policy.get("structured_version")==1 and policy.get("agenda_version")==1,
               "未授权的表单提交反馈")
+    if "visible_version" in policy:
+        check(type(policy["visible_version"])is int and policy["visible_version"]==1
+              and policy.get("sample_version")==policy.get("pathway_version")==1
+              and (not j.get("instructions") or VISIBLE_GUIDE in j["instructions"]),
+              "正文对照未授权")
     if "form_profile_version" in policy:
         check(type(policy["form_profile_version"])is int and policy["form_profile_version"]==1
               and policy.get("submission_version")==policy.get("pathway_version")==1
@@ -4531,6 +4626,8 @@ def verify_pilot_inputs(policy, discovery, j):
                                    for item in history[-10:]]
             else:
                 check("goal_map" not in r,"旧批次不能借用目标映射")
+            if policy.get("visible_version")==1:
+                visible_candidates(prompt)
             if policy.get("pathway_version")==1:
                 check(compressed and agenda and TURN_GUIDE in j["instructions"] and "plan" in b,
                       "缺少批次执行规则")
@@ -13539,6 +13636,7 @@ def draft_evidence(s, p):
             "read_api",
             "compare_pages",
             "compare_json",
+            "compare_content",
         ):
             row["actions"].append(call)
         sample = (step.get("after") or {}).get("sample") or {}

@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from ..verifyagent.executor import ToolExecutor
 from ..verifyagent.projects import MANAGED_ORIGINS
 from ..verifyagent.schema import Run, digest
+from . import visible_sample
 from .exploration import path_ok, safe
 from .formats import require
 from .interactive import DENY
@@ -32,7 +33,7 @@ GUIDE = (
     "denied 只说明观察到 401/403，difference 是差异线索。不能推断权限应当如何、"
     "完整性或业务通过。不要用重复对比代替真实创建、审批等写入操作。"
 )
-KINDS = {"compare_pages", "compare_json"}
+KINDS = {"compare_pages", "compare_json", "compare_content"}
 FIELDS = (
     "id",
     "slug",
@@ -87,6 +88,8 @@ def page_allowed(path, kind):
         or DENY.search(path)
     ):
         return False
+    if kind == "compare_content":
+        return bool(surface_safe(path) or (path.rstrip("/").rsplit("/",1)[-1].isdigit() and link_allowed(path)))
     if kind == "compare_json":
         return bool(
             path not in ("/api", "/api/")
@@ -215,6 +218,15 @@ async def menu(explorer, page, state):
     choices = []
     if page_allowed(path, "compare_json") and (source := await document(page)):
         choices.append({"kind": "compare_json", "path": path, "baseline": source})
+    if (
+        explorer.policy.get("visible_version") == 1
+        and page_allowed(path, "compare_content")
+        and not urlsplit(page.url).query
+        and not urlsplit(page.url).fragment
+        and urlsplit(page.url).path == path
+        and (profile := await visible_sample.profile(page))
+    ):
+        choices.append({"kind": "compare_content", "path": path, "baseline": profile})
     if page_allowed(path, "compare_pages"):
         results = await page.evaluate(TITLE_ROWS)
         for offer in page_pairs(results["entries"] if not results["busy"] else []):
@@ -252,7 +264,8 @@ def visits(action, actor):
             (peer, "first", a["path"]),
             (peer, "list", action["path"]),
         ]
-    return [(reader, "json", action["path"]) for reader in (actor, peer, peer, actor)]
+    view = "content" if action["kind"] == "compare_content" else "json"
+    return [(reader, view, action["path"]) for reader in (actor, peer, peer, actor)]
 
 
 def classify(action, actor, rows):
@@ -266,7 +279,7 @@ def classify(action, actor, rows):
         ):
             return "denied"
         return "unavailable"
-    if action["kind"] == "compare_json":
+    if action["kind"] in {"compare_json", "compare_content"}:
         a, b, c, d = rows
         if (
             a.get("observed") != d.get("observed")
@@ -294,6 +307,11 @@ def compact(action, actor, rows):
                 "view": x["view"],
                 "status": x.get("status"),
                 "outcome": x["outcome"],
+                **(
+                    {"layout": visible_sample.visible_summary(x["observed"])}
+                    if x["view"] == "content" and "observed" in x
+                    else {}
+                ),
             }
             for x in rows
         ],
@@ -337,8 +355,12 @@ async def read(explorer, action, actor, view, path):
         if resp.status != 200:
             return rec
         baseline = action["baseline"]
-        if view == "json":
-            body = await document(page)
+        if view in {"json", "content"}:
+            body = (
+                await document(page)
+                if view == "json"
+                else await visible_sample.profile(page)
+            )
             if not body or page.url != url or client.inflight or client.blocks:
                 return rec
             return dict(
@@ -403,6 +425,12 @@ async def execute(explorer, action, row):
         and row.get("authorization"),
         "未授权的样本复查",
     )
+    if action["kind"] == "compare_content":
+        require(
+            explorer.policy.get("visible_version") == 1
+            and visible_sample.visible_shape(action["baseline"]),
+            "正文初始观察未获批准",
+        )
     if action["kind"] == "compare_pages":
         for record in action["baseline"]["records"]:
             path = record["path"]

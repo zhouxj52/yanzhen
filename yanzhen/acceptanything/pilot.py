@@ -23,7 +23,7 @@ from ..verifyagent.planning import ModelClient
 from ..verifyagent.pointers import count_rows
 from ..verifyagent.schema import Probe, Run, Strict, digest, now
 from ..verifyagent.security import PolicyError, TargetPolicy
-from . import agenda, catalog_read, form_feedback, form_profile, planning_context, structured_forms
+from . import agenda, catalog_read, form_feedback, form_profile, planning_context, structured_forms, visible_sample
 from .entrances import Directory
 from .exploration import path_ok, safe
 from .formats import require
@@ -135,6 +135,7 @@ def mandate(discovery, target, *, detailed=False, pathways=False):
         **({"sample_version": 1, "location_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
         **({"structured_version": 1, "submission_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"agenda_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
+        **({"visible_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
         **({"pathway_version": 1,"form_profile_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"turn_window_s": 900} if detailed and discovery.get("blueprints") else {}),
         **({"field_recheck": 1} if detailed and discovery.get("reference_data") else {}),
@@ -531,7 +532,9 @@ class Explorer:
         # Old sealed policies must never silently acquire new tools.
         self.reader = None
         self.created_records, self.trail = {}, None
-        for version in ("form_profile_version","submission_version","location_version","sample_version","structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
+        require("visible_version" not in policy or (type(policy["visible_version"]) is int
+                and policy.get("pathway_version")==policy.get("sample_version")==1), "正文复查缺少授权")
+        for version in ("visible_version","form_profile_version","submission_version","location_version","sample_version","structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
             if version not in policy:
                 current.pop(version, None)
         if "record_version" not in policy:
@@ -1459,6 +1462,9 @@ class Explorer:
                         prompt["instruction"] += form_profile.PROFILE_GUIDE
                 if self.policy.get("sample_version")==1:
                     prompt["instruction"] += catalog_read.GUIDE
+                    if self.policy.get("visible_version") == 1:
+                        prompt["instruction"] += visible_sample.VISIBLE_GUIDE
+                        visible_sample.visible_candidates(prompt)
                 if self.policy.get("pathway_version")==1:
                     from . import business_plan
                     prompt["instruction"] += business_plan.TURN_GUIDE
@@ -1845,6 +1851,7 @@ class Explorer:
                 self.save()
 
     async def run(self, j):
+        planner = getattr(self,"planner",None)
         try:
             unresolved=set()
             for group in chunks(goals(self.discovery, self.policy)):
@@ -1858,8 +1865,8 @@ class Explorer:
                 prior_calls = len(self.model.calls)
                 prior_steps = len(j["steps"])
                 try:
-                    if self.planner:
-                        self.advice = await self.planner.begin(group,j)
+                    if planner:
+                        self.advice = await planner.begin(group,j)
                         batch["plan"]=self.advice
                     self._batch_origin = time.monotonic()
                     async with asyncio.timeout(None if self.policy.get("turn_window_s") else 900):
@@ -1903,8 +1910,8 @@ class Explorer:
                     ]
                 if batch["stop"] == "model_unknown":
                     unresolved.update(batch["goals"])
-                if self.planner and "plan" in batch:
-                    await self.planner.close_batch(group, observations, batch, self.advice, len(j["batches"]))
+                if planner and "plan" in batch:
+                    await planner.close_batch(group, observations, batch, self.advice, len(j["batches"]))
         finally:
             await self.tool.close()
         await self.replay(j)

@@ -82,6 +82,7 @@ def draft_evidence(s, p):
             "read_api",
             "compare_pages",
             "compare_json",
+            "compare_content",
         ):
             row["actions"].append(call)
         sample = (step.get("after") or {}).get("sample") or {}

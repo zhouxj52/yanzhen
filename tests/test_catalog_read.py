@@ -34,11 +34,24 @@ async def site(mode, path, *, legacy=False):
         assert req.method == "GET"
         other = actor == "visitor"
         if req.path == "/":
-            body = '<a href="/api/items/">Catalog</a><a href="/articles/">Posts</a>'
+            body = '<a href="/api/items/">Catalog</a><a href="/articles/">Posts</a><a href="/books/19">Chapter</a>'
         elif mode == "denied" and other:
             raise web.HTTPForbidden()
         elif mode == "login" and other:
             raise web.HTTPFound("/")
+        elif req.path == "/books/19":
+            changes = other and (
+                mode in ("different", "style")
+                or mode == "unstable"
+                and sum(a == "visitor" and p == req.path for _, a, p in calls) > 1
+            )
+            weight = 400 if mode == "style" and other else 700
+            first = "Changed" if changes and mode != "style" else labels[0]
+            body = f"""<h1>Article</h1><form><input value="private@example.test"><p>Hidden</p></form>
+                    <p style="font-weight:{weight}">{first}</p>
+                    <p hidden>Hidden</p><p aria-hidden="true">Hidden</p>
+                    <p role="alert">Hidden</p>
+                    <p>{labels[1]} <time>Wednesday</time></p>"""
         elif req.path == "/api/items/":
             data = [
                 {
@@ -95,7 +108,9 @@ async def site(mode, path, *, legacy=False):
     )
     bind(target, {"writer": {"role": "author"}, "reader": {"role": "visitor"}})
     d = {"draft_version": 2, "blueprints": [{"id": "D", "refs": ["req"], "flow": FLOW}]}
-    policy = pilot.mandate(d, target, detailed=True)
+    policy = pilot.mandate(
+        d, target, detailed=True, pathways=path == "/books/19" and not legacy
+    )
     if legacy:
         policy.pop("location_version")
         policy.pop("sample_version")
@@ -147,7 +162,30 @@ async def site(mode, path, *, legacy=False):
     }
     agent = pilot.Explorer(target, d, policy, trace, lambda: None, lambda: None)
     try:
+        if policy.get("visible_version"):
+
+            class Plan:
+                async def begin(self, group, journal):
+                    return {"pathways": [], "rationale": "需要单独核实正文"}
+
+                async def close_batch(self, *args):
+                    pass
+
+            agent.planner = Plan()
         await agent.run(j)
+        if path == "/books/19" and not legacy:
+            assert not any(
+                v in str(trace.calls) for v in labels + ["private@example.test"]
+            )
+            offer = next(
+                x
+                for x in trace.calls[1]["choices"].values()
+                if x["kind"] == "compare_content"
+            )
+            assert offer["baseline"]["blocks"] == 2 and offer["baseline"][
+                "emphasis"
+            ] == [1]
+            assert offer["baseline"]["times"] == 1
         assert all(m == "GET" for m, _, _ in calls)
         assert all(row["status"] in {"executed", "stop"} for row in j["steps"]), [
             (x.get("reason"), x["status"]) for x in j["steps"]
@@ -298,3 +336,87 @@ def test_ignore_nonunique_labels():
     assert not list(probe.page_pairs([["Two", "/posts/1"], ["One", "/posts/1"]]))
     with pytest.raises(ValueError):
         probe.parse('{"id":1,"id":2,"title":"two"}')
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("original", "same"),
+        ("style", "difference"),
+        ("different", "difference"),
+        ("denied", "denied"),
+        ("unstable", "unstable"),
+        ("login", "unavailable"),
+    ],
+)
+def test_visible_fresh_sessions(mode, expected):
+    policy, d, j = asyncio.run(site(mode, "/books/19"))
+    row = j["steps"][1]
+    assert row["action"]["kind"] == "compare_content"
+    assert row["after"]["sample"]["state"] == expected
+    assert [v["actor"] for v in row["sample_reads"]] == [
+        "writer",
+        "reader",
+        "reader",
+        "writer",
+    ]
+    if mode != "original":
+        return
+    for issue in (
+        "duplicate",
+        "short",
+        "shift",
+        "actor",
+        "bad_type",
+        "missing_version",
+        "plaintext",
+        "emphasis",
+        "modify_prompt",
+    ):
+        altered = deepcopy(j)
+        before = policy.copy()
+        turn = altered["steps"][1]
+        reads = turn["sample_reads"]
+        data = reads[1]["observed"]
+        if issue == "duplicate":
+            data["blocks"][1]["text"] = data["blocks"][0]["text"]
+        elif issue == "short":
+            reads.pop()
+        elif issue == "shift":
+            data["blocks"].reverse()
+        elif issue == "actor":
+            reads[1]["actor"] = "anonymous"
+        elif issue == "bad_type":
+            data["blocks"][1]["time"] = 1
+        elif issue == "missing_version":
+            before.pop("visible_version")
+        elif issue == "plaintext":
+            data["heading"] = "Private data"
+        elif issue == "emphasis":
+            turn["after"]["sample"]["checks"][0]["layout"]["emphasis"].clear()
+        else:
+            turn["action"]["baseline"]["blocks"][0]["text"] = "0" * 64
+        with pytest.raises(ValueError):
+            review["verify_pilot_inputs"](before, d, altered)
+
+
+def test_legacy_content_remains_unavailable():
+    _, _, j = asyncio.run(site("original", "/books/19", legacy=True))
+    assert not any(x["kind"] == "compare_content" for x in j["steps"][1]["choices"])
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/",
+        "/profile",
+        "/items/123/delete",
+        "/billing",
+        "/keys/1",
+        "/api/items/",
+        "/messages?pwd=1",
+        "/items/13/../5",
+    ],
+)
+def test_no_content_replay_on_unapproved_views(path):
+    assert not probe.page_allowed(path, "compare_content")

@@ -81,6 +81,7 @@ ATTEMPT_KINDS = {
     "read_api",
     "compare_pages",
     "compare_json",
+    "compare_content",
 }
 HOLD_REASONS = {
     "missing_basis",

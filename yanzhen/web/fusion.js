@@ -1072,7 +1072,7 @@ function preferenceTrace(s) {
   return {option,selected,run,contract:plan.contract,label:labels[state]||(run?"记录待复核":"未执行")};
 }
 const pilotActions = {
-  compare_pages: "比对列表与详情", compare_json: "复读接口样本",
+  compare_pages: "比对列表与详情", compare_json: "复读接口样本", compare_content: "复查页面正文",
   revisit: "复查已创建对象", catalog: "入口目录", fill: "填写", enter: "确认输入",
   open: "打开", reload: "刷新", home: "回到首页", reveal: "展开", switch: "切换身份",
   create: "创建", create_api: "接口创建", read_api: "接口读取", search: "检索",
@@ -1082,7 +1082,7 @@ const actorLabels = {
   anonymous: "匿名", creator: "创建者", participant: "参与者", admin:"管理员",
 };
 const actorLabel = name => Object.hasOwn(actorLabels, name) ? actorLabels[name] : name;
-const pilotAttempts = new Set(["create", "create_api", "search", "enter", "read_api", "compare_pages", "compare_json"]);
+const pilotAttempts = new Set(["create", "create_api", "search", "enter", "read_api", "compare_pages", "compare_json", "compare_content"]);
 function formNote(row) {
   const counts = (view, field) => (view?.form_signals || []).reduce((n, f) => n + f[field], 0);
   const parts = [], view = row.after;
@@ -1119,6 +1119,7 @@ function sampleNote(r) {
   const label = {same:"样本一致", denied:"对照身份被拒绝", difference:"样本有差异，待核对", unstable:"复读不稳定"};
   const scope = r.action.kind === "compare_pages"
     ? "两条记录的标题与对照标题"
+    : r.action.kind === "compare_content" ? "正文 " + (r.action.baseline?.blocks?.length??"—") + " 块 · 顺序、字重与文本摘要"
     : r.action.baseline ? "当前响应 " + r.action.baseline.rows + " 条 · " + r.action.baseline.fields.join("、") : "未记录初始样本";
   return [actorLabel(r.actor) + " → " + actorLabel(a.peer),scope,a.checks.length + " 次读取",label[a.state] || "样本未核实"].join(" · ");
 }
@@ -1500,9 +1501,12 @@ function explorationPanel(s) {
     '</summary><p>'+esc([r.move?.purpose,r.reason,r.http && "HTTP "+r.http,r.action?.source==="inventory" && "路由清单",r.object_receipt?(r.object_receipt.same?"对象与预期字段相符":"未确认同一对象"):r.after?.path].filter(Boolean).join(" · "))+'</p>'+
     (r.after?.sample?'<p>'+esc(sampleNote(r))+'</p>':"")+
     (r.sample_reads?details("分步读取 · "+r.sample_reads.length+" 次",r.sample_reads.map(t=>({
-      身份:actorLabel(t.actor),页面:({list:"列表",first:"详情 A",second:"详情 B",json:"接口"})[t.view],
+      身份:actorLabel(t.actor),页面:({list:"列表",first:"详情 A",second:"详情 B",json:"接口",content:"可见正文"})[t.view],
       地址:t.path,响应:t.status || "未确认",结果:({same:"一致",difference:"有差异",denied:"访问被拒绝",unavailable:"未核实"})[t.outcome],
       ...(t.view==="json" && t.observed?{当前响应记录数:t.observed.rows,字段:t.observed.fields}:{}),
+      ...(t.view==="content" && t.observed?{正文块数:t.observed.blocks.length,
+        加粗位置:t.observed.blocks.flatMap((b,i)=>b.weight>=600||b.emph?[i+1]:[]),
+        含时间标签:t.observed.blocks.filter(b=>b.time).length}:{}),
       ...(t.matches?{比对次数:t.matches}:{}),
     }))):"")+
     (r.record_read?'<p>'+esc(r.record_read.slot+" · "+(readStates[r.record_read.state]||"结果未确认")+" · HTTP "+r.record_read.status+" · "+r.record_read.matches+" 个标记")+'</p>':"")+
