@@ -13330,7 +13330,208 @@ def verify_native_signals(report,project,source,manifest=None):
         check(code==loc["sha256"] and loc["line"]<=lines,"测试文件内容或行号与诊断不符")
 
 
+def verify_npm_build_tools(tasks, plan, source):
+    """Check the selected Git toolchain against the frozen build and its actual receipt."""
+    project = plan.get("project") or {}
+    env = (plan.get("automation") or {}).get("environment") or {}
+    deps = env.get("dependencies") or []
+    bindings = project.get("npm_build_tools", {})
+    latest = {d["runner"]: d for d in deps if isinstance(d,dict) and d.get("source") == "npm-build-tools"}
+    check(latest == bindings, "文档构建与准备记录不一致")
+    counts = Counter(t["id"] for t in tasks)
+    check(all(counts["native-" + key] == 1 for key in bindings), "文档构建缺少唯一执行记录")
+    for task in tasks:
+        key = task["id"].removeprefix("native-")
+        report = task.get("report") or {}
+        if not report:
+            if key in bindings:
+                check(task["state"] == "blocked", "文档构建没有原生报告")
+            continue
+        if "build_warnings" in report:
+            check(
+                task["id"].startswith("native-npm-build")
+                and report.get("format") == "build"
+                and report["build_warnings"]
+                == ["Vite 提示当前配置尚不兼容原生配置加载器。"],
+                "构建兼容性提示无效",
+            )
+        if key not in bindings:
+            check("npm_build_tools" not in report, "构建报告冒用工具层")
+            continue
+        row = bindings[key]
+        check(
+            task["id"] == "native-" + key
+            and task["state"] == "completed" and task.get("report_ref") == "native.json"
+            and report.get("npm_build_tools") == row
+            and report.get("format") == "build"
+            and report.get("workdir") == project["workdirs"][key]
+            and report.get("command")
+            == ["npm", "--offline", "--no-audit", "run", "build"]
+            and report.get("image") == row["image"]
+            and re.fullmatch("[0-9a-f]{64}", report["output_prefix_sha256"]),
+            "文档构建命令、镜像或结果与方案不一致",
+        )
+        check(len(report["tests"]) == 1 and report["tests"][0].get("id") == key
+              and report["tests"][0].get("status") in {"passed","failed","error"},
+              "文档构建缺少唯一目标结果")
+        if report["tests"][0]["status"] == "passed":
+            check(
+                report["complete"] is True
+                and type(report["exit_code"]) is int
+                and report["exit_code"] == 0
+                and not report["resources"].get("oom_kill_delta")
+                and not report.get("diagnostic")
+                and all(
+                    type(s.get("exit_code")) is int and s["exit_code"] == 0
+                    for s in report["preparation"]
+                ),
+                "文档构建异常不能计为成功",
+            )
+
+    for key, row in bindings.items():
+        work = project["workdirs"][key]
+        decl = row["declaration"]
+        check(
+            key.startswith("npm-build")
+            and row["runner"] == key
+            and row["protocol"] == "npm-build-tools/v1"
+            and row["stack"] == "js"
+            and row["scope"] == "build-only"
+            and row["snapshot"] == env["snapshot"] == project["source_sha256"]
+            and project["runners"][key] == row["image"]
+            and re.fullmatch("sha256:[a-f0-9]{64}", row["base"])
+            and row["history"] is False
+            and row["warning"]
+            == "构建快照不含 Git 历史，未核验页面更新时间和历史贡献者。"
+            and row["warning"] in env["warnings"]
+            and decl["tool"] == "vitepress"
+            and re.fullmatch(r"[12]\.\d+\.\d+(?:-[\w.-]+)?", decl["version"])
+            and decl["workdir"] == work,
+            "文档构建源、执行器或历史范围有误",
+        )
+        paths = {
+            str(Path(work) / "package.json"): decl["package_sha256"],
+            str(Path(work) / "package-lock.json"): decl["lock_sha256"],
+        }
+        verify_attested_paths(paths, source)
+        if source is not None:
+            import base64
+            base = Path(source).resolve()
+            directory = (base / work).resolve()
+            check(
+                directory == base / work and directory.is_relative_to(base),
+                "文档构建目录存在间接链接",
+            )
+            pkg, lock = (read((base / p).read_bytes()) for p in paths)
+            table = lock["packages"]
+            tool = table["node_modules/vitepress"]
+            alg, _, value = tool.get("integrity", "").partition("-")
+            check(alg in ("sha256", "sha384", "sha512"), "文档工具锁定摘要类型无效")
+            raw = base64.b64decode(value, validate=True)
+            check(len(raw) * 8 == int(alg[3:]) and base64.b64encode(raw).decode() == value, "文档工具锁定摘要无效")
+            scripts = pkg["scripts"]
+            name = "build"
+            seen = set()
+            while name not in seen:
+                seen.add(name)
+                cmd = scripts.get(name) or ""
+                ref = re.fullmatch(r"(?:node --run|npm run|pnpm run) ([\w:-]+)", cmd)
+                if not ref:
+                    break
+                name = ref[1]
+            check(
+                re.fullmatch(r"vitepress\s+build(?:\s+(?:\.|[\w-]+(?:/[\w-]+)*))?", cmd)
+                and lock["lockfileVersion"] in (2, 3)
+                and str(pkg.get("packageManager", "npm@")).startswith("npm@")
+                and not pkg.get("workspaces") and not table[""].get("workspaces")
+                and not any((directory / n).exists() for n in ("yarn.lock", "pnpm-lock.yaml", "bun.lockb", "bun.lock"))
+                and tool["version"] == decl["version"]
+                and tool["resolved"]
+                == "https://registry.npmjs.org/vitepress/-/vitepress-"
+                + decl["version"]
+                + ".tgz"
+                and not tool.get("link")
+                and not tool.get("optional")
+                and tool.get("bin", {}).get("vitepress") == "bin/vitepress.js"
+                and any(
+                    pkg.get(field, {}).get("vitepress")
+                    and pkg[field]["vitepress"]
+                    == table[""].get(field, {}).get("vitepress")
+                    for field in ("dependencies", "devDependencies")
+                ),
+                "原生文档构建命令或依赖声明不符",
+            )
+        if row["state"] == "unavailable":
+            check(
+                row["image"] == row["base"]
+                and row["phase"] in {"snapshot", "base", "lock", "install", "verify"}
+                and "git" not in row
+                and "tree" not in row
+                and row["error"]
+                and "文档构建 Git 工具未就绪，保留原始 npm 构建任务。"
+                in env["warnings"],
+                "未安装工具时必须保留原始构建入口和警告",
+            )
+            continue
+        check(
+            row["state"] == "ready"
+            and row["phase"] == "verified"
+            and re.fullmatch(
+                r"(?:mirror\.gcr\.io/library/)?node:(?:20|22|24|26)-alpine", row["node"]
+            )
+            and re.fullmatch(r"\d+\.\d+\.\d+(?:\.\d+)?", row["git"])
+            and re.fullmatch("[a-f0-9]{64}", row["npm_manifest"])
+            and re.fullmatch("sha256:[a-f0-9]{64}", row["node_image"])
+            and re.fullmatch("sha256:[a-f0-9]{64}", row["image"])
+            and row["npm_verifier"]
+            == "2274a19c2c69f49c70449e37b7268f8e220e037c66a92c4fbca0049c816ff7ff"
+            and row["base"] != row["image"]
+            and type(row["cached"]) is bool
+            and any(
+                d.get("stack") == "js"
+                and d.get("source") in ("cached", "built")
+                and d.get("image") == row["base"]
+                and d.get("manifest") == row["npm_manifest"]
+                and d.get("files") == ["package.json", "package-lock.json"]
+                for d in deps
+            ),
+            "未核对到文档构建使用的 Git 工具层",
+        )
+        recipe = (
+            "FROM "
+            + row["node"]
+            + '\nRUN ["/sbin/apk", "add", "--no-cache", "--no-scripts", "git"]\n'
+            "WORKDIR /deps\nCOPY --from=yz-deps:js-"
+            + row["npm_manifest"][:12]
+            + " /deps/ /deps/\nUSER 65534:65534\n"
+        )
+        tree = row["tree"]
+        check(
+            row["recipe_sha256"] == sha(recipe.encode())
+            and row["manifest"] == digest([row["base"], row["node_image"], recipe])
+            and tree["lock_sha256"] == decl["lock_sha256"]
+            and tree["package_sha256"] == decl["package_sha256"]
+            and re.fullmatch("[a-f0-9]{64}", tree["tree_sha256"])
+            and all(
+                type(tree[k]) is int and tree[k] >= 0
+                for k in ("installed", "omitted_optional", "required")
+            )
+            and tree["installed"] >= tree["required"] > 0,
+            "工具安装或依赖记录不一致",
+        )
+        if source is not None:
+            check(
+                tree["installed"] + tree["omitted_optional"] == len(table) - 1
+                and tree["required"]
+                == sum(
+                    1 for k, v in table.items() if k and v.get("optional") is not True
+                ),
+                "文档构建安装数量与原锁不符",
+            )
+
+
 def verify_native_context(tasks,p,source):
+    verify_npm_build_tools(tasks,p,source)
     verify_build_transfer(tasks, p, source)
     project=p.get("project") or {}
     verify_local_suites(tasks,p,source)

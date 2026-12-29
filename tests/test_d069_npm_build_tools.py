@@ -431,3 +431,131 @@ def test_precise_environmental_notices_only():
     ):
         assert "启动 Git" not in native.build_issue(data, 1, {})
     assert builder.notices(b"unrelated warning") == {}
+
+
+@pytest.fixture(scope="module")
+def reviewer():
+    import runpy
+
+    return runpy.run_path("skills/yanzhen-acceptance-review/scripts/review_fusion.py")[
+        "verify_npm_build_tools"
+    ]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "",
+        "unavailable",
+        "legacy",
+        "missing",
+        "layer",
+        "history",
+        "declaration",
+        "startup",
+        "counts",
+        "tag",
+        "output",
+        "command",
+        "copy",
+        "status",
+        "warning",
+        "lock",
+        "version",
+        "verify",
+        "source",
+        "tool",
+        "broken",
+        "installer",
+        "missing-task",
+        "missing-result",
+    ],
+)
+def test_standalone_review_detects_tampering(sb, monkeypatch, reviewer, fault):
+    from copy import deepcopy
+
+    mock_cli(
+        sb, monkeypatch, "installer" if fault in ("unavailable", "installer") else ""
+    )
+    if fault != "legacy":
+        builder.prepare(sb)
+    p = {"project": sb.project, "automation": {"environment": sb.info}}
+    report = {
+        "format": "build",
+        "workdir": DIRECTORY,
+        "image": sb.project["runners"][TASK],
+        "command": ["npm", "--offline", "--no-audit", "run", "build"],
+        "output_prefix_sha256": "c" * 64,
+        "tests": [{"id": TASK, "status": "passed"}],
+        "exit_code": 0,
+        "complete": True,
+        "resources": {},
+        "preparation": [],
+        **builder.notices(WARNING),
+    }
+    tasks = [
+        {
+            "id": "native-" + TASK,
+            "state": "completed",
+            "report_ref": "native.json",
+            "report": report,
+        }
+    ]
+    if fault == "legacy":
+        reviewer(tasks, p, None)
+        return
+    row = sb.project["npm_build_tools"][TASK]
+    report["npm_build_tools"] = row
+    if fault in ("", "unavailable"):
+        reviewer(tasks, p, None)
+        reviewer(tasks, p, sb.root)
+        return
+    if fault == "missing-task":
+        tasks.clear()
+    if fault == "missing-result":
+        report["tests"].clear()
+    if fault == "missing":
+        del report["npm_build_tools"]
+    if fault == "layer":
+        row["recipe_sha256"] = "c" * 64
+    if fault == "history":
+        row["history"] = True
+    if fault == "declaration":
+        row["declaration"]["workdir"] = "."
+    if fault == "startup":
+        report["preparation"] = [{"exit_code": 1}]
+    if fault == "counts":
+        row["tree"]["installed"] = 2
+    if fault == "tag":
+        row["node"] = "node:latest"
+    if fault == "output":
+        report["output_prefix_sha256"] = ""
+    if fault == "command":
+        report["command"] = ["true"]
+    if fault == "copy":
+        report["npm_build_tools"] = deepcopy(row)
+        report["npm_build_tools"]["git"] = "3.0.0"
+    if fault == "status":
+        report["exit_code"] = 1
+    if fault == "warning":
+        sb.info["warnings"].clear()
+    if fault == "lock":
+        row["tree"]["lock_sha256"] = "f" * 64
+    if fault == "version":
+        row["declaration"]["version"] = "1.0.0"
+    if fault == "verify":
+        row["npm_verifier"] = "a" * 64
+    if fault == "source":
+        path = sb.root / DIRECTORY / "package.json"
+        path.write_text(path.read_text().replace("vitepress build", "vitepress dev"))
+        row["declaration"]["package_sha256"] = row["tree"]["package_sha256"] = (
+            builder.sha(path.read_bytes())
+        )
+    if fault == "tool":
+        sb.info["dependencies"][0]["source"] = "external"
+    if fault == "broken":
+        report["resources"]["oom_kill_delta"] = 1
+    if fault == "installer":
+        row["image"] = BUILT
+    with pytest.raises(ValueError):
+        reviewer(tasks, p, sb.root)
