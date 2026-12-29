@@ -351,7 +351,9 @@ async def plan(scope, model, save, *, previous=None):
     batches = report["draft_batches"] = []
     report["draft_version"] = 2
     report["outline_prompt"] = dict(version=1, instruction=DRAFT_GUIDE)
-    for group in packs(inputs(report), budget=7200):
+    from . import parallel_read
+
+    async def design(group, model, batches, rows, save):
         mapping = [r["id"] for r in group.values()]
         feedback = []
         for attempt in range(2):
@@ -454,6 +456,15 @@ async def plan(scope, model, save, *, previous=None):
             if not answer.flows or batch["rejected"] < len(answer.flows):
                 break
             feedback = sorted({x["reason"] for x in batch["declined"]})
+
+    groups = packs(inputs(report), budget=7200)
+    capacity = parallel_read.width(model)
+    if capacity == 1:
+        for group in groups:
+            await design(group, model, batches, rows, save)
+    else:
+        for wave in parallel_read.waves(groups, capacity, digest):
+            await parallel_read.run(wave, model, design, save, batches, rows)
     report["draft_status"] = "unbound" if rows else "no_plan" if batches else "no_basis"
     report["draft_coverage"] = _draft_coverage(report)
     save()

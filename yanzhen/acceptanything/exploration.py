@@ -356,7 +356,9 @@ async def interpret(
     batches = report["reading"] = []
     unknown_material = set()
     report["reading_version"] = 2
-    for group in reading_groups(blocks(scope)):
+    from . import parallel_read
+
+    def make_receipt(group):
         receipt = dict(
             sources=[
                 dict(
@@ -370,6 +372,10 @@ async def interpret(
             ],
             state="pending",
         )
+        return receipt
+
+    async def read(group, model, batches, _rows, save):
+        receipt = make_receipt(group)
         batches.append(receipt)
         material = digest(receipt["sources"])
         prior = (previous or {}).get(material)
@@ -377,7 +383,7 @@ async def interpret(
             receipt.update(state="deferred", reason="unknown_prior", unknown=True)
             if prior and prior.get("pending_origin"):
                 receipt["pending_origin"] = prior["pending_origin"]
-            continue
+            return None
         if prior:
             try:
                 answer = Interpretation.model_validate(
@@ -386,7 +392,7 @@ async def interpret(
                 receipt["checkpoint"] = prior
             except (ValidationError, KeyError):
                 receipt.update(state="unavailable", error="invalid_checkpoint")
-                continue
+                return None
         else:
             save()
             receipt["call"] = len(getattr(model, "calls", [])) + 1
@@ -405,11 +411,16 @@ async def interpret(
                 if _unknown(model, receipt["call"]):
                     receipt["unknown"] = True
                     unknown_material.add(material)
-                continue
+                return None
             if _unknown(model, receipt["call"]):
                 receipt.update(state="unavailable", error="UnknownOutcome", unknown=True)
                 unknown_material.add(material)
-                continue
+                return None
+        return answer
+
+    def apply(group, receipt, answer):
+        if answer is None:
+            return
         receipt.update(state="read", accepted=0, rejected=0, selected=[], declined=[])
         for index, c in enumerate(answer.claims):
             if not isinstance(c, Claim):
@@ -437,6 +448,24 @@ async def interpret(
             receipt["selected"].append(index)
             claims.append(record)
             receipt["accepted"] += 1
+
+    groups = reading_groups(blocks(scope))
+    capacity = parallel_read.width(model)
+    if capacity == 1:
+        for group in groups:
+            answer = await read(group, model, batches, None, save)
+            apply(group, batches[-1], answer)
+    else:
+        def material_key(group):
+            return digest(make_receipt(group)["sources"])
+
+        for wave in parallel_read.waves(groups, capacity, material_key):
+            start = len(batches)
+            answers = await parallel_read.run(wave, model, read, save, batches)
+            # Maintain source order for ambiguous matching and conflict checks.
+            for group, receipt, answer in zip(wave, batches[start:], answers, strict=True):
+                apply(group, receipt, answer)
+            save()
     index = {}
     for c in claims:
         key = tuple(
