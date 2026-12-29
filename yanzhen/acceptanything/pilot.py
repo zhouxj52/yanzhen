@@ -10,20 +10,20 @@ import json
 import re
 import secrets
 import time
-from typing import Literal
 from types import SimpleNamespace
-from urllib.parse import urlsplit, urljoin
+from typing import Literal
+from urllib.parse import urljoin, urlsplit
 
 from playwright.async_api import Error as BrowserError
 from pydantic import Field, StrictInt
 
 from .. import store
-from . import agenda, planning_context, structured_forms
 from ..verifyagent.executor import ToolExecutor
 from ..verifyagent.planning import ModelClient
 from ..verifyagent.pointers import count_rows
 from ..verifyagent.schema import Probe, Run, Strict, digest, now
-from ..verifyagent.security import TargetPolicy, PolicyError
+from ..verifyagent.security import PolicyError, TargetPolicy
+from . import agenda, catalog_read, planning_context, structured_forms
 from .entrances import Directory
 from .exploration import path_ok, safe
 from .formats import require
@@ -33,7 +33,7 @@ from .interactive import DENY, candidates, record_selector
 INDEPENDENT = {"revisit", "create_api", "read_api", "switch"}
 # These are attempts to interact, not evidence of fulfillment. In particular
 # Enter may be ignored by a client, and a valid API read may return no records.
-BUSINESS_ACTIONS = {"create", "create_api", "search", "enter", "read_api"}
+BUSINESS_ACTIONS = {"create", "create_api", "search", "enter", "read_api", *catalog_read.KINDS}
 WRITES = {"create", "create_api"}
 
 
@@ -132,6 +132,7 @@ def mandate(discovery, target, *, detailed=False):
         **({"observation_version": 1} if detailed and (
             discovery.get("reference_data") or discovery.get("test_identities")
             or discovery.get("blueprints")) else {}),
+        **({"sample_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
         **({"structured_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"agenda_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"turn_window_s": 900} if detailed and discovery.get("blueprints") else {}),
@@ -525,7 +526,7 @@ class Explorer:
         # Old sealed policies must never silently acquire new tools.
         self.reader = None
         self.created_records, self.trail = {}, None
-        for version in ("structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
+        for version in ("sample_version","structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
             if version not in policy:
                 current.pop(version, None)
         if "record_version" not in policy:
@@ -576,6 +577,7 @@ class Explorer:
         self.unsettled = set()
         self.reopens = set()
         self.local_views = {}
+        self.sampled = set()
 
     async def page(self):
         page = await self.tool.page(self.actor)
@@ -778,6 +780,9 @@ class Explorer:
                     continue
                 opts.append(form)
             require(page.url==current_url,"页面已变化，重新观察")
+        if self.policy.get("sample_version")==1:
+            opts.extend(await catalog_read.menu(self,page,state))
+            require(page.url==current_url, "读回候选已改变")
         self.last_observed_url = current_url
         return state, self.options(opts)
 
@@ -940,6 +945,7 @@ class Explorer:
                 require(result and 200 <= result.status < 400, "页面未就绪")
         elif kind=="search" and act.get("source")=="simple_query":
             from urllib.parse import urlencode
+
             from . import blank_forms
             forms, _ = await blank_forms.discover(page,page.url,tool.redact)
             require({k:v for k,v in act.items() if k!="slot"} in forms, "查询入口已变化")
@@ -1395,6 +1401,8 @@ class Explorer:
                     prompt["evidence"]["seen_pages"]=agenda.seen_pages(j["steps"])
                 if form_active:
                     prompt["instruction"] += structured_forms.GUIDE
+                if self.policy.get("sample_version")==1:
+                    prompt["instruction"] += catalog_read.GUIDE
                 j.setdefault("instructions",prompt["instruction"])
             row = {
                 "actor": self.actor,
@@ -1516,7 +1524,7 @@ class Explorer:
                 )
                 self.save()
                 block = len(self.tool.blocks)
-                async with asyncio.timeout(60):
+                async with asyncio.timeout(100 if act["kind"] in catalog_read.KINDS else 60):
                     if independent:
                         await self.execute(None, act, row)
                         after = {
@@ -1534,12 +1542,16 @@ class Explorer:
                                 after.update(path="[object]",same_object=receipt["same"])
 
                     else:
-                        await self.execute(await self.page(), act, row)
+                        if act["kind"] in catalog_read.KINDS:
+                            comparison=await catalog_read.execute(self,act,row)
+                            after=dict(actor=self.actor,path=act["path"],counts={},channel="sample",sample=comparison)
+                        else:
+                            await self.execute(await self.page(), act, row)
                         if act["kind"] == "catalog":
                             # No browser operation. Keep one immutable snapshot for
                             # this local page turn; re-observe on the next move.
                             after = before
-                        else:
+                        elif act["kind"] not in catalog_read.KINDS:
                             after, _ = await self.ui_snapshot()
                         if len(self.tool.blocks)!=block:
                             if (self.policy.get("context_version")==1 and
@@ -1643,6 +1655,7 @@ class Explorer:
             if row.get("action") and row["status"] == "executed":
                 if row["action"]["kind"] in ("create", "create_api"):
                     self.visited.clear()
+                    self.sampled.clear()
                     forms.clear()
                     revisited.clear()
                     self.directory.position.clear()

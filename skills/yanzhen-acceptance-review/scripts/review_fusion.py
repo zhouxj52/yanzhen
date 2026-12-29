@@ -3397,7 +3397,7 @@ def review_seen_pages(prior):
         item["visits"]+=1
         item["forms"]=(before.get("scene") or {}).get("forms",0)
         item["offered"]=sorted({c["kind"] for c in step["choices"]}.intersection(
-            {"create","enter","fill","search","create_api","read_api","revisit"}))
+            {"create","enter","fill","search","create_api","read_api","revisit",*SAMPLE_ACTIONS}))
         after=step.get("after") or {}
         dest=after.get("path")
         if (step["status"]=="executed" and step["action"]["kind"]=="open" and actor==after.get("actor")
@@ -3458,6 +3458,144 @@ def review_turn_window(policy, batch):
           "探索时段或收尾位置不符")
 
 
+SAMPLE_ACTIONS={"compare_pages","compare_json"}
+SAMPLE_FIELDS=("id slug name title label type category status state active description start end start_date "
+    "end_date date_from date_to timezone is_public published created_at updated_at items count total").split()
+
+
+def sample_hash(text):
+    return isinstance(text,str) and re.fullmatch("[a-f0-9]{64}",text)
+
+
+def sample_shape(value):
+    check(set(value)=={"shape","wrapper","fields","rows","distinct","sample"}
+          and value["shape"] in ("object","array") and (value["shape"]=="array" or value["rows"]==1)
+          and type(value["wrapper"]) is list and len(value["wrapper"])<=2
+          and set(value["wrapper"])<={"data","results","items","rows","objects"}
+          and value["fields"]==[k for k in SAMPLE_FIELDS if k in value["fields"]]
+          and len(value["fields"])>=2 and set(value["fields"]) & {"id","slug","name","title","label"}
+          and sample_hash(value["sample"]) and positive_id(value["rows"])
+          and positive_id(value["distinct"]) and value["distinct"]<=value["rows"],
+          "接口样本字段、摘要或数量无效")
+
+
+def sample_path(path):
+    return isinstance(path,str) and (path=="/" or surface_safe(path)) and not re.search(
+        r"(?i)delete|remove|logout|sign.?out|token|password|email|reset|invite|billing|purchase|upload|send|webhook|external|checkout|subscribe|payment|install|admin|register|auth|flush|cancel|confirm|order-now|destroy|export|import|activate|submit|pay|buy|execute|unsubscribe|drop|clear|purge",path)
+
+
+def review_sample_option(policy,step,a):
+    path=a["path"]
+    before=step["before"]
+    check(set(a)=={"kind","path","baseline","peer"} and policy.get("sample_version")==1 and a["peer"] in policy["actors"]
+          and path==before["path"] and step["actor"]==before["actor"] and not before.get("identity_prompt")
+          and not (before.get("scene") or {}).get("busy") and "view_id" not in before and not before.get("browser_error"),
+          "当前身份、页面或对照身份未批准")
+    base=a["baseline"]
+    if a["kind"]=="compare_json":
+        check(re.fullmatch(r"(?i)^/(?:api/)?(?:[a-z][a-z0-9_-]{0,22}/)*[a-z][a-z0-9_-]{0,22}/?$",path)
+              and path not in ("/api","/api/") and sample_path(path[4:] if path.startswith("/api/") else path),
+              "接口路径未批准")
+        sample_shape(base)
+    else:
+        check(a["kind"]=="compare_pages" and sample_path(path) and set(base)=={"family","records"}
+              and len(base["records"])==2 and len({r["title"] for r in base["records"]})==2
+              and len({r["path"] for r in base["records"]})==2,"列表不具备可区分的对照项")
+        for r in base["records"]:
+            item=r["path"]
+            root,_,leaf=item.rstrip("/").rpartition("/")
+            check(set(r)=={"title","path"} and sample_hash(r["title"]) and path!=item and len(item)<=159
+                  and root and sample_path(root) and root+"/"==base["family"] and "//" not in item
+                  and re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_-]{0,22}",leaf) and (leaf.isdigit() or sample_path("/"+leaf)),
+                  "对照选项引用不唯一或无法核实")
+    return digest([step["actor"],a["peer"],a["kind"],path,base.get("family")])
+
+
+def review_comparison(policy,step,used):
+    a=step.get("action") or {}
+    after=step.get("after") or {}
+    for opt in step["choices"]:
+        if opt["kind"] in SAMPLE_ACTIONS:
+            check(review_sample_option(policy,step,opt) not in used,"重复的对照读取候选")
+    if a.get("kind") not in SAMPLE_ACTIONS:
+        check("sample_reads" not in step and "sample" not in after and after.get("channel")!="sample","无对应动作的样本读回")
+        if a.get("kind") in ("create","create_api") and step["status"]=="executed":
+            used.clear()
+        return
+    stamp=review_sample_option(policy,step,a)
+    check(step["choices"].count(a)==1 and stamp not in used and not set(step)&{"marker","http","form_proof","record_read","object_receipt"},
+          "读取超出候选、已完成或混入写入")
+    done=step["status"]=="executed"
+    if not done:
+        check(not after,"未完成复查不能记录结果")
+        if "sample_reads" not in step:return
+    check("authorization" in step and "sample_reads" in step, "缺少读取授权或原始回执")
+    used.add(stamp)
+    primary,peer=step["actor"],a["peer"]
+    path=a["path"]
+    data=a["baseline"]
+    if a["kind"]=="compare_json":
+        order=[(actor,"json",path) for actor in (primary,peer,peer,primary)]
+    else:
+        x,y=data["records"]
+        order=[(primary,"list",path),(primary,"first",x["path"]),(primary,"second",y["path"]),
+               (peer,"second",y["path"]),(peer,"first",x["path"]),(peer,"list",path)]
+    rows=step["sample_reads"]
+    check(type(rows) is list and len(rows)<=len(order),"多余的样本读取")
+    for r,(actor,view,route) in zip(rows,order):
+        keys={"actor","view","path","outcome","status"}
+        status=r.get("status")
+        check((r["actor"],r["view"],r["path"])==(actor,view,route)
+              and ("status" not in r or type(status) is int and 100<=status<600),"样本会话、地址或顺序不一致")
+        if r["outcome"]=="unavailable":
+            check(set(r)<=keys|{"error"} and ("error" not in r or ("status" not in r
+                  and re.fullmatch(r"[A-Za-z_]\w{0,99}",r["error"]))),"无法读取的样本被当作内容")
+            continue
+        if r["outcome"]=="denied":
+            check(set(r)==keys and status in (401,403),"拒绝状态无效")
+            continue
+        check(status==200,"未获得有效内容")
+        if view=="json":
+            check(set(r)==keys|{"observed"},"接口样本字段异常")
+            sample_shape(r["observed"])
+            matched=r["observed"]==data
+        else:
+            check(set(r)==keys|{"observations","matches"} and r["observations"],"页面缺少字段摘要")
+            hits=r["observations"]
+            if view=="list":
+                check(all(type(v) is list and len(v)==2 and all(sample_hash(h) for h in v) for v in hits),
+                      "列表标记无效")
+                facts=[]
+                for item in (x,y):
+                    parts=[int(url==digest(item["path"]))+int(title==item["title"]) for url,title in hits]
+                    facts.append([parts.count(2),parts.count(1)])
+                matched=facts==[[1,0],[1,0]]
+            else:
+                check(all(sample_hash(v) for v in hits),"详情核验字段无效")
+                facts=[hits.count(i["title"]) for i in (x,y)]
+                matched=facts==([1,0] if view=="first" else [0,1])
+            check(digest(r["matches"])==digest(facts),"标题或对照标题次数不符")
+        check(r["outcome"]==("same" if matched else "difference"),"读取结果与样本不一致")
+    if not done:return
+    states=[r["outcome"] for r in rows]
+    if len(order)!=len(rows) or "unavailable" in states:
+        state="unavailable"
+    elif "denied" in states:
+        state=("denied" if primary!=peer and all(r["outcome"]==("same" if r["actor"]==primary else "denied")
+               for r in rows) else "unavailable")
+    elif states[0]!="same":
+        state="unstable"
+    elif a["kind"]=="compare_json" and any(rows[i]["observed"]!=rows[-1-i]["observed"] for i in range(2)):
+        state="unstable"
+    elif a["kind"]=="compare_pages" and primary==peer and any(rows[i]["matches"]!=rows[-1-i]["matches"] for i in range(3)):
+        state="unstable"
+    else:
+        state="difference" if "difference" in states else "same"
+    checks=[dict(actor=r["actor"],view=r["view"],status=r.get("status"),outcome=r["outcome"]) for r in rows]
+    check(digest(after)==digest(dict(actor=primary,path=path,counts={},channel="sample",sample=dict(state=state,
+          peer=peer,checks=checks))),"样本对照结论与读回不一致")
+
+
 def verify_pilot_inputs(policy, discovery, j):
     """Reconstruct the exact sanitized planning request for each decision.
     A matching call id alone cannot validate later edits to a site's state.
@@ -3465,7 +3603,10 @@ def verify_pilot_inputs(policy, discovery, j):
     check(policy.get("scene_version")==1 and policy.get("decision_version")==2
           and policy.get("request_scope")=="batch", "未知的页面观测或批次授权版本")
     scoped = "stop_scope" in policy
+    sampled=set()
     agenda = "agenda_version" in policy
+    if "sample_version" in policy:
+        check(type(policy["sample_version"]) is int and policy["sample_version"]==1 and agenda,"未知的样本对照策略")
     if agenda:
         check(type(policy["agenda_version"]) is int and policy["agenda_version"]==1 and scoped
               and discovery.get("draft_version")==2 and policy.get("drafts") and "prior_trials" in j
@@ -3530,6 +3671,7 @@ def verify_pilot_inputs(policy, discovery, j):
         attempted = {}
         closed = False
         for r in steps[cursor:cursor+b["decisions"]]:
+            review_comparison(policy,r,sampled)
             available = [i for i in range(1, len(batch) + 1) if i not in parked]
             if scoped:
                 check(not closed and (r["status"] != "stop" or "goal" not in r),
@@ -3547,7 +3689,7 @@ def verify_pilot_inputs(policy, discovery, j):
                 if r["status"] == "executed":
                     check(b["goals"][n - 1] == r["goal"], "业务尝试目标不匹配")
                 if r["status"] == "executed" and r["action"]["kind"] in (
-                        "create", "create_api", "search", "enter", "read_api"):
+                        "create", "create_api", "search", "enter", "read_api", *SAMPLE_ACTIONS):
                     attempted[str(n)] = attempted.get(str(n), 0) + 1
                 parked.update(review_deferred(r,available,discovery,agenda))
                 if r["status"] == "stop":
@@ -4364,6 +4506,9 @@ def verify_pilot(s, p):
     )
     d = p["automation"]["discovery"]
     sample_menu = review_sample_menu(p["automation"], policy)
+    if "sample_version" in policy:
+        check(not p["target"].get("namespace_header") and "scene_version" in policy
+             and p["automation"].get("environment",{}).get("environment")=="isolated","页面对照缺少隔离环境")
     if "agenda_version" in policy:
         check(digest(j["prior_trials"])==digest(reviewed_prior_trials(s,p)), "先前抽样与真实分项记录不符")
     if "observation_version" in policy:
@@ -4447,7 +4592,7 @@ def verify_pilot(s, p):
             }
             if "business_attempts" in batch or "without_business" in batch:
                 actions = [r["goal"] for r in used if r["action"]["kind"] in {
-                    "create", "create_api", "search", "enter", "read_api"
+                    "create", "create_api", "search", "enter", "read_api", *SAMPLE_ACTIONS
                 }]
                 check(
                     batch["business_attempts"] == len(actions)
@@ -4588,6 +4733,7 @@ def verify_pilot(s, p):
                 "create_api",
                 "read_api",
                 "revisit",
+                *SAMPLE_ACTIONS,
             )
             and r["after"]["actor"] == (a["actor"] if kind == "switch" else r["actor"])
             and r["after"]["actor"] in policy["actors"],

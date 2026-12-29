@@ -957,16 +957,26 @@ function recoveryPanel(s) {
   return html;
 }
 const pilotActions = {
+  compare_pages: "比对列表与详情", compare_json: "复读接口样本",
   revisit: "复查已创建对象", catalog: "入口目录", fill: "填写", enter: "确认输入",
   open: "打开", reload: "刷新", home: "回到首页", reveal: "展开", switch: "切换身份",
   create: "创建", create_api: "接口创建", read_api: "接口读取", search: "检索",
 };
 const actorLabels = {
-  seed_admin: "初始管理员", reader: "读取成员", control: "对照成员", member: "普通成员",
+  fixture_member: "临时样本成员", seed_admin: "初始管理员", reader: "读取成员", control: "对照成员", member: "普通成员",
   anonymous: "匿名", creator: "创建者", participant: "参与者", admin:"管理员",
 };
 const actorLabel = name => Object.hasOwn(actorLabels, name) ? actorLabels[name] : name;
-const pilotAttempts = new Set(["create", "create_api", "search", "enter", "read_api"]);
+const pilotAttempts = new Set(["create", "create_api", "search", "enter", "read_api", "compare_pages", "compare_json"]);
+function sampleNote(r) {
+  const a = r.after?.sample;
+  if (!a || r.status !== "executed") return "";
+  const label = {same:"样本一致", denied:"对照身份被拒绝", difference:"样本有差异，待核对", unstable:"复读不稳定"};
+  const scope = r.action.kind === "compare_pages"
+    ? "两条记录的标题与对照标题"
+    : "当前响应 " + r.action.baseline.rows + " 条 · " + r.action.baseline.fields.join("、");
+  return [actorLabel(r.actor) + " → " + actorLabel(a.peer),scope,a.checks.length + " 次读取",label[a.state] || "样本未核实"].join(" · ");
+}
 const previousLabel = {
   retained: "首条记录编号与提交字段未变",
   difference: "首条记录有差异",
@@ -1095,6 +1105,7 @@ function draftTraces(s) {
       r.http && "HTTP " + r.http,
       !done && ({thinking:"规划中", dispatched:"执行中", blocked:"受阻"}[r.status] || "未完成")];
     const notes = [r.move?.purpose, r.reason].filter(Boolean);
+    if (done && r.after?.sample) notes.push(sampleNote(r));
     if (done && read) notes.push(read.slot + " · 页面命中 " + read.matches + " 次");
     if (done && obj) {
       notes.push(obj.same ? "编号与核对字段均相符" : obj.same_set ? "对照集合编号未变" : "未确认相符");
@@ -1264,6 +1275,13 @@ function explorationPanel(s) {
     (pending.length?'<p>'+esc(pending.length+" 个探索目标尚无页面或接口操作")+'</p>':"")+
     steps.map((r,i)=>'<details><summary>'+esc([i+1,r.actor,labels[r.action?.kind],r.action?.label || r.action?.field || r.action?.actor || r.action?.collection,status[r.status]].filter(Boolean).join(" · "))+
     '</summary><p>'+esc([r.move?.purpose,r.reason,r.http && "HTTP "+r.http,r.action?.source==="inventory" && "路由清单",r.object_receipt?(r.object_receipt.same?"对象与预期字段相符":"未确认同一对象"):r.after?.path].filter(Boolean).join(" · "))+'</p>'+
+    (r.after?.sample?'<p>'+esc(sampleNote(r))+'</p>':"")+
+    (r.sample_reads?details("分步读取 · "+r.sample_reads.length+" 次",r.sample_reads.map(t=>({
+      身份:actorLabel(t.actor),页面:({list:"列表",first:"详情 A",second:"详情 B",json:"接口"})[t.view],
+      地址:t.path,响应:t.status || "未确认",结果:({same:"一致",difference:"有差异",denied:"访问被拒绝",unavailable:"未核实"})[t.outcome],
+      ...(t.view==="json" && t.observed?{当前响应记录数:t.observed.rows,字段:t.observed.fields}:{}),
+      ...(t.matches?{比对次数:t.matches}:{}),
+    }))):"")+
     (r.record_read?'<p>'+esc(r.record_read.slot+" · "+(readStates[r.record_read.state]||"结果未确认")+" · HTTP "+r.record_read.status+" · "+r.record_read.matches+" 个标记")+'</p>':"")+
     (r.form_proof?.payload_checked?'<p>'+esc("表单字段已核对 · "+r.form_proof.field+" · HTTP "+r.form_proof.status)+'</p>':"")+
     (r.structured_fields?details("实际提交字段",r.action.inputs.map((i,n)=>{

@@ -208,6 +208,8 @@ def seen_pages(steps):
                     "create_api",
                     "read_api",
                     "revisit",
+                    "compare_pages",
+                    "compare_json",
                 }
             }
         )
