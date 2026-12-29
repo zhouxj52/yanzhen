@@ -23,7 +23,7 @@ from ..verifyagent.planning import ModelClient
 from ..verifyagent.pointers import count_rows
 from ..verifyagent.schema import Probe, Run, Strict, digest, now
 from ..verifyagent.security import PolicyError, TargetPolicy
-from . import agenda, catalog_read, form_feedback, planning_context, structured_forms
+from . import agenda, catalog_read, form_feedback, form_profile, planning_context, structured_forms
 from .entrances import Directory
 from .exploration import path_ok, safe
 from .formats import require
@@ -135,7 +135,7 @@ def mandate(discovery, target, *, detailed=False, pathways=False):
         **({"sample_version": 1, "location_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
         **({"structured_version": 1, "submission_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"agenda_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
-        **({"pathway_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
+        **({"pathway_version": 1,"form_profile_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"turn_window_s": 900} if detailed and discovery.get("blueprints") else {}),
         **({"field_recheck": 1} if detailed and discovery.get("reference_data") else {}),
         **({"role_recheck": 1} if detailed and
@@ -531,7 +531,7 @@ class Explorer:
         # Old sealed policies must never silently acquire new tools.
         self.reader = None
         self.created_records, self.trail = {}, None
-        for version in ("submission_version","location_version","sample_version","structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
+        for version in ("form_profile_version","submission_version","location_version","sample_version","structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
             if version not in policy:
                 current.pop(version, None)
         if "record_version" not in policy:
@@ -553,6 +553,7 @@ class Explorer:
             current.pop("request_scope", None)
         if "directory_version" not in policy:
             current.pop("directory_version")
+        require("form_profile_version" not in policy or (type(policy["form_profile_version"]) is int and policy.get("submission_version")==1), "表单观察缺少授权")
         require(policy == current, "探索范围与冻结授权不一致")
         require("location_version" not in policy or all(policy.get(k)==1 for k in (
             "record_version","form_version","sample_version")), "对象复读授权不完整")
@@ -794,6 +795,11 @@ class Explorer:
                 if any(all(o.get(k)==form[k] for k in ("kind","path","field")) and o.get("interval")==form.get("interval") for o in opts):
                     continue
                 opts.append(form)
+            if (self.policy.get("form_profile_version")==1 and scene and scene["forms"]
+                    and not any(a["kind"]=="create" for a in opts)):
+                profile=await form_profile.observe(page,state)
+                if profile:
+                    state["form_profile"]=profile
             require(page.url==current_url,"页面已变化，重新观察")
         if self.policy.get("sample_version")==1:
             opts.extend(await catalog_read.menu(self,page,state))
@@ -1449,6 +1455,8 @@ class Explorer:
                     if self.feedback:
                         prompt["instruction"] = prompt["instruction"].replace("evidence.writes 只代表写入已受理。", "evidence.writes 只表示操作取得响应。")
                         prompt["instruction"] += form_feedback.GUIDE
+                    if self.policy.get("form_profile_version")==1:
+                        prompt["instruction"] += form_profile.PROFILE_GUIDE
                 if self.policy.get("sample_version")==1:
                     prompt["instruction"] += catalog_read.GUIDE
                 if self.policy.get("pathway_version")==1:

@@ -44,6 +44,7 @@ def choices():
 async def site(
     *,
     script="",
+    profile=False,
     extra="",
     mime="application/x-www-form-urlencoded",
     replace=None,
@@ -118,7 +119,7 @@ async def site(
     d = {"draft_version": 2, "blueprints": [{"id": "D", "refs": ["req"], "flow": FLOW}]}
     if mode in ("invalid", "unconfirmed", "echo"):
         d["blueprints"].append({"id": "D2", "refs": ["req2"], "flow": FLOW})
-    policy = pilot.mandate(d, target, detailed=True)
+    policy = pilot.mandate(d, target, detailed=True, pathways=profile)
 
     class Trace:
         def __init__(self):
@@ -171,6 +172,8 @@ async def site(
             await page.goto(origin + "/entries/new")
             before, menu = await agent.ui_snapshot()
             assert before["path"] == "/entries/new"
+            if profile:
+                return before, menu
             return [x for x in menu if x["kind"] == "create"]
         await agent.run(j)
         verify["verify_pilot_inputs"](policy, d, j)

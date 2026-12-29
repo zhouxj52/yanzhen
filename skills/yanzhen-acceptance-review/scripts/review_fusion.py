@@ -3720,9 +3720,92 @@ def locked_destination(path):
 # END SUBMISSION FEEDBACK
 
 
+# BEGIN FORM PROFILE
+PROFILE_GUIDE = (
+    "form_profile 为未列出新建操作的 POST 表单结构。empty_options 表示必选菜单暂无选项。"
+    "populated 为非空或勾选，compound 为多选、单选或勾选，formats 为有约束或其他输入类型，overrides 表示存在定制提交或富文本。"
+    "这些只说明控件形态，不代表能改已有数据、用户无权限或产品故障。结合其他身份、入口或只读对照继续。"
+)
+
+
+def profile_issues(row):
+    reasons = []
+    if row["empty_options"]:
+        reasons.append("empty_required_menu")
+    if row["submit"] != 1 or row["named"]:
+        reasons.append("submit_controls")
+    if (
+        row["upload"]
+        or row["compound"]
+        or row["formats"]
+        or row["overrides"]
+        or row["invisible"]
+    ):
+        reasons.append("complex_controls")
+    if row["populated"]:
+        reasons.append("nonblank")
+    return reasons or ["no_creation_contract"]
+
+
+def valid_profile(view):
+    report = view.get("form_profile")
+    scene = view.get("scene") or {}
+    count = scene.get("forms")
+    if (
+        type(report) is not dict
+        or set(report) != {"forms", "binding"}
+        or type(report["forms"]) is not list
+        or type(count) is not int
+        or not 0 < len(report["forms"]) <= count
+        or view.get("identity_prompt")
+        or view.get("browser_error")
+        or view.get("path") in (None, "[private]", "[unavailable]")
+        or not view.get("actor")
+    ):
+        return False
+    for item in report["forms"]:
+        keys = {
+            "fields",
+            "required",
+            "submit",
+            "named",
+            "invisible",
+            "populated",
+            "upload",
+            "compound",
+            "empty_options",
+            "formats",
+        }
+        if (
+            type(item) is not dict
+            or set(item) != keys | {"reasons", "overrides"}
+            or any(type(item[k]) is not int or item[k] < 0 for k in keys)
+            or type(item["overrides"]) is not bool
+            or not item["fields"]
+            or item["named"] > item["submit"]
+            or item["empty_options"] > item["required"]
+            or any(item[k] > item["fields"] for k in keys - {"named", "submit"})
+            or item["upload"] + max(item["compound"], item["empty_options"])
+            > item["fields"]
+            or item["reasons"] != profile_issues(item)
+        ):
+            return False
+    return report["binding"] == digest(
+        [view["actor"], view["path"], view.get("view_id"), count, report["forms"]]
+    )
+
+
+# END FORM PROFILE
+
+
 def review_feedback(policy, step, submissions, locked):
     enabled="submission_version" in policy
     for view in (step["before"],step.get("after") or {}):
+        if "form_profile" in view:
+            action=step.get("action") or {}
+            actor=action.get("actor") if view is not step["before"] and action.get("kind")=="switch" else step["actor"]
+            check(enabled and policy.get("form_profile_version")==1 and view.get("actor")==actor
+                  and valid_profile(view),"表单结构与当前身份或页面不一致")
         if "form_signals" in view:
             check(enabled and form_signals_valid(view["form_signals"])
                   and not view.get("identity_prompt") and not view.get("browser_error")
@@ -3820,6 +3903,14 @@ def planning_observations(steps):
             set(current["operations"]) | set(business_controls(x.get("choices", [])))
         )
         current["forms"] = (view.get("scene") or {}).get("forms", 0)
+        if "form_profile" in view:
+            current["structure"] = sorted(
+                {
+                    reason
+                    for f in view["form_profile"]["forms"]
+                    for reason in f["reasons"]
+                }
+            )
         current["identity_prompt"] = bool(view.get("identity_prompt"))
     return list(pages.values())
 
@@ -3922,6 +4013,15 @@ def batch_summary(group, steps):
                     "available": business_controls(x.get("choices", [])),
                     "forms": (before.get("scene") or {}).get("forms", 0),
                     "login": bool(before.get("identity_prompt")),
+                    **(
+                        {
+                            "form_structure": [
+                                f["reasons"] for f in before["form_profile"]["forms"]
+                            ]
+                        }
+                        if "form_profile" in before
+                        else {}
+                    ),
                     "status": x["status"],
                     "http": x.get("http"),
                     "after": (x.get("after") or {}).get("path"),
@@ -4119,6 +4219,11 @@ def verify_pilot_inputs(policy, discovery, j):
         check(type(policy["submission_version"]) is int and policy["submission_version"]==1
               and policy.get("structured_version")==1 and policy.get("agenda_version")==1,
               "未授权的表单提交反馈")
+    if "form_profile_version" in policy:
+        check(type(policy["form_profile_version"])is int and policy["form_profile_version"]==1
+              and policy.get("submission_version")==policy.get("pathway_version")==1
+              and (not j.get("instructions") or PROFILE_GUIDE in j["instructions"]),
+              "表单结构未授权")
     agenda = "agenda_version" in policy
     if "location_version" in policy:
         check(type(policy["location_version"]) is int and policy["location_version"]==1

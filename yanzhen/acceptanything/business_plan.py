@@ -126,6 +126,14 @@ def planning_observations(steps):
             set(current["operations"]) | set(business_controls(x.get("choices", [])))
         )
         current["forms"] = (view.get("scene") or {}).get("forms", 0)
+        if "form_profile" in view:
+            current["structure"] = sorted(
+                {
+                    reason
+                    for f in view["form_profile"]["forms"]
+                    for reason in f["reasons"]
+                }
+            )
         current["identity_prompt"] = bool(view.get("identity_prompt"))
     return list(pages.values())
 
@@ -228,6 +236,15 @@ def batch_summary(group, steps):
                     "available": business_controls(x.get("choices", [])),
                     "forms": (before.get("scene") or {}).get("forms", 0),
                     "login": bool(before.get("identity_prompt")),
+                    **(
+                        {
+                            "form_structure": [
+                                f["reasons"] for f in before["form_profile"]["forms"]
+                            ]
+                        }
+                        if "form_profile" in before
+                        else {}
+                    ),
                     "status": x["status"],
                     "http": x.get("http"),
                     "after": (x.get("after") or {}).get("path"),

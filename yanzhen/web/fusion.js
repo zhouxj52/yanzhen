@@ -1094,6 +1094,13 @@ function formNote(row) {
       parts.push(hits ? "当前页面含标记，保存结果待复核" : "已收到响应，保存结果待复核");
     }
   }
+  const profile=(view||row.before)?.form_profile;
+  if (profile?.forms) {
+    const labels={empty_required_menu:"必选菜单为空",submit_controls:"提交按钮需进一步确认",
+      complex_controls:"含复合或受限控件",nonblank:"已有预填或勾选内容",no_creation_contract:"缺少可确认的新建操作"};
+    const reasons=Array.from(new Set(profile.forms.flatMap(f=>f.reasons))).map(k=>labels[k]).filter(Boolean);
+    if (reasons.length) parts.push("未提供新建操作 · "+reasons.join("、"));
+  }
   if (view?.form_signals) {
     const invalid = counts(view, "flagged"), messages = counts(view, "messages"),
       missing = counts(view, "missing"), unavailable = counts(view, "unavailable");
