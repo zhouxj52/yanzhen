@@ -301,9 +301,19 @@ print("YZOBS "+json.dumps(data))
 """
 
 
-def execute(sb, option, read):
+def application(sb, directory):
+    """Recheck isolation before any host-initiated fixture operation."""
     from .sandbox import MANAGED_ORIGINS, call
-    from ..verifyagent.source_runner import docker
+
+    require(
+        directory == "."
+        or (
+            re.fullmatch(r"[\w./-]+", directory)
+            and not directory.startswith("/")
+            and not set(directory.split("/")) & {"", ".", ".."}
+        ),
+        "非法部署子目录",
+    )
 
     cid = sb.services["application"]
     require(
@@ -332,8 +342,7 @@ def execute(sb, option, read):
         and call("network", "inspect", "--format", "{{.Internal}}", nid) == "true",
         "临时网络尚未核实",
     )
-    require(option in options(sb), "样本任务与来源不符")
-    args = ["exec", "-w", "/tmp/project/" + option["directory"]]
+    args = ["exec", "-w", "/tmp/project/" + directory]
     site = sb.info.get("site_binding")
     if site:
         key = site["variable"]
@@ -343,6 +352,14 @@ def execute(sb, option, read):
             "回环地址已变化",
         )
         args.extend(["-e", key + "=" + value])
+    return cid, nid, args
+
+
+def execute(sb, option, read):
+    from ..verifyagent.source_runner import docker
+
+    require(option in options(sb), "样本任务与来源不符")
+    cid, nid, args = application(sb, option["directory"])
     cmd = (
         [
             "-c",

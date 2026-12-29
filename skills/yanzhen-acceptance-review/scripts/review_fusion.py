@@ -5814,7 +5814,7 @@ def verify_sample(env,row,opt):
     container=initial["container"]
     network=initial["network"]
     check(obs["snapshot"]==env["snapshot"] and obs["environment"]==env["environment"]=="isolated"
-          and obs["source_readonly"] is True and obs["account_creation"]==env["state"].get("account_creation",{})
+          and obs["source_readonly"] is True and obs["account_creation"]=={k:v for k,v in env["state"].get("account_creation",{}).items() if not (k=="fixture_member" and "fixture_control" in env["state"])}
           and all(re.fullmatch("[a-f0-9]{64}",v) for v in (container,network))
           and any(x["container"]==container and x["name"]=="application" and x["source_readonly"] is True
                   for x in env["services"]),"样本任务没有绑定独占隔离实例")
@@ -5958,7 +5958,7 @@ def verify_release_assets(env,row,opt):
           and re.fullmatch("[0-9a-f]{64}",trial["build"]["log_sha256"])
           and trial["ready"]==env["ready"] and trial["ready"]["status"]==200
           and trial["mode"]==env["state"]["asset_mode"]=={"debug":False,"vite":False}
-          and set(observed["roles"])<=set(trial["roles"]) and trial["roles"]==env["state"]["roles"]
+          and set(observed["roles"])<=set(trial["roles"]) and trial["roles"]==[k for k in env["state"]["roles"] if not (k=="fixture_member" and "fixture_control" in env["state"])]
           and sorted(x["service"] for x in trial["liveness"])==sorted(x["name"] for x in env["services"])
           and all(x["running"] is True and x["oom"] is False for x in trial["liveness"]),
           "新服务缺少可信的构建、进程或身份回执")
@@ -5968,6 +5968,109 @@ def verify_release_assets(env,row,opt):
               and re.fullmatch(r"/(?:[a-zA-Z0-9_@-]+/)*[a-zA-Z0-9_.-]+\.(?:m?js|css)",x["path"])
               and re.fullmatch("[0-9a-f]{64}",x["sha256"]) and x["sha256"]!=sha(b"") for x in page["assets"]),
           "没有可核对的同源脚本响应")
+
+
+def fixture_source(root,opt):
+    import ast
+    source=opt["source"]
+    parts=Path(source).parts
+    label=opt["value"]
+    expression=opt["expression"]
+    check(set(opt)=={"kind","protocol","source","source_sha256","directory","factory","model","field","model_line",
+                      "line","value","expression"} and opt["kind"]=="fixture_member"
+          and type(opt["protocol"]) is int and opt["protocol"]==1 and re.fullmatch(r"[\w./-]+\.py",source)
+          and not Path(source).is_absolute() and ".." not in parts and set(parts)&{"test","tests","testing","factories"}
+          and not set(parts)&{".venv","node_modules","vendor",".git"}
+          and ("factor" in Path(source).stem or "factories" in parts or parts[-1]=="conftest.py")
+          and re.fullmatch(r"[0-9a-f]{64}",opt["source_sha256"]) and positive_id(opt["line"]) and positive_id(opt["model_line"])
+          and re.fullmatch(r"[\w./-]+",opt["directory"]) and not Path(opt["directory"]).is_absolute() and ".." not in Path(opt["directory"]).parts
+          and re.fullmatch(r"email_verified|is_email_verified|verified_email|email_confirmed|is_email_confirmed|email_verification_(?:state|status)|email_confirmation_(?:state|status)",opt["field"])
+          and re.fullmatch(r"User|CustomUser|AppUser|Account|Member",opt["model"])
+          and ((label=="boolean" and expression=="True") or
+               (label in ("confirmed","verified") and (expression==repr(label)
+                or re.fullmatch(r"[A-Za-z_]\w{0,63}\."+label.upper(),expression)))),
+          "普通用户状态没有明确的测试工厂声明")
+    if root is None:return
+    path=(root/source).resolve(strict=True)
+    entry=(root/opt["directory"]/"manage.py").resolve(strict=True)
+    check(path.is_relative_to(root) and entry.is_relative_to(root) and entry.is_file()
+          and sha(path.read_bytes())==opt["source_sha256"],"身份样本的源码或入口不同")
+    ast_root=ast.parse(path.read_bytes())
+    classes=[c for c in ast_root.body if isinstance(c,ast.ClassDef) and c.name==opt["factory"]]
+    check(len(classes)==1,"测试工厂不唯一")
+    factory=classes[0]
+    check(not factory.decorator_list and not factory.keywords and len(factory.bases)==1 and ast.unparse(factory.bases[0])
+          in ("DjangoModelFactory","factory.DjangoModelFactory","factory.django.DjangoModelFactory"),"测试工厂类型不符")
+    meta=[c for c in factory.body if isinstance(c,ast.ClassDef) and c.name=="Meta"]
+    check(len(meta)==1,"没有唯一的用户模型")
+    for body,key,number,value in ((factory.body,opt["field"],opt["line"],expression),
+                                   (meta[0].body,"model",opt["model_line"],opt["model"])):
+        assigns=[n for n in body if isinstance(n,ast.Assign) and any(
+            isinstance(x,ast.Name) and x.id==key for x in n.targets)]
+        check(len(assigns)==1 and len(assigns[0].targets)==1 and assigns[0].lineno==number,"测试声明有歧义或位置变更")
+        actual=ast.unparse(assigns[0].value)
+        check(actual==value if key!="model" else re.fullmatch(r"(?:\w+\.)*"+value,actual),"测试身份字段与声明不一致")
+
+
+def verify_fixture(env,row,opt):
+    fixture_source(None,opt)
+    state=env["state"]
+    obs=row["observed"]
+    before=obs["control"]
+    actor=before["actor"]
+    control=state["principals"][actor]
+    def valid(view):
+        path=view["path"]
+        check(set(view)=={"status","gate","actor","hops","body_sha256","path","login","prompt"} and type(view["prompt"]) is bool
+              and (path=="/" or re.fullmatch(r"/(?:[a-zA-Z][a-zA-Z0-9_-]{0,22}/)*[a-zA-Z][a-zA-Z0-9_-]{0,22}/?",path))
+              and 100<=view["status"]<=599 and type(view["login"]) is bool
+              and positive_id(view["hops"]) and view["hops"]<=10
+              and re.fullmatch("[0-9a-f]{64}",view["body_sha256"]) and
+              view["gate"] is bool(re.search(r"(?i)(?:^|/)(?:(?:e?mail|account)[-_]?)?(?:verify|verification|confirm[-_]?email|verify[-_]?email|email[-_]?verification)(?:/|$)",path)),
+              "前置身份观察缺失或无法复算")
+    valid(before)
+    check(state["framework"]=="django" and actor in ("user","owner") and control["subject"]==obs["subject"]
+          and control["staff"] is control["superuser"] is False and before["gate"] is before["prompt"] is True and not before["login"]
+          and before["status"]==200 and obs["external_delivery"] is False and obs["source_readonly"] is True
+          and obs["environment"]==env["environment"]=="isolated" and obs["snapshot"]==env["snapshot"],
+          "用户已可用或对照来源不符")
+    if row["state"]=="blocked":
+        check(row.get("error") and "fixture" not in row and "landings" not in row,"不能把阻塞当作身份可用")
+        return
+    res=row["fixture"]
+    check(set(res)=={"container","network","internal","ordinary","rechecked","model","field","state","subject"}
+          and res["ordinary"] is res["internal"] is res["rechecked"] is True
+          and res["subject"] not in [x["subject"] for k,x in state["principals"].items() if k!="fixture_member"]
+          and all(re.fullmatch("[0-9a-f]{64}",res[k]) for k in ("subject","container","network"))
+          and res["field"]==opt["field"] and res["state"]==opt["value"] and res["model"]==opt["model"]
+          and any(x["name"]=="application" and x["container"]==res["container"] and x["source_readonly"] is True
+              and x["entry"]==opt["directory"]+"/manage.py runserver" for x in env["services"]),
+          "非隔离临时账号、新身份不唯一或缺少二次读回")
+    tests=row["landings"]
+    for view in tests:valid(view)
+    order=[actor,"fixture_member","fixture_member",actor]
+    check([r["actor"] for r in tests]==order[:len(tests)],"测试身份对照顺序不符")
+    passed=len(tests)==4 and all(r["status"]==200 and not r["login"] and r["gate"]==r["prompt"]==(r["actor"]==actor) for r in tests)
+    if row["state"]=="unconfirmed":
+        check(not passed or bool(row.get("error")),"临时用户的差异未解释")
+        return
+    check(row["state"]=="fixture_ready" and passed and not row.get("error")
+          and state["account_creation"]["fixture_member"]=="factory_create_user"
+          and state["principals"]["fixture_member"]==dict(subject=res["subject"],staff=False,superuser=False)
+          and digest(state["fixture_control"])==digest(dict(actor="fixture_member",control=actor,source=opt["source"],
+                         line=opt["line"],temporary=True,mail_delivery=False)),"未核实测试身份、原始对照或邮箱边界")
+
+
+def verify_fixture_binding(p,env,history):
+    rows=[r for r in history if r["state"]=="fixture_ready"]
+    state=env.get("state") or {}
+    registered = any("fixture_member" in (places or ()) for places in (
+        state.get("roles"),state.get("account_creation"),state.get("principals"),p.get("target",{}).get("identities")))
+    if not rows and "fixture_control" not in state and not registered:
+        return
+    check(len(rows)==1 and numbered(rows[0]["options"],rows[0]["selection"]["choice"])["kind"]=="fixture_member"
+          and "fixture_control" in state and state["roles"].count("fixture_member")==1
+          and set(state["principals"])==set(p["target"]["identities"])==set(state["roles"]),"测试用户缺少独立的准备记录")
 
 
 def verify_recovery_trial(env, row, action):
@@ -5993,6 +6096,8 @@ def verify_recovery_trial(env, row, action):
         return verify_initial_wizard(env,row,action)
     if kind=="initial_preferences":
         return preference_receipt(env,row,action)
+    if kind=="fixture_member":
+        return verify_fixture(env,row,action)
     if kind=="declared_sample":
         return verify_sample(env,row,action)
     if kind=="declared_seed":
@@ -6706,6 +6811,8 @@ def verify_deployment_sources(root,p):
         opt=numbered(row["options"],n)
         if opt["kind"]=="reference_group":
             verify_reference_sources(root,opt)
+        if opt["kind"]=="fixture_member":
+            fixture_source(root,opt)
         if opt["kind"]=="declared_sample":
             sample_source(root,opt)
         if opt["kind"]=="release_assets":
@@ -6730,6 +6837,7 @@ def verify_recovery(s, p):
     env = a.get("environment") or {}
     history = env.get("recovery", [])
     verify_new_members(p, history)
+    verify_fixture_binding(p,env,history)
     published=[r for r in history if r.get("selection",{}).get("choice") and r["state"]=="verified"
                and numbered(r["options"],r["selection"]["choice"])["kind"]=="release_assets"]
     check(len(published)==int(replaced_application(env) is not None),
@@ -6810,7 +6918,7 @@ def verify_recovery(s, p):
                           "只有已核对的安装向导可使用此状态")
                 check(
                     bool(i)
-                    == (row["state"] in ("ready", "verified", "selected", "blocked", "observed", "seeded", "present", "unconfirmed", "advanced", "provisioned", "scheduled", "opened")),
+                    == (row["state"] in ("ready", "verified", "selected", "blocked", "observed", "seeded", "present", "unconfirmed", "advanced", "provisioned", "fixture_ready", "scheduled", "opened")),
                     "恢复方式与选择不符",
                 )
                 if row.get("builds"):

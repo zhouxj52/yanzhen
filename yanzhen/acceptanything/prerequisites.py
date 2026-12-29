@@ -280,3 +280,6 @@ async def prepare(sb, model, thread, save):
     from . import django_samples
 
     await django_samples.prepare(sb, model, thread, save)
+    from . import django_identity
+
+    await django_identity.prepare(sb, model, thread, save)
