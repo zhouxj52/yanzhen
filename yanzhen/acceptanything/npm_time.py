@@ -83,7 +83,7 @@ def candidate(key, when, files):
     return "yz-deps:at-" + fingerprint[:24], fingerprint
 
 
-def verify(image, files, run):
+def verify(image, files, run, *, staged=None):
     require(re.fullmatch("sha256:[0-9a-f]{64}", image or ""), "依赖镜像未固定")
     raw = run(
         "run",
@@ -98,6 +98,7 @@ def verify(image, files, run):
         image,
         "-e",
         VERIFIER.read_text(),
+        *(["npm-git-proof"] if staged else []),
         timeout=100,
     )
     row = json.loads(raw)
@@ -109,13 +110,20 @@ def verify(image, files, run):
             isinstance(row, dict) and row.get("member_sha256") == members,
             "npm 实装成员清单已变化",
         )
+    if staged:
+        require(
+            isinstance(row, dict)
+            and row.get("staged_sha256") == {k: digest(v) for k, v in staged.items()},
+            "npm 安装副本发生变化",
+        )
     pkgs = json.loads(files["package-lock.json"])["packages"]
     n = sum(1 for k, v in pkgs.items() if k and v.get("optional") is not True)
     require(
         isinstance(row, dict)
         and set(row)
         == {
-            *({"member_sha256"} if members else set()),
+            *(["member_sha256"] if members else []),
+            *(["staged_sha256"] if staged else []),
             "package_sha256",
             "lock_sha256",
             "tree_sha256",
@@ -138,10 +146,10 @@ def verify(image, files, run):
     return row
 
 
-def attest(image, files, run, record, origin, **details):
+def attest(image, files, run, record, origin, *, staged=None, **details):
     """Recheck built and cached root installs before admitting any runner."""
     try:
-        row = verify(image, files, run)
+        row = verify(image, files, run, staged=staged)
     except (ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired):
         reason = "npm 实装清单未能逐项匹配锁文件"
         record.append(dict(stack="js", source="blocked", image=image, reason=reason))

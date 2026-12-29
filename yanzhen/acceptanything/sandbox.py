@@ -223,7 +223,19 @@ def dependency_files(root, kind):
 
 
 def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenance=None):
-    key, files = dependency_files(root, kind)
+    git_archive = None
+    if kind == "js":
+        from . import npm_git
+
+        try:
+            git_archive = npm_git.candidate(root, provenance)
+        except npm_git.Blocked as exc:
+            record.append(dict(stack="js", source="blocked", reason=str(exc)))
+            raise
+    if git_archive:
+        key, files, pins, staged = git_archive
+    else:
+        key, files = dependency_files(root, kind)
     runtime = None
     modules = materials = None
     if kind == "go":
@@ -333,6 +345,12 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
             tag = "node:" + match[1] + "-alpine"
             image, runtime = obtain(tag, ["mirror.gcr.io/library/" + tag])
             key += b"\0" + image.encode() + b"\0" + files["package.json"]
+    if git_archive:
+        if not runtime:
+            tag = "node:22-alpine"
+            image, runtime = obtain(tag, ["mirror.gcr.io/library/" + tag])
+            key += b"\0" + image.encode()
+        packer = image
     flags = []
     if kind == "js" and "package-lock.json" in files and npm:
         options = npm["options"]
@@ -356,13 +374,14 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
         from . import npm_workspace
 
         bindings = npm_workspace.binding(files)
-        if bindings:
+        if bindings or git_archive:
             from . import npm_time
 
             key += b"npm-verified-root-v1\0" + npm_time.VERIFIER.read_bytes()
         for folder, info in json.loads(files["package-lock.json"])["packages"].items():
             if (
-                info.get("hasInstallScript")
+                not git_archive
+                and info.get("hasInstallScript")
                 and not info.get("optional")
                 and re.fullmatch(
                     r"node_modules/(?:@[a-z0-9_.-]+/)?[a-z0-9_][a-z0-9_.-]*", folder
@@ -463,6 +482,13 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
                 )
             if flags:
                 recipe = recipe.replace("npm ci ", "npm ci " + " ".join(flags) + " ")
+            if git_archive:
+                try:
+                    recipe = npm_git.recipe(recipe)
+                    npm_git.stage(Path(tmp), packer, pins, staged, record)
+                except npm_git.Blocked as exc:
+                    record.append(dict(stack="js", source="blocked", reason=str(exc)))
+                    raise
             ci_recipe=recipe
             if addons:
                 recipe = recipe.replace(
@@ -511,7 +537,12 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
                 )
                 from .runtime import diagnostic
 
-                reason = Redactor()(hints[-1]) if hints else diagnostic(build.stderr)
+                if git_archive:
+                    # Do not forward arbitrary npm output or repository URLs.
+                    codes = re.findall(r"(?m)npm (?:error|ERR!) code (E[A-Z0-9_]{2,24})\b", logs)
+                    reason = "npm 固定源安装未完成" + (" " + codes[-1] if codes else "")
+                else:
+                    reason = Redactor()(hints[-1]) if hints else diagnostic(build.stderr)
                 record.append(
                     dict(
                         stack=kind,
@@ -521,6 +552,8 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
                         diagnostic_sha256=hashlib.sha256(build.stderr).hexdigest(),
                     )
                 )
+                if git_archive:
+                    raise npm_git.Blocked(reason)
                 if recovery and npm_time.drift(logs):
                     return npm_time.restore(**recovery,build=(tmp,ci_recipe,platform))
                 from .restoration import locked_source, offline_build
@@ -541,6 +574,18 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
         origin = "built"
     else:
         origin = "cached"
+    if git_archive:
+        npm_time.attest(
+            image, files, call, record, origin, staged=staged,
+            disabled_install_scripts=[
+                name for name, row in json.loads(files["package-lock.json"])["packages"].items()
+                if row.get("hasInstallScript")
+            ],
+            fixed_sources=[
+                dict(package=v["expected"]["name"], commit=v["commit"], integrity=v["integrity"])
+                for v in pins.values()
+            ],
+        )
     if bindings:
         npm_time.attest(image, files, call, record, origin, members=bindings)
     record.append(
@@ -1031,7 +1076,7 @@ class Sandbox:
             AttributeError,
         ) as exc:
             self.issues.append("工作区自测入口未确认 " + type(exc).__name__)
-        from . import bun
+        from . import bun, npm_git
 
         workspace_cache = {}
         node_images = self.node_images = {}
@@ -1119,7 +1164,8 @@ class Sandbox:
                     subprocess.TimeoutExpired,
                 ) as exc:
                     self.issues.append(
-                        rel + " 前端构建依赖未就绪 " + type(exc).__name__
+                        rel + " 前端构建依赖未就绪 "
+                        + (str(exc) if isinstance(exc, npm_git.Blocked) else type(exc).__name__)
                     )
                     self.project["runners"][runner] = None
                 node_images[rel]=self.project["runners"][runner]
