@@ -4454,6 +4454,11 @@ def verify_pilot_inputs(policy, discovery, j):
         check(type(policy["submission_version"]) is int and policy["submission_version"]==1
               and policy.get("structured_version")==1 and policy.get("agenda_version")==1,
               "未授权的表单提交反馈")
+    if "composer_version" in policy:
+        check(type(policy["composer_version"]) is int and policy["composer_version"]==1
+              and policy.get("pathway_version")==policy.get("submission_version")==policy.get("structured_version")==1
+              and (not j.get("instructions") or COMPOSER_GUIDE in j["instructions"]),
+              "默认字段提交未经授权")
     if "visible_version" in policy:
         check(type(policy["visible_version"])is int and policy["visible_version"]==1
               and policy.get("sample_version")==policy.get("pathway_version")==1
@@ -4999,6 +5004,162 @@ def review_server_table(policy,step,known):
     check(trace["state"]==verdict,"服务器返回的标记缺少独立复读或空白对照")
 
 
+# BEGIN COMPOSER CONTRACT
+COMPOSER_GUIDE = (
+    "带 composer 的 structured_form 只在新建页填写一个唯一标记，其余字段保持表单初始状态。"
+    "retained 为保留的数值、颜色或编辑器页签，blank 表示仍为空。未勾选项不会提交。"
+    "只有验证默认行为或创建前置对象时才选。不能据此推断编辑、修改默认值、权限或外部流程已验证。"
+    "selections 必须为空。创建后从列表或对象页重新核对，并切换到另一适用身份对照。"
+)
+COMPOSER_NAMES = re.compile(
+    r"(?i)(?P<base>name|title|label|summary|subject|caption|heading|description|notes?|details?|abstract|body|text|content)"
+    r"(?:[_-](?:[0-9]{1,2}|[a-z]{2}(?:[-_][a-z]{2})?))?"
+)
+COMPOSER_AMOUNT = re.compile(
+    r"(?i)(?:default[-_])?(?:duration|minutes|capacity|quantity|count|length|points|position|sequence|estimate|size)"
+)
+COMPOSER_COLOUR = re.compile(r"(?i)(?:(?:accent|default|background)[-_])?colou?r")
+COMPOSER_DATES = re.compile(
+    r"(?i)(?:due|deadline|begin|end|start|until)(?:[-_](?:date|time|at))?"
+)
+COMPOSER_TAB = re.compile(
+    r"(?i)(?:(?:markdown|editor|markup|format|view|text|content|description|body|richtext|mode|nav|tabs?|preview)"
+    r"(?:[-_]|$)){1,4}(?:[0-9]{1,2})?"
+)
+
+
+def composer_default(field, value):
+    if type(value) is not str:
+        return
+    if (
+        COMPOSER_AMOUNT.fullmatch(field)
+        and re.fullmatch("[1-9][0-9]{0,3}", value)
+        and int(value) <= 1440
+    ):
+        return "number"
+    if COMPOSER_COLOUR.fullmatch(field) and re.fullmatch(
+        "#(?:[0-9A-Fa-f]{3}){1,2}", value
+    ):
+        return "colour"
+    if COMPOSER_TAB.fullmatch(field) and value in (
+        "on",
+        "edit",
+        "write",
+        "text",
+        "source",
+        "markdown",
+    ):
+        return "tab"
+
+
+def composer_valid(opt):
+    if not (
+        set(opt)
+        == {
+            "kind",
+            "source",
+            "method",
+            "entry",
+            "path",
+            "label",
+            "actor",
+            "inputs",
+            "field",
+            "csrf",
+            "encoding",
+            "slot",
+            "shape",
+            "composer",
+        }
+        and type(opt["composer"]) is int
+        and opt["composer"] == 1
+        and opt["csrf"] is True
+        and opt["source"] == "structured_form"
+        and opt["kind"] == "create"
+        and opt["method"] == "post"
+        and opt["entry"] == opt["path"]
+        and type(opt["actor"]) is str
+        and opt["actor"]
+        and opt["actor"] != "anonymous"
+        and opt["encoding"]
+        in ("multipart/form-data", "application/x-www-form-urlencoded")
+        and re.fullmatch(
+            r"(?:/[A-Za-z][A-Za-z0-9_-]*)+/(?:new|create|add)/?",
+            opt["entry"],
+            re.IGNORECASE,
+        )
+        and surface_safe(opt["path"].rstrip("/").rpartition("/")[0])
+        and not re.search(
+            r"(?i)unsub|order|connect|moder|recur|invite|credential|secret|session|access|attach|price|upgrade|approve|privilege|external|account|contract|member|team|review|transfer|recipient|integrat|dispatch|reserv|share|role|voucher|refund|export|purchase|transaction|grant|publish|visible|confirm|assign",
+            opt["path"],
+        )
+        and re.fullmatch(
+            r"(?i)(?:save|add|create|new)(?: (?:new )?[a-z]{2,24}){0,2}|(?:保存|新增|新建|创建)[一-龥]{0,10}",
+            opt["label"],
+        )
+        and not re.search(
+            r"(?i)pay|send|buy|publish|confirm|invite|auth|share|register|charge|grant|install|approve|subscribe|delete|remove|run|execute|start|import|export|submit|upload|download|deploy|revoke|cancel|通知|发送|发布|付款|支付|授权|删除|邀请|启用",
+            opt["label"],
+        )
+        and re.fullmatch("R[1-9][0-9]*", opt["slot"])
+        and type(opt["inputs"]) is list
+        and digest({k: v for k, v in opt.items() if k not in ("shape", "slot")})
+        == opt["shape"]
+    ):
+        return False
+    primary = []
+    fields = set()
+    keys = {"field", "type", "required"}
+    for item in opt["inputs"]:
+        name, typ = item["field"], item["type"]
+        if (
+            type(item["required"]) is not bool
+            or not re.fullmatch("[a-zA-Z][a-zA-Z0-9_-]{0,48}", name)
+            or name.casefold() in fields
+        ):
+            return False
+        fields.add(name.casefold())
+        field = COMPOSER_NAMES.fullmatch(name)
+        if typ == "marker":
+            if (
+                set(item) != keys
+                or not field
+                or field["base"].lower()
+                not in (
+                    "name",
+                    "title",
+                    "label",
+                    "summary",
+                    "subject",
+                    "caption",
+                    "heading",
+                )
+            ):
+                return False
+            primary.append(name)
+        elif typ == "retained":
+            if (
+                set(item) != keys | {"format", "value"}
+                or item["format"] not in ("number", "colour", "tab")
+                or item["format"] != composer_default(name, item["value"])
+                or (item["format"] == "tab" and item["required"])
+            ):
+                return False
+        elif typ == "blank":
+            if (
+                set(item) != keys
+                or item["required"]
+                or not (field or COMPOSER_DATES.fullmatch(name))
+            ):
+                return False
+        else:
+            return False
+    return primary == [opt["field"]]
+
+
+# END COMPOSER CONTRACT
+
+
 def review_structured_choice(step,opt):
     # Never trust a submitted shape/digest alone. Resolve semantic field roles and
     # option ordinals from the reviewed public form, without reusing runner code.
@@ -5066,7 +5227,15 @@ def review_structured_fields(policy,step):
     for opt in step["choices"]:
         if opt.get("source")=="structured_form":
             check(enabled,"未授权多字段提交")
-            review_structured_choice(step,opt)
+            if "composer" in opt:
+                check(type(policy.get("composer_version")) is int and policy["composer_version"]==1
+                      and composer_valid(opt) and step["actor"]==step["before"]["actor"]==opt["actor"]
+                      and opt["actor"] in policy["actors"] and step["before"]["path"]==opt["entry"]
+                      and not step["before"].get("identity_prompt"),"新建表单与默认值记录不一致")
+            else:
+                review_structured_choice(step,opt)
+        if "composer" in opt:
+            check(opt.get("source")=="structured_form","默认值未绑定新建表单")
         if enabled and opt["kind"]=="create":
             check(opt.get("source") in {"blank_form","prepared_form","new_draft","structured_form"},
                   "静态页面线索不能作为写入依据")
@@ -5103,7 +5272,8 @@ def review_structured_fields(policy,step):
             picks.append(dict(field=n,option=k,via="model" if n in chosen else "default"))
             values.append(numbered(item["values"],k))
         else:
-            value={"marker":marker,"detail":"d-"+marker[3:],"number":item.get("value"),"blank":""}[typ]
+            value={"marker":marker,"detail":"d-"+marker[3:],"number":item.get("value"),
+                   "retained":item.get("value"),"blank":""}[typ]
             values.append(digest([item["field"],value]))
     check(digest(step.get("structured_fields"))==digest(dict(actor=step["actor"],shape=a["shape"],
           marker=digest(marker),values=values,picks=picks)),"实际提交字段和模型选择不一致")

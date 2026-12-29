@@ -1551,7 +1551,7 @@ function explorationPanel(s) {
     }))) : "")+
     (r.structured_fields?details("实际提交字段",r.action.inputs.map((i,n)=>{
       const pick=r.structured_fields.picks.find(p=>p.field===n+1);
-      return {字段:i.field,类型:({marker:"唯一标记",detail:"合成内容",blank:"留空",select:"下拉选择",number:"数字"})[i.type],
+      return {字段:i.field,类型:({marker:"唯一标记",detail:"合成内容",blank:"留空",select:"下拉选择",number:"数字",retained:"沿用原值"})[i.type],
         ...(pick?{选项:pick.option+" / "+i.count,选择依据:pick.via==="model"?"模型选择":"表单预设"}:{}),
         摘要:r.structured_fields.values[n]};
     })):"")+

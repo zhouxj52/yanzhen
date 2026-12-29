@@ -23,7 +23,7 @@ from ..verifyagent.planning import ModelClient
 from ..verifyagent.pointers import count_rows
 from ..verifyagent.schema import Probe, Run, Strict, digest, now
 from ..verifyagent.security import PolicyError, TargetPolicy
-from . import agenda, catalog_read, form_feedback, form_profile, planning_context, structured_forms, visible_sample
+from . import agenda, catalog_read, default_form, form_feedback, form_profile, planning_context, structured_forms, visible_sample
 from .entrances import Directory
 from .exploration import path_ok, safe
 from .formats import require
@@ -135,6 +135,7 @@ def mandate(discovery, target, *, detailed=False, pathways=False):
         **({"sample_version": 1, "location_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
         **({"structured_version": 1, "submission_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"agenda_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
+        **({"composer_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
         **({"visible_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
         **({"pathway_version": 1,"form_profile_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"turn_window_s": 900} if detailed and discovery.get("blueprints") else {}),
@@ -534,7 +535,10 @@ class Explorer:
         self.created_records, self.trail = {}, None
         require("visible_version" not in policy or (type(policy["visible_version"]) is int
                 and policy.get("pathway_version")==policy.get("sample_version")==1), "正文复查缺少授权")
-        for version in ("visible_version","form_profile_version","submission_version","location_version","sample_version","structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
+        require("composer_version" not in policy or (type(policy["composer_version"]) is int
+                and policy.get("structured_version")==policy.get("pathway_version")==policy.get("submission_version")==1),
+                "默认字段缺少授权")
+        for version in ("composer_version","visible_version","form_profile_version","submission_version","location_version","sample_version","structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
             if version not in policy:
                 current.pop(version, None)
         if "record_version" not in policy:
@@ -785,6 +789,8 @@ class Explorer:
                 forms.extend(await prepared_forms.discover(page,self.policy["reference_data"],self.actor,fields=self.policy.get("field_recheck")==1))
             if self.policy.get("structured_version")==1:
                 forms.extend(await structured_forms.discover(page,current_url,self.actor,self.tool.redact))
+                if self.policy.get("composer_version")==1 and not any(x.get("kind")=="create" for x in forms):
+                    forms.extend(await default_form.discover(page,current_url,self.actor,self.tool.redact))
             links=await blank_forms.linked_records(page,{k:v for k,v in self.markers.items() if not counts[k]})
             for key, values in links.items():
                 if values:
@@ -993,7 +999,11 @@ class Explorer:
                 require(self.policy.get("structured_version")==1 and kind=="create" and not act["extra"],
                         "未授权该结构化表单")
                 choices=[structured_forms.Selection.model_validate(x) for x in r["move"]["selections"]]
-                permit, fields = await structured_forms.fill(page,act,self.actor,marker,tool.redact,choices)
+                if "composer" in act:
+                    require(self.policy.get("composer_version")==1 and act["composer"]==1, "未授权保留默认字段")
+                    permit, fields = await default_form.bind(page,act,self.actor,marker,tool.redact,choices)
+                else:
+                    permit, fields = await structured_forms.fill(page,act,self.actor,marker,tool.redact,choices)
             elif prepared:
                 from . import prepared_forms
                 require(kind == "create" and not act["extra"], "准备操作范围变化")
@@ -1455,6 +1465,8 @@ class Explorer:
                     prompt["evidence"]["seen_pages"]=agenda.seen_pages(j["steps"])
                 if form_active:
                     prompt["instruction"] += structured_forms.GUIDE
+                    if self.policy.get("composer_version")==1:
+                        prompt["instruction"] += default_form.COMPOSER_GUIDE
                     if self.feedback:
                         prompt["instruction"] = prompt["instruction"].replace("evidence.writes 只代表写入已受理。", "evidence.writes 只表示操作取得响应。")
                         prompt["instruction"] += form_feedback.GUIDE
