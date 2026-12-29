@@ -1040,6 +1040,9 @@ class Job:
 
                 # The execution policy binds goals and operations regardless of provider.
                 plan["pilot"] = mandate(self.scope.report, self.target, detailed=True)
+                from .surfaces import surface_policy
+                if policy := surface_policy(plan):
+                    plan["surface"] = policy
         self.state.update(plan=plan, digest=digest(plan))
         self.state["design_review"] = []
         for call in self.state.get("model", {}).get("calls", []):
@@ -1282,8 +1285,6 @@ class Job:
                         await peer.finish(self, lambda: save(self.state))
                 except Exception as exc:
                     self.gap("peer-readback", type(exc).__name__, kind="execution")
-                finally:
-                    self.peer_session = None
             if (self.auto and not asyncio.current_task().cancelling()
                 and self.state.get("plan",{}).get("automation",{}).get("publication",{}).get("contract")):
                 from . import syndication
@@ -1340,6 +1341,15 @@ class Job:
                     await role_collection.run(self, lambda:save(self.state))
                 except Exception as exc:
                     self.gap("role-collection",type(exc).__name__,kind="execution")
+            try:
+                if (self.auto and self.state.get("plan", {}).get("surface")
+                        and not asyncio.current_task().cancelling()):
+                    from . import surfaces
+                    await surfaces.run(self, lambda: save(self.state))
+            except Exception as exc:
+                self.gap("surface", type(exc).__name__, kind="execution")
+            finally:
+                self.peer_session = None
             # Keep exploratory writes out of frozen checks and their original readbacks.
             if (
                 self.auto

@@ -7,11 +7,41 @@ identity or write privileges. Never include body values or client credentials.
 from ..verifyagent.schema import digest
 
 
+def surface_facts(report):
+    facts = []
+    if not report or report.get("digest") != digest(
+        {k: v for k, v in report.items() if k != "digest"}
+    ):
+        return facts
+    for row in report.get("trials", []):
+        for turn in row["rounds"]:
+            if turn.get("state") == "recorded":
+                facts.append(
+                    {
+                        "kind": "screen_readback",
+                        "case": row["case"],
+                        "field": row["field"],
+                        "records": row["size"],
+                        "path": turn["selected"]["path"],
+                        "result": row["state"],
+                        "observations": [
+                            {
+                                "actor": x["actor"],
+                                "state": x["state"],
+                                "counts": [p.get("hits") for p in x["pages"]],
+                            }
+                            for x in turn["reads"]
+                        ],
+                    }
+                )
+    return facts
+
+
 def scoped(state):
     plan = state["plan"]
     auth = plan.get("automation", {})
     parent = digest(plan)
-    facts = []
+    facts = surface_facts(state.get("surface_report"))
     checks = (auth.get("visibility") or {}).get("cases", [])
     for case, trial in zip(checks, state.get("visibility_results", []), strict=False):
         from .visibility import summarize

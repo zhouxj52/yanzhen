@@ -806,6 +806,30 @@ function recoveryPanel(s) {
       '<p class="muted">只比较本次返回的列表。两个普通账号的差异不能单独证明权限规则。</p>'+
       details("身份准备与模型记录",{plan:peer,registration:report?.onboarding})+'</div>');
   }
+  const surface=s.surface_report;
+  if(surface){
+    const labels={observed:"两次看到新记录",compared:"已比较角色页面",restricted_observation:"记录可见，部分请求受限",
+      not_observed:"未确认显示",owner_only:"只确认了创建者",no_entry:"未见可用导航",unavailable:"页面核对中断",
+      model_unavailable:"模型选择未完成",missing_parent:"原始读写证据不足",unstable:"两次读取不一致",
+      counterexample_hit:"页面出现未提交的对照值",denied:"拒绝访问",not_offered:"此身份未见该入口",
+      visible:"正文可见",partial:"部分可见",unconfirmed:"页面状态未确认"};
+    const blocks=(surface.trials||[]).map(t=>{
+      const resource=s.plan?.surface?.resources?.find(r=>r.case===t.case);
+      const turns=(t.rounds||[]).map(r=>{
+        const rows=(r.reads||[]).map(x=>{
+          const samples=x.pages.map(v=>v.error||("HTTP "+v.status+" · 匹配 "+v.hits.join(" / ")+
+            " · 对照 "+v.controls.join(" / ")+(Object.keys(v.blocked||{}).length?" · 有请求受限":"")));
+          return '<p>'+esc([x.actor,labels[x.state]||x.state,...samples].join("　"))+'</p>';
+        }).join("");
+        return '<p><b>'+esc("#"+r.call+"　"+(r.selected?.path||"停止或未执行"))+'</b></p>'+
+          '<p>'+esc(r.decision?.purpose||r.error||"正在规划")+'</p>'+rows;
+      }).join("");
+      return '<details><summary>'+esc([t.case,resource?.path,labels[t.state]||"正在核对"].filter(Boolean).join(" · "))+
+        '</summary><p>'+esc(resource?.goal || "")+'</p>'+turns+details("页面、选择与记录来源",t)+'</details>';
+    }).join("");
+    html+=card("跨端核对",'<div class="basis">'+blocks+
+      '<p class="muted">核对已写入的测试记录。每个页面用两个新会话读取。页面未显示记录，无法单独证明权限规则。</p></div>');
+  }
   const rolePlan=s.automation?.role_collection;
   if(rolePlan){
     const res=s.role_collection_result, sample=rolePlan.selection, actors={
@@ -1489,7 +1513,7 @@ function evidence(s, checks) {
           ? item(
               "model",
               "模型调用记录",
-              ((s.model.actual_model_requests || 0)+(s.environment_model?.actual_model_requests||0)+(s.adaptive?.usage?.actual_model_requests||0)+(s.pilot?.usage?.actual_model_requests||0)+(s.scenario_execution?.usage?.actual_model_requests||0)+(s.live_decisions||[]).reduce((n,r)=>n+(r.usage?.actual_model_requests||0),0)) + " 次请求",
+              ((s.model.actual_model_requests || 0)+(s.environment_model?.actual_model_requests||0)+(s.adaptive?.usage?.actual_model_requests||0)+(s.pilot?.usage?.actual_model_requests||0)+(s.surface_report?.usage?.actual_model_requests||0)+(s.scenario_execution?.usage?.actual_model_requests||0)+(s.live_decisions||[]).reduce((n,r)=>n+(r.usage?.actual_model_requests||0),0)) + " 次请求",
             )
           : "") +
         item("workflow", "openJiuwen 工作流", s.workflow_id) +
@@ -1657,9 +1681,9 @@ function modelActivity(s) {
     assemble_environment:"规划部署", autonomous_business:"选择业务操作", continue_business:"设计后续样本",
     transfer_plan:"规划跨角色操作", visibility_plan:"规划可见性对照", documented_readback:"选择接口对照",
     next_observation:"分析页面", interaction:"规划交互", broadcast_journey:"规划视频验证",
-    linked_view_plan:"设计列表与详情核对", role_collection_plan:"规划跨角色列表核对", peer_comparison:"设计同级账号对照"};
+    linked_view_plan:"设计列表与详情核对", role_collection_plan:"规划跨角色列表核对", peer_comparison:"设计同级账号对照", surface_readback:"选择跨端核对入口"};
   const old = s.model_interruption, live = s.model_activity || [];
-  const batches = [s.model, s.environment_model, s.adaptive?.usage, s.pilot?.usage,
+  const batches = [s.model, s.environment_model, s.adaptive?.usage, s.pilot?.usage, s.surface_report?.usage,
     s.scenario_execution?.usage, ...(s.live_decisions || []).map(d=>d.usage)];
   const unknown = new Map(), deferred = new Map(), rejected = new Map(), invalid = new Map();
   for (const usage of batches) for (const c of usage?.calls || []) {

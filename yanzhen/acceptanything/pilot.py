@@ -1215,6 +1215,12 @@ class Explorer:
                 if self.policy.get("observation_version")==1:
                     from .observations import records
                     prompt["evidence"]["scoped"]=j.get("scoped",[])
+                    if any(fact.get("kind")=="screen_readback" for fact in j.get("scoped",[])):
+                        prompt["instruction"]+=(
+                            "scoped 中的 screen_readback 描述本次写入后独立浏览器会话反复核对的结果。"
+                            "counts 为页面正文中匹配合成记录的次数。not_offered 表示该身份没看到入口，not_observed 仅表示未显示。"
+                            "restricted_observation 表示有请求受限。不要重复已经有记录的步骤，优先补缺失的业务状态。"
+                        )
                     prompt["evidence"]["record_history"]=records(j["steps"])
                     channels = {fact.get("channel") for fact in j.get("handoff", [])}
                     if "role_collection" in channels:
