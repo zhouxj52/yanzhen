@@ -201,7 +201,8 @@ def dependency_files(root, kind):
     return package, files
 
 
-def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenance=None, python_runtime=False):
+def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenance=None,
+         python_runtime=False, python_build=False):
     git_archive = None
     if kind == "js":
         from . import npm_git
@@ -216,7 +217,7 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
     elif kind == "py":
         from . import python_package, python_wheels
 
-        package = python_package.resolve(root, runtime=python_runtime)
+        package = python_package.resolve(root, runtime=python_runtime, build=python_build)
         key, files = package.key, {"requirements.txt": package.manifest}
         receipt = package.receipt()
         if snapshot:
@@ -552,12 +553,12 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
 
                 # Only a Python failure on a declared exact release may reach
                 # isolated source recovery. Lock ownership stays with the resolver.
-                recovered = kind == "py" and python_wheels.recover(
+                recovered = kind == "py" and not python_build and python_wheels.recover(
                     root=root, reason=reason, files=files, recipe=recipe,
                     command=command, record=record, profile=package.profile,
                 )
                 if not recovered:
-                    archive = locked_source(root, reason) if kind == "py" else None
+                    archive = locked_source(root, reason) if kind == "py" and not python_build else None
                     if not archive:
                         raise ValueError("依赖构建未完成 " + reason)
                     (Path(tmp) / "Dockerfile").write_text(offline_build(recipe, archive))
@@ -1256,6 +1257,8 @@ class Sandbox:
                 self, path, lambda: image(path, "py"),
                 lambda: deps(path, "py", self.info["dependencies"], snapshot=self.root,
                              provenance=self.project.get("provenance"), python_runtime=True),
+                build=lambda: deps(path, "py", self.info["dependencies"], snapshot=self.root,
+                                   provenance=self.project.get("provenance"), python_build=True),
             )
 
         scripts = {}

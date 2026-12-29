@@ -262,9 +262,12 @@ class Package:
     version: str
     runtime: bool
     dynamic: bool
+    build: bool = False
 
     @property
     def profile(self):
+        if self.build:
+            return "build"
         return "runtime" if self.runtime else "full"
 
     @property
@@ -293,7 +296,7 @@ class Package:
         }
 
 
-def resolve(root, *, runtime=False):
+def resolve(root, *, runtime=False, build=False):
     """Keep runtime and testing independent; never discard a required runtime pin."""
     from .restoration import poetry
 
@@ -323,6 +326,26 @@ def resolve(root, *, runtime=False):
             lock.sources[file] = hashlib.sha256((root / file).read_bytes()).hexdigest()
         else:
             require(not (root / file).is_symlink(), "项目声明不能通过链接读取")
+    if build:
+        require(not runtime, "构建环境和运行环境不能混用")
+        backend = spec.get("build-system", {})
+        requires_build = list(_declared(backend.get("requires", [])))
+        require(
+            requires_build
+            and isinstance(backend.get("build-backend"), str)
+            and backend["build-backend"]
+            and not backend.get("backend-path"),
+            "缺少可独立还原的 Python 构建系统",
+        )
+        return Package(
+            ("\n".join(dict.fromkeys(requires_build)) + "\n").encode(),
+            lock.sources,
+            requires,
+            version,
+            False,
+            bool(project.get("dynamic")),
+            True,
+        )
     locked = poetry(root)
     if locked:
         lines = list(_declared(locked))
@@ -577,8 +600,19 @@ def missing_junit(tail, code):
     )
 
 
-def prepare(sandbox, path, full, runtime):
-    """Never relabel the runtime-only image as a successful test environment."""
+PREPARATION_ERRORS = (
+    ValueError,
+    OSError,
+    subprocess.TimeoutExpired,
+    RecursionError,
+    TypeError,
+    AttributeError,
+    KeyError,
+)
+
+
+def prepare(sandbox, path, full, runtime, *, build=None):
+    """Only a full image can be used for tests. The wheel can survive a service failure."""
     runners = sandbox.project["runners"]
     package_root = sandbox.root / "pyproject.toml"
     bind = path == sandbox.root or not package_root.is_file()
@@ -588,17 +622,26 @@ def prepare(sandbox, path, full, runtime):
                 runners[name] = None
     try:
         image = full()
-    except (
-        ValueError,
-        OSError,
-        subprocess.TimeoutExpired,
-        RecursionError,
-        TypeError,
-        AttributeError,
-    ) as exc:
+    except PREPARATION_ERRORS as exc:
         detail = str(exc) if type(exc) is ValueError else type(exc).__name__
-        sandbox.issues.append("完整 Python 依赖未就绪，仅尝试运行环境 " + detail[:100])
-        image = runtime()
+        sandbox.issues.append("完整 Python 依赖未就绪，尝试运行环境 " + detail[:100])
+        try:
+            image = runtime()
+        except PREPARATION_ERRORS:
+            if (
+                build
+                and path == sandbox.root
+                and "wheel" in runners
+                and package_root.is_file()
+            ):
+                # The HTTP server must still see the *runtime* failure. A build
+                # image is visible exclusively to the isolated wheel task.
+                try:
+                    runners["wheel"] = build()
+                except PREPARATION_ERRORS as err:
+                    detail = str(err) if type(err) is ValueError else type(err).__name__
+                    sandbox.issues.append("Python 构建依赖未就绪 " + detail[:100])
+            raise
         if bind and "wheel" in runners:
             runners["wheel"] = image
         return image

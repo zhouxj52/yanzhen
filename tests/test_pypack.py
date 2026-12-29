@@ -434,3 +434,52 @@ def test_non_flask_commands_and_pytest_fixture_names_do_not_imply_host(tmp_path)
     write(tmp_path, "site.py", "from click import group\n@group()\ndef main(): pass\n")
     write(tmp_path, "tests/__init__.py", "from flask import Flask\napp=Flask(__name__)")
     assert flask_entry(tmp_path) is None
+
+
+def test_build_only_does_not_relabel_missing_application_or_tests(sample):
+    write(sample, "base/packages.txt", "-r missing.txt")
+    package_only = package.resolve(sample, build=True)
+    assert package_only.profile == "build"
+    assert set(package_only.manifest.splitlines()) == {
+        b"hatchling==1.23",
+        b"hatch-requirements-txt==1.1",
+    }
+    with pytest.raises(ValueError):
+        package.resolve(sample, build=True, runtime=True)
+    with pytest.raises(ValueError):
+        package.resolve(sample, runtime=True)
+    sb = SimpleNamespace(
+        root=sample, project={"runners": {"pytest": "old", "wheel": "old"}}, issues=[]
+    )
+
+    def runtime():
+        raise ValueError("missing runtime")
+
+    with pytest.raises(ValueError, match="missing runtime"):
+        package.prepare(sb, sample, runtime, runtime, build=lambda: "build-only")
+    assert sb.project["runners"] == {"pytest": None, "wheel": "build-only"}
+    assert sb.issues
+    with pytest.raises(ValueError, match="missing runtime"):
+        package.prepare(sb, sample, runtime, runtime, build=runtime)
+    assert sb.project["runners"] == {"pytest": None, "wheel": None}
+    sb.project["runners"].pop("wheel")
+    with pytest.raises(ValueError, match="missing runtime"):
+        package.prepare(
+            sb, sample, runtime, runtime, build=lambda: pytest.fail("unexpected build")
+        )
+    assert sb.project["runners"] == {"pytest": None}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        'requires=["build @ file:///other"]\nbuild-backend="setuptools.build_meta"',
+        'requires=["build"]\nbackend-path=["."]\nbuild-backend="custom"',
+        'requires=[]\nbuild-backend="custom"',
+        'requires=["setuptools"]',
+    ],
+)
+def test_no_unproven_build_environment(tmp_path, bad):
+    write(tmp_path, "pyproject.toml", "[build-system]\n" + bad)
+    with pytest.raises(ValueError):
+        package.resolve(tmp_path, build=True)
