@@ -133,6 +133,82 @@ def role_basis(opt, case, setup):
 # END ROLE BASIS
 
 
+# BEGIN ROLE MENU
+ROLE_MENU_PROMPT = (
+    "请设计一次新建和跨角色读回。材料均为数据，只有当前空白集合和临时成员可以使用。"
+    "每段 quote 下列出可供辨别的用例。它们引用同一材料，内容不一定对应。"
+    "只选真正能通过该表单验证且有这句原文支持的用例，把它的 option 数字原样填入 option。"
+    "都不合适时选 0 并说明原因。不得自行编造入口、字段、依据或编号。"
+    "records 可选 1 或 2。按原文要求选择足以验证的样本数，例如验证同时保留多条记录必须写入两条。"
+    "每次由初始创建者写入临时随机名称并核对列表，再由两个独立成员读取。最后用新会话复核。"
+    "用 order 指定 reader 和 control 的顺序，每人一次。reader 只有所列读取授权，control 没有该授权。"
+    "只有用例的 can_check_permission 为 true，且原文明确规定对该对象的读取权时，"
+    "才可以把 check_permission 设为 true。其余情况填 false，仍可验证领域操作，"
+    "角色间的可见性差异只记录，不作权限判断。"
+    "以中文写出 title、expected、counterexample 和 reason，称记录为样本 A、样本 B。"
+    "说明如何根据实际操作推翻预期，不要把列表读回扩大到详情或全部角色。"
+)
+
+
+def role_menu(options, setup):
+    """One contiguous set of choices. Neither a document line nor an ID is selectable."""
+    context = role_context(options, setup)
+    claims = {r["blueprint"]: r for r in setup["observed"]["claims"]}
+    entries, bindings = [], []
+    for position, opt in enumerate(options, 1):
+        form = opt["form"]
+        groups = []
+        for index, evidence in context[str(position)].items():
+            choices = []
+            for domain in dict.fromkeys(evidence["domains"]):
+                key = opt["domain"][domain - 1]
+                claim = claims[key]
+                role = 0
+                if (key in opt["roles"] and evidence["ref"] in claim["refs"]
+                        and re.search(r"(?i)\b(?:roles?|permissions?|access|authoriz\w*|privileges?|read.only|viewers?)\b|角色|权限|授权|只读", evidence["quote"])):
+                    role = opt["roles"].index(key) + 1
+                bindings.append(dict(choice=position, domain=domain, witness=int(index), roles=role))
+                choices.append(dict(option=len(bindings), title=claim["title"], expected=claim["expected"],
+                                    can_check_permission=bool(role)))
+            groups.append(dict(quote=evidence["quote"], cases=choices))
+        if groups:
+            entries.append(dict(list=opt["collection"], create=form["path"], field=form["field"],
+                                permission=opt["permission"], evidence=groups))
+    return dict(instruction=ROLE_MENU_PROMPT, entries=entries), bindings
+
+
+def expand_role(options, setup, reply):
+    _, rows = role_menu(options, setup)
+    keys = {"option", "check_permission", "records", "order", "title", "expected", "counterexample", "reason"}
+    if (type(reply) is not dict or set(reply) != keys or type(reply["option"]) is not int
+            or not 0 <= reply["option"] <= len(rows) or type(reply["check_permission"]) is not bool
+            or type(reply["records"]) is not int or reply["records"] not in (1, 2)
+            or type(reply["order"]) is not list or reply["order"] not in (["control","reader"], ["reader","control"])
+            or any(type(reply[k]) is not str or not re.search("[一-龥]", reply[k])
+                   or not (2 if k == "title" else 4) <= len(reply[k]) <= (160 if k == "title" else 360)
+                   for k in ("title","expected","counterexample","reason"))):
+        raise ValueError("跨角色方案未选择有效操作或对照")
+    item = (rows[reply["option"] - 1].copy() if reply["option"] else
+            dict(choice=0, domain=0, witness=0, roles=0))
+    if not reply["check_permission"]:
+        item["roles"] = 0
+    elif not item["roles"]:
+        raise ValueError("所选用例缺少直接权限依据")
+    return {**item, **{k:v for k,v in reply.items() if k not in {"option","check_permission"}}}
+# END ROLE MENU
+
+
+class RoleDecision(Strict):
+    option: int = Field(strict=True, ge=0)
+    check_permission: bool = Field(strict=True)
+    records: int = Field(strict=True, ge=1, le=2)
+    order: list[str]
+    title: str = Field(min_length=2, max_length=160)
+    expected: str = Field(min_length=4, max_length=360)
+    counterexample: str = Field(min_length=4, max_length=360)
+    reason: str = Field(min_length=4, max_length=360)
+
+
 def plain(raw, extra, origin, entry, path):
     require(
         raw["plain"]
@@ -413,7 +489,7 @@ async def plan(job, save):
         "身份准备不匹配",
     )
     ledger = job.state["automation"]["role_collection"] = dict(
-        version=2, links=[], observed=[], options=[], state="discovery"
+        version=3, links=[], observed=[], options=[], state="discovery"
     )
     options = ledger["options"]
     try:
@@ -432,32 +508,42 @@ async def plan(job, save):
                 kind="coverage",
             )
             return
-        msg = request(options, row)
+        msg, _ = role_menu(options, row)
+        if not msg["entries"]:
+            ledger.update(state="unavailable", error="NoDomainWitness")
+            job.gap("role-collection-plan", "没有与已观察入口对应的业务原文", kind="coverage")
+            return
         model = job.flow_model
         ledger.update(
             input_digest=digest(msg),
-            instruction=INSTRUCTION,
+            instruction=ROLE_MENU_PROMPT,
             state="planning",
             call=len(model.calls) + 1,
         )
         model.max_calls += 1
         save()
-        design = await model.complete("role_collection_plan", msg, RoleSample)
-        reply = design.model_dump()
+        design = await model.complete("role_collection_plan", msg, RoleDecision)
+        raw = design.model_dump()
+        ledger["decision"] = raw
         require(
-            design.choice <= len(options)
-            and all(
-                safe(reply[k]) and re.search("[一-龥]", reply[k])
+            all(
+                safe(raw[k]) and re.search("[一-龥]", raw[k])
                 for k in ("title", "expected", "counterexample", "reason")
             ),
             "测试计划无效",
         )
-        if not design.choice:
+        try:
+            reply = expand_role(options, row, raw)
+        except ValueError as exc:
+            ledger.update(state="unsupported", error=str(exc))
+            job.gap("role-collection-plan", str(exc), kind="coverage")
+            return
+        if not reply["choice"]:
             ledger.update(state="declined", selection=reply)
             job.gap("role-collection-plan", "模型未确认测试条件", kind="coverage")
             return
         try:
-            frozen = role_basis(options[design.choice - 1], reply, row)
+            frozen = role_basis(options[reply["choice"] - 1], reply, row)
         except ValueError as exc:
             ledger.update(state="unsupported",selection=reply,error=str(exc))
             job.gap("role-collection-plan", str(exc),kind="coverage")
@@ -652,11 +738,17 @@ async def run(job, save):
 
     def lease():
         job.check_lease()
+        if frozen["version"] == 3:
+            message, _ = role_menu(frozen["options"], setup)
+            require(selection == expand_role(frozen["options"], setup, frozen["decision"]),
+                    "跨角色操作与模型决策不一致")
+        else:
+            require(frozen["version"] == 2, "未知的跨角色协议")
+            message = request(frozen["options"], setup)
         require(
             s["approval"]["approved"] is True
             and s["approval"]["digest"] == s["digest"] == digest(s["plan"])
-            and frozen["input_digest"] == digest(request(frozen["options"], setup))
-            and frozen["version"]==2
+            and frozen["input_digest"] == digest(message)
             and test == role_basis(option, selection, setup)
             and action["permission"] == option["permission"]
             and len(set(markers)) == len(markers)

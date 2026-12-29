@@ -910,7 +910,7 @@ function recoveryPanel(s) {
   }
   const rolePlan=s.automation?.role_collection;
   if(rolePlan){
-    const res=s.role_collection_result, sample=rolePlan.selection, actors={
+    const res=s.role_collection_result, sample=rolePlan.selection||rolePlan.decision, actors={
       seed_admin:"创建者",reader:"读取成员",control:"对照成员"
     }, outcome={consistent:"样本一致",needs_review:"出现意外可见记录，待复核",
       inconclusive:"证据不足",blocked:"执行受阻",running:"执行中",unavailable:"条件不足",
@@ -929,6 +929,8 @@ function recoveryPanel(s) {
       esc(s.interruption || ["interrupted","cancelled"].includes(s.status) ? "已中断，仅保留过程" :
         res?.state==="consistent" && !s.role_sample_complete ? "已记录，待归档复核" :
         outcome[res?.state||rolePlan.state]||"尚未执行")+'</p>'+
+      (rolePlan.error==="NoDomainWitness"?'<p>未找到对应业务原文，未写入样本。</p>':'')+
+      (rolePlan.state==="unsupported"?'<p>'+esc(rolePlan.error)+'</p>':'')+
       (scope?'<p>'+esc(scope.path+' · '+scope.records+' 条样本 · '+scope.permission)+'</p>':'')+
       (scope?.source?'<p>领域依据　'+esc(scope.source.quote)+'</p>':'')+
       (scope?.role_basis==="observation_only"?'<p class="muted">缺少该对象的权限要求。角色差异只作记录。</p>':'')+

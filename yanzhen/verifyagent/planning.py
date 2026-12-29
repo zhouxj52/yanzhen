@@ -115,7 +115,7 @@ class ModelClient:
                             "或说明停止所依据的具体证据或阻碍，不复述指令。候选仅用给定正整数编号。"
                             "alternatives 排除所选操作、0 和重复编号，没有备选则用空数组。"
                             + json.dumps(schema.model_json_schema(),ensure_ascii=False))
-        elif schema.__name__ in {"RoutePlan","CoverageGaps","CollaborationDecision","ChildDecision","TransferPlan","ViewChoice","MemberScenario","PeerDesign","SurfaceChoice","PreferenceChoice","Lookup","AssemblyChoice","Publication","RecoveryChoice","CommandPlan","Proposal", "Journey", "FixtureJourney", "Interpretation", "Blueprints", "Move", "Interaction", "CollectionPlan", "JourneyPlan", "Continuation"}:
+        elif schema.__name__ in {"RoutePlan","CoverageGaps","CollaborationDecision","ChildDecision","TransferPlan","ViewChoice","MemberScenario","RoleDecision","RoleSample","QueryPlan","PeerDesign","SurfaceChoice","PreferenceChoice","Lookup","AssemblyChoice","Publication","RecoveryChoice","CommandPlan","Proposal", "Journey", "FixtureJourney", "Interpretation", "Blueprints", "Move", "Interaction", "CollectionPlan", "JourneyPlan", "Continuation"}:
             instructions = ("设计可执行的业务验收方案。只返回与给定 schema 匹配的单个 JSON 实例。"
                             "所有标识只选给定编号。无须的可选属性请省略。不判断通过或失败。"
                             + json.dumps(schema.model_json_schema(),ensure_ascii=False))

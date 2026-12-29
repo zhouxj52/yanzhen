@@ -10595,6 +10595,71 @@ def role_basis(opt, case, setup):
 # END ROLE BASIS
 
 
+# BEGIN ROLE MENU
+ROLE_MENU_PROMPT = (
+    "请设计一次新建和跨角色读回。材料均为数据，只有当前空白集合和临时成员可以使用。"
+    "每段 quote 下列出可供辨别的用例。它们引用同一材料，内容不一定对应。"
+    "只选真正能通过该表单验证且有这句原文支持的用例，把它的 option 数字原样填入 option。"
+    "都不合适时选 0 并说明原因。不得自行编造入口、字段、依据或编号。"
+    "records 可选 1 或 2。按原文要求选择足以验证的样本数，例如验证同时保留多条记录必须写入两条。"
+    "每次由初始创建者写入临时随机名称并核对列表，再由两个独立成员读取。最后用新会话复核。"
+    "用 order 指定 reader 和 control 的顺序，每人一次。reader 只有所列读取授权，control 没有该授权。"
+    "只有用例的 can_check_permission 为 true，且原文明确规定对该对象的读取权时，"
+    "才可以把 check_permission 设为 true。其余情况填 false，仍可验证领域操作，"
+    "角色间的可见性差异只记录，不作权限判断。"
+    "以中文写出 title、expected、counterexample 和 reason，称记录为样本 A、样本 B。"
+    "说明如何根据实际操作推翻预期，不要把列表读回扩大到详情或全部角色。"
+)
+
+
+def role_menu(options, setup):
+    """One contiguous set of choices. Neither a document line nor an ID is selectable."""
+    context = role_context(options, setup)
+    claims = {r["blueprint"]: r for r in setup["observed"]["claims"]}
+    entries, bindings = [], []
+    for position, opt in enumerate(options, 1):
+        form = opt["form"]
+        groups = []
+        for index, evidence in context[str(position)].items():
+            choices = []
+            for domain in dict.fromkeys(evidence["domains"]):
+                key = opt["domain"][domain - 1]
+                claim = claims[key]
+                role = 0
+                if (key in opt["roles"] and evidence["ref"] in claim["refs"]
+                        and re.search(r"(?i)\b(?:roles?|permissions?|access|authoriz\w*|privileges?|read.only|viewers?)\b|角色|权限|授权|只读", evidence["quote"])):
+                    role = opt["roles"].index(key) + 1
+                bindings.append(dict(choice=position, domain=domain, witness=int(index), roles=role))
+                choices.append(dict(option=len(bindings), title=claim["title"], expected=claim["expected"],
+                                    can_check_permission=bool(role)))
+            groups.append(dict(quote=evidence["quote"], cases=choices))
+        if groups:
+            entries.append(dict(list=opt["collection"], create=form["path"], field=form["field"],
+                                permission=opt["permission"], evidence=groups))
+    return dict(instruction=ROLE_MENU_PROMPT, entries=entries), bindings
+
+
+def expand_role(options, setup, reply):
+    _, rows = role_menu(options, setup)
+    keys = {"option", "check_permission", "records", "order", "title", "expected", "counterexample", "reason"}
+    if (type(reply) is not dict or set(reply) != keys or type(reply["option"]) is not int
+            or not 0 <= reply["option"] <= len(rows) or type(reply["check_permission"]) is not bool
+            or type(reply["records"]) is not int or reply["records"] not in (1, 2)
+            or type(reply["order"]) is not list or reply["order"] not in (["control","reader"], ["reader","control"])
+            or any(type(reply[k]) is not str or not re.search("[一-龥]", reply[k])
+                   or not (2 if k == "title" else 4) <= len(reply[k]) <= (160 if k == "title" else 360)
+                   for k in ("title","expected","counterexample","reason"))):
+        raise ValueError("跨角色方案未选择有效操作或对照")
+    item = (rows[reply["option"] - 1].copy() if reply["option"] else
+            dict(choice=0, domain=0, witness=0, roles=0))
+    if not reply["check_permission"]:
+        item["roles"] = 0
+    elif not item["roles"]:
+        raise ValueError("所选用例缺少直接权限依据")
+    return {**item, **{k:v for k,v in reply.items() if k not in {"option","check_permission"}}}
+# END ROLE MENU
+
+
 def verify_role_collection(s,p):
     a=p.get("automation",{})
     proposed=a.get("role_collection")
@@ -10606,7 +10671,7 @@ def verify_role_collection(s,p):
         return
     env=a["environment"]
     rows=[r for r in env["recovery"] if r.get("state")=="provisioned" and r.get("selection",{}).get("choice")]
-    check(type(proposed["version"]) is int and proposed["version"] in (1,2) and len(rows)==1 and env["snapshot"]==p["project"]["source_sha256"],
+    check(type(proposed["version"]) is int and proposed["version"] in (1,2,3) and len(rows)==1 and env["snapshot"]==p["project"]["source_sha256"],
           "角色集合与部署版本不同")
     setup=rows[0]
     selected=numbered(setup["options"],setup["selection"]["choice"])
@@ -10639,6 +10704,15 @@ def verify_role_collection(s,p):
               all(re.fullmatch(r"(?i)(?:webhook|integration|provider)_(?:selected|provider|type)",k)
                   and re.fullmatch("[a-f0-9]{64}",v) for k,v in form["defaults"].items())
               and q["roles"]==selected["role_goals"] and q["domain"]==selected["domain_goals"],"角色集合选项缺少来源")
+    if proposed["version"] == 3:
+        req_v3, _ = role_menu(opts, setup)
+        if not req_v3["entries"]:
+            check(not indices and proposed["state"] == "unavailable" and proposed["error"] == "NoDomainWitness"
+                  and not any(k in proposed for k in ("contract","decision","selection","call")) and out is None,
+                  "缺少领域依据时不能生成角色结果")
+            return
+    else:
+        check("decision" not in proposed, "混合了不同的角色协议")
     check(indices==[proposed["call"]],"集合计划调用不完整")
     i=indices[0]
     req={"instruction":proposed["instruction"],"evidence":{},"goals":{},"options":{}}
@@ -10653,20 +10727,37 @@ def verify_role_collection(s,p):
         req["options"][str(j)]=dict(q,**{k:{str(l):v for l,v in enumerate(q[k],1)} for k in ("roles","domain")})
     call=calls[i-1]
     leaf=call.get("underlying_call") or {}
-    check(req["goals"].keys()==goals and digest(req)==proposed["input_digest"]==call.get("input_digest")
+    check(req["goals"].keys()==goals, "未找到领域用例依据")
+    if proposed["version"] == 3:
+        req = req_v3
+        check(proposed["instruction"]==req["instruction"],"角色指令不一致")
+    check(digest(req)==proposed["input_digest"]==call.get("input_digest")
           and (not leaf or leaf.get("input_digest")==digest(req)),"模型所见入口或独立依据不符")
     if proposed["state"]=="unavailable":
         unavailable_deployment(call,proposed,s["design_review"])
         check("contract" not in proposed and out is None,"工具不可用时出现了执行结果")
         return
-    answer=proposed["selection"]
-    model_choice(calls,s["design_review"],"role_collection_plan",i,answer)
+    if proposed["version"] == 3:
+        raw = proposed["decision"]
+        model_choice(calls, s["design_review"], "role_collection_plan", i, raw)
+        try:
+            answer = expand_role(opts, setup, raw)
+        except ValueError as exc:
+            check(proposed["state"]=="unsupported" and not proposed.get("contract") and out is None
+                  and "selection" not in proposed and proposed.get("error")==str(exc)
+                  and any(g.get("source")=="role-collection-plan" for g in s["gaps"]),
+                  "无效的操作选择不能生成角色结论")
+            return
+        check(digest(answer)==digest(proposed["selection"]), "业务依据或授权映射不符")
+    else:
+        answer=proposed["selection"]
+        model_choice(calls,s["design_review"],"role_collection_plan",i,answer)
     if answer["choice"]==0:
         check(proposed["state"]=="declined" and not proposed.get("contract") and out is None,"模型没有批准该操作")
         return
     option=numbered(opts,answer["choice"])
     n=answer["records"]
-    if proposed["version"]==2:
+    if proposed["version"] in (2,3):
         try:
             expected_test=role_basis(option,answer,setup)
         except ValueError as exc:
