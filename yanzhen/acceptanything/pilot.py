@@ -23,7 +23,7 @@ from ..verifyagent.planning import ModelClient
 from ..verifyagent.pointers import count_rows
 from ..verifyagent.schema import Probe, Run, Strict, digest, now
 from ..verifyagent.security import PolicyError, TargetPolicy
-from . import account_observation, agenda, catalog_read, default_form, form_feedback, form_profile, planning_context, row_readback, structured_forms, visible_sample
+from . import account_observation, agenda, catalog_read, default_form, form_feedback, form_profile, form_routes, planning_context, row_readback, structured_forms, visible_sample
 from .entrances import Directory
 from .exploration import path_ok, safe
 from .formats import require
@@ -139,7 +139,7 @@ def mandate(discovery, target, *, detailed=False, pathways=False):
         **({"peer_read_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints")
            and discovery.get("collections",{}).get("candidates") and "member" in target.identities and not target.namespace_header else {}),
         **({"visible_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
-        **({"pathway_version": 1,"form_profile_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
+        **({"pathway_version": 1,"form_profile_version": 1,"form_routes_version": 1} if detailed and pathways and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"turn_window_s": 900} if detailed and discovery.get("blueprints") else {}),
         **({"field_recheck": 1} if detailed and discovery.get("reference_data") else {}),
         **({"role_recheck": 1} if detailed and
@@ -551,7 +551,11 @@ class Explorer:
         require("peer_read_version" not in policy or (type(policy["peer_read_version"]) is int
                 and policy["peer_read_version"]==policy.get("observation_version")==policy.get("pathway_version")==1),
                 "双会话观察缺少授权")
-        for version in ("peer_read_version","row_fields_version","row_version","composer_version","visible_version","form_profile_version","submission_version","location_version","sample_version","structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
+        require("form_routes_version" not in policy or (type(policy["form_routes_version"]) is int
+                and policy.get("form_profile_version")==policy.get("pathway_version")==1),
+                "表单导航缺少授权")
+        self.form_routes = None
+        for version in ("form_routes_version","peer_read_version","row_fields_version","row_version","composer_version","visible_version","form_profile_version","submission_version","location_version","sample_version","structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
             if version not in policy:
                 current.pop(version, None)
         if "record_version" not in policy:
@@ -828,6 +832,9 @@ class Explorer:
         if self.policy.get("sample_version")==1:
             opts.extend(await catalog_read.menu(self,page,state))
             require(page.url==current_url, "读回候选已改变")
+        if getattr(self, "form_routes", None) is not None:
+            await form_routes.annotate(page, state, opts, self.form_routes)
+            require(page.url==current_url, "表单入口已变化")
         self.last_observed_url = current_url
         return state, self.options(opts)
 
@@ -1119,7 +1126,9 @@ class Explorer:
         self.save()
 
     def step_key(self, view, action):
-        return digest([view["actor"], view["path"], self.public([action])[0]])
+        public = self.public([action])[0]
+        public.pop("form_link", None)  # A hint may disappear. A stalled action stays locked.
+        return digest([view["actor"], view["path"], public])
 
     def turn_expired(self, batch):
         # Check only between turns. The provider and the browser retain their
@@ -1150,6 +1159,7 @@ class Explorer:
         scoped_stop = self.policy.get("stop_scope") == 1
         agenda_active = self.policy.get("agenda_version")==1
         form_active = self.policy.get("structured_version")==1
+        self.form_routes = form_routes.FormRoutes() if self.policy.get("form_routes_version")==1 else None
         parked = {}
         # Retain one route back to a form the model saw and left. A link must
         # still be offered by a fresh snapshot. We never synthesize a URL.
@@ -1214,6 +1224,7 @@ class Explorer:
                 if a["kind"] != "open"
                 or (self.actor, a["path"]) not in self.visited
                 or a["path"] in returns
+                or (self.form_routes is not None and a.get("form_link", {}).get("kind") == "back")
             ]
             # A search query is identified by its input, not the contents of
             # the list that was visible just before it. A new write resets it.
@@ -1515,6 +1526,9 @@ class Explorer:
                         prompt["instruction"] += form_feedback.GUIDE
                     if self.policy.get("form_profile_version")==1:
                         prompt["instruction"] += form_profile.PROFILE_GUIDE
+                    if self.form_routes is not None:
+                        prompt["instruction"] += form_routes.FORM_ROUTE_GUIDE
+                        feedback["form_routes"] = self.form_routes.index(public)
                 if self.policy.get("sample_version")==1:
                     prompt["instruction"] += catalog_read.GUIDE
                     if self.policy.get("visible_version") == 1:
@@ -1757,6 +1771,8 @@ class Explorer:
                     if leaf.get("outcome") == "unknown":
                         return "model_unknown"
             finally:
+                if self.form_routes is not None:
+                    self.form_routes.observe(row)
                 # Keep the attempted marker in the journal but do not offer an
                 # unconfirmed object as a future query or readback target.
                 action = row.get("action", {})
