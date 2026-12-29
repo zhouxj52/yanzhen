@@ -265,6 +265,24 @@ def _apt(packages):
     )
 
 
+def _libraries(lines):
+    # Never accept apt package names or commands supplied by a checkout.
+    # https://doc.courtbouillon.org/weasyprint/stable/first_steps.html#debian-11
+    names = {name for name, text in lines if Requirement(text).marker is None}
+    libs = {}
+    if {"psycopg2", "psycopg", "psycopg-c"} & names:
+        libs["libpq5"] = "libpq.so.5"
+    if "weasyprint" in names:
+        libs.update(
+            {
+                "libpango-1.0-0": "libpango-1.0.so.0",
+                "libpangoft2-1.0-0": "libpangoft2-1.0.so.0",
+                "libharfbuzz-subset0": "libharfbuzz-subset.so.0",
+            }
+        )
+    return libs
+
+
 def _prepare(folder, header, manifest, lines, proof):
     pins = [row["pin"] for row in proof["archives"]]
     built = {p.split("==")[0] for p in pins}
@@ -273,7 +291,8 @@ def _prepare(folder, header, manifest, lines, proof):
     (folder / "binary.txt").write_text("\n".join(binaries) + "\n")
     (folder / "pins.json").write_text(json.dumps(pins))
     (folder / "verify.py").write_text(VERIFY)
-    need_pg = bool({"psycopg2", "psycopg", "psycopg-c"} & {name for name, _ in lines})
+    libs = _libraries(lines)
+    need_pg = "libpq5" in libs
     doc = header
     if need_pg:
         doc += _apt("libpq5")
@@ -295,7 +314,11 @@ RUN --network=none python -I -m pip wheel --disable-pip-version-check --no-index
 COPY binary.txt /tmp/binary.txt
 RUN mkdir /downloads && (python -I -m pip download --only-binary=:all: --disable-pip-version-check --no-cache-dir --dest=/downloads -r /tmp/binary.txt || (rm -rf /downloads/* && python -I -m pip download --only-binary=:all: --disable-pip-version-check --no-cache-dir --no-deps --dest=/downloads -r /tmp/binary.txt))
 FROM runtime_base
-WORKDIR /deps
+"""
+    runtime_only = sorted(set(libs) - {"libpq5"})
+    if runtime_only:
+        doc += _apt(" ".join(runtime_only))
+    doc += """WORKDIR /deps
 COPY requirements.txt ./
 COPY verify.py pins.json /verified/
 COPY --from=binaries /downloads/ /downloads/
@@ -310,8 +333,9 @@ ENV PYTHONDONTWRITEBYTECODE=1
 USER 65534:65534
 RUN --network=none python -I -m pip check
 """
-    if need_pg:
-        doc += """RUN --network=none python -I -S -c 'import ctypes; ctypes.CDLL("libpq.so.5")'\n"""
+    if libs:
+        checks = "; ".join(f'ctypes.CDLL("{name}")' for name in libs.values())
+        doc += f"RUN --network=none python -I -S -c 'import ctypes; {checks}'\n"
     payload = base64.b64encode(json.dumps(proof, sort_keys=True).encode()).decode()
     doc += f'LABEL {LABEL}="{payload}"\n'
     (folder / "Dockerfile").write_text(doc)
@@ -345,7 +369,8 @@ def verify_cached(*, image, record, files, profile):
         proof = _inspect(image)
         if proof is None:
             return True
-        manifest, _, pins = _manifest(files, profile)
+        manifest, lines, pins = _manifest(files, profile)
+        require(proof.get("libraries", {}) == _libraries(lines), "镜像动态库证明不符")
         require(
             proof["profile"] == profile
             and proof["manifest_sha256"] == _digest(manifest),
@@ -369,6 +394,7 @@ def verify_cached(*, image, record, files, profile):
                 "profile": profile,
                 "manifest_sha256": _digest(manifest),
                 "archives": rows,
+                "libraries": _libraries(lines),
             }
         )
         return True
@@ -385,6 +411,7 @@ def verify_cached(*, image, record, files, profile):
 
 
 def _build(command, folder, proof, step):
+    step["phase"] = "compile"
     iid = folder.parent / "iid"
     build = subprocess.run(
         [*command[:-3], "--iidfile", str(iid), str(folder)],
@@ -393,9 +420,16 @@ def _build(command, folder, proof, step):
         check=False,
     )
     step.update(diagnostic_sha256=_digest(build.stderr), exit_code=build.returncode)
-    require(build.returncode == 0, "编译阶段未通过")
+    if build.returncode:
+        from .runtime import diagnostic
+
+        # Keep the platform category, never untrusted command output.
+        step["diagnostic"] = diagnostic(build.stderr).split(" ", 1)[0]
+        raise ValueError("编译阶段未通过")
+    step["phase"] = "readback"
     image = iid.read_text().strip()
     require(IMAGE.fullmatch(image) and _inspect(image) == proof, "未读回构建证明")
+    step["phase"] = "publish"
     tag = command[-2]
     subprocess.run(
         ["docker", "image", "tag", image, tag],
@@ -410,6 +444,7 @@ def _build(command, folder, proof, step):
         capture_output=True,
     )
     require(inspect.stdout.decode().strip() == image, "镜像标识不符")
+    step["phase"] = "complete"
     return image
 
 
@@ -450,6 +485,7 @@ def recover(*, root, reason, files, recipe, command, record, profile):
         "manifest_sha256": _digest(manifest),
         "trigger": first,
         "network_during_build": "none",
+        "phase": "acquire",
     }
     record.append(step)
     try:
@@ -462,7 +498,9 @@ def recover(*, root, reason, files, recipe, command, record, profile):
                 "profile": profile,
                 "manifest_sha256": step["manifest_sha256"],
                 "archives": rows,
+                "libraries": _libraries(lines),
             }
+            step["libraries"] = proof["libraries"]
             step["recipe_sha256"] = _prepare(folder, header, manifest, lines, proof)
             image = _build(command, folder, proof, step)
             step.update(state="verified", image=image)

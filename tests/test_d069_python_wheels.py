@@ -373,3 +373,68 @@ def test_bridge_requires_approved_python_receipt():
     ]:
         with pytest.raises(ValueError):
             wheels._header(bridged, [{**record[0], field: value}])
+
+
+def test_offline_runtime_shared_libraries(tmp_path):
+    manifest = b"driver==1.2\nweasyprint==70.0\npsycopg==3.0\n"
+    _, lines, _ = wheels._manifest({"requirements.txt": manifest}, "full")
+    wheels._prepare(
+        tmp_path,
+        "FROM python:3.12-slim AS runtime_base\n",
+        manifest,
+        lines,
+        proof(manifest),
+    )
+    doc = (tmp_path / "Dockerfile").read_text()
+    for package, soname in wheels._libraries(lines).items():
+        assert package in doc and f'ctypes.CDLL("{soname}")' in doc
+    assert "libpangoft2-1.0-0" in doc and "libharfbuzz-subset0" in doc
+    assert "RUN --network=none python -I -S -c 'import ctypes;" in doc
+    assert not wheels._libraries(
+        [("weasyprint", "WeasyPrint; sys_platform == 'darwin'")]
+    )
+
+
+@pytest.mark.parametrize("mode", ["failed_build", "mismatched_proof", "publish_race"])
+def test_unverified_build_not_accepted(tmp_path, monkeypatch, mode):
+    args = context(tmp_path)
+    index(monkeypatch)
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        if mode == "failed_build":
+            return subprocess.CompletedProcess(cmd, 1, b"", b"Connection reset;PRIVATE")
+        if cmd[1] == "build":
+            Path(cmd[cmd.index("--iidfile") + 1]).write_text(IMAGE)
+        if cmd[-1] == TAG and cmd[2] == "inspect":
+            return subprocess.CompletedProcess(cmd, 0, b"sha256:" + b"c" * 64, b"")
+        return subprocess.CompletedProcess(cmd, 0, IMAGE.encode(), b"")
+
+    monkeypatch.setattr(wheels.subprocess, "run", run)
+    monkeypatch.setattr(
+        wheels,
+        "_inspect",
+        lambda _: None if mode == "mismatched_proof" else proof_actual[0],
+    )
+    proof_actual = []
+    prepare = wheels._prepare
+
+    def save(*values):
+        proof_actual.append(values[-1])
+        return prepare(*values)
+
+    monkeypatch.setattr(wheels, "_prepare", save)
+    assert not wheels.recover(**args)
+    step = args["record"][-1]
+    assert step["state"] == "blocked" and "PRIVATE" not in str(step)
+    if mode != "publish_race":
+        assert all(TAG not in call for call in calls)
+    assert (
+        step["phase"]
+        == {
+            "failed_build": "compile",
+            "mismatched_proof": "readback",
+            "publish_race": "publish",
+        }[mode]
+    )
