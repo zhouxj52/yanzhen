@@ -36,7 +36,10 @@ _PROVIDER = re.compile(
 
 def ci_jobs(root: Path):
     root = root.resolve(strict=True)
-    for path in sorted((root / ".github/workflows").glob("*.y*ml")):
+    workflows = root / ".github/workflows"
+    if (root / ".github").is_symlink() or workflows.is_symlink():
+        return
+    for path in sorted(workflows.glob("*.y*ml")):
         if (
             path.suffix not in {".yml", ".yaml"}
             or not path.is_file()
@@ -98,7 +101,7 @@ def services(job):
     return result
 
 
-def extension_names(lines):
+def extension_names(lines, *, target=None, hosts=None):
     """Accept complete, literal one-statement psql invocations only."""
     selected = set()
     databases = set()
@@ -133,6 +136,8 @@ def extension_names(lines):
                     args and re.fullmatch(r"[\w.-]+", args[0]), "扩展初始化参数存在歧义"
                 )
                 arg = args.pop(0)
+                if flag in ("-h", "--host") and hosts is not None:
+                    require(arg in hosts, "扩展初始化未使用测试服务")
                 if flag not in ("-d", "--dbname"):
                     continue
             else:
@@ -142,6 +147,8 @@ def extension_names(lines):
                 "目标数据库不明确",
             )
             database = arg
+        if target and database is not None:
+            require(database == target, "扩展初始化的数据库与测试地址不一致")
         databases.add(database)
         m = _CREATE.fullmatch(argv[-1].strip())
         require(m is not None, "扩展声明含未支持的操作")

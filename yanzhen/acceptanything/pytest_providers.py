@@ -166,6 +166,7 @@ def _candidate(job, lines, fixtures):
     if not (declared.keys() & fixtures.keys()):
         return None
     result = {}
+    database = None
     for kind, fixture in fixtures.items():
         value = _declared(job, fixture["key"])
         if value == "":
@@ -184,10 +185,19 @@ def _candidate(job, lines, fixtures):
                 and not uri.fragment,
                 "测试服务地址未绑定 CI 临时服务",
             )
+            if kind == "postgres" and uri.path not in ("", "/"):
+                require(
+                    re.fullmatch(r"/[A-Za-z_][A-Za-z0-9_]*", uri.path),
+                    "测试数据库名称不明确",
+                )
+                database = uri.path[1:]
         result[kind] = dict(**provider, fixture=fixture, declared=value is not None)
     if result.keys() != fixtures.keys():
         return None  # No cross-job stitching.
-    extensions = list(extension_names(lines)) if "postgres" in result else []
+    extensions = []
+    if "postgres" in result:
+        aliases = {"localhost", "127.0.0.1", result["postgres"]["alias"]}
+        extensions = list(extension_names(lines, target=database, hosts=aliases))
     return {"services": result, "extensions": extensions}
 
 
@@ -215,8 +225,7 @@ def discover(root):
         plan = _candidate(job, lines, fixtures)
         if plan:
             candidates.append((path, sha, jobname, plan))
-    if not candidates:
-        return None
+    require(candidates, "没有单个 CI 任务能同时满足所有测试夹具")
     path, sha, name, replay = candidates[0]
     require(all(c[3] == replay for c in candidates), "多个 pytest CI 任务要求不同服务")
     inputs[path] = sha
@@ -244,6 +253,6 @@ def discover_for_plan(root):
         OSError,
         SyntaxError,
         UnicodeError,
-        RecursionError,
+        RuntimeError,
     ):
         return {"version": 1, "state": "unresolved"}

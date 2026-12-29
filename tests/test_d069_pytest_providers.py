@@ -88,6 +88,8 @@ def test_generic_uses_only_reachable_fixture_reads(tmp_path):
     [
         "split",
         "foreign",
+        "other_store",
+        "other_host",
         "empty",
         "ambiguous",
         "duplicate",
@@ -105,6 +107,10 @@ def test_no_unconfirmed_bindings(tmp_path, source):
         ci.write_text(text.replace("sudo apt-get install redis-server", "echo only", 1))
     elif source == "foreign":
         ci.write_text(text.replace("localhost", "somewhere.invalid"))
+    elif source == "other_store":
+        ci.write_text(text.replace("psql sample", "psql different"))
+    elif source == "other_host":
+        ci.write_text(text.replace("psql sample", "psql -h unknown sample"))
     elif source == "empty":
         ci.write_text(text.replace("postgresql://localhost:5432/sample", ""))
     elif source == "ambiguous":
@@ -130,7 +136,11 @@ def test_no_unconfirmed_bindings(tmp_path, source):
         fixture.write_text(
             "import os, pytest\n@pytest.fixture\ndef f(): os.environ['TEST_DB_URL']=''\n"
         )
-    assert not (pytest_providers.discover_for_plan(tmp_path) or {}).get("services")
+    found = pytest_providers.discover_for_plan(tmp_path)
+    if source != "write":
+        assert found == {"version": 1, "state": "unresolved"}
+    else:
+        assert found is None
 
 
 class Private:
