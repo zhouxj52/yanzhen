@@ -677,5 +677,5 @@ def handoff(s, *, witnessed=False):
         test=s["plan"]["automation"]["role_collection"]["contract"]
         summaries.append(dict(channel="role_collection",scope="isolated_collection_sample",
                               actors=test["actors"],path=test["path"],records=test["records"],state=scoped["state"],
-                              goals=[test["domain"],test["roles"]],steps=len(scoped["events"])))
+                              goals=[g for g in (test["domain"],test["roles"]) if g],steps=len(scoped["events"])))
     return summaries

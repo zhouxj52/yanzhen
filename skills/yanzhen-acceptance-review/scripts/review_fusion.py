@@ -3263,7 +3263,7 @@ def prior_business(s, p):
         test=s["plan"]["automation"]["role_collection"]["contract"]
         expected.append(dict(channel="role_collection",scope="isolated_collection_sample",
              actors=test["actors"],path=test["path"],records=test["records"],state=scoped["state"],
-             goals=[test["domain"],test["roles"]],steps=len(scoped["events"])))
+             goals=[g for g in (test["domain"],test["roles"]) if g],steps=len(scoped["events"])))
     return expected
 
 
@@ -9403,6 +9403,66 @@ def check_collection_events(test,option,operations,out):
     check(out["state"]==verdict,"读回范围或结论不符")
 
 
+# BEGIN ROLE BASIS
+def role_context(options, setup):
+    """Line-level domain witnesses. A matching phrase in a shared document is not a role rule."""
+    claims = {c["blueprint"]: c for c in setup["observed"]["claims"]}
+    rows = {}
+    for n, opt in enumerate(options, 1):
+        m = re.fullmatch(r"permissions?\[([a-z][a-z0-9_-]{1,64})\.(?:view|read)\]", opt["permission"])
+        if not m:
+            raise ValueError("授权项没有可识别的资源")
+        term = m[1]
+        forms = {term, term.removesuffix("s")}
+        if term.endswith("ies"):
+            forms.add(term[:-3]+"y")
+        matches = re.compile(r"(?i)\b(?:"+"|".join(map(re.escape,sorted(forms)))+r")\b")
+        quotes = {}
+        for i, goal in enumerate(opt["domain"], 1):
+            claim = claims[goal]
+            for ref, quote in zip(claim["refs"], claim["basis"], strict=True):
+                for line, text in enumerate(quote.splitlines(),1):
+                    if matches.search(text):
+                        key = (ref, line)
+                        quotes.setdefault(key, dict(ref=ref, line=line, quote=text, domains=[]))["domains"].append(i)
+        rows[str(n)] = {str(j): value for j, value in enumerate(quotes.values(),1)}
+    return rows
+
+
+def role_basis(opt, case, setup):
+    """A differential observation can never establish a permission requirement."""
+    domain=case["domain"]
+    role=case["roles"]
+    if (type(domain) is not int or not 1<=domain<=len(opt["domain"])
+            or type(role) is not int or not 0<=role<=len(opt["roles"])
+            or type(case["witness"]) is not int or case["witness"]<=0
+            or type(case["records"]) is not int or case["records"] not in (1,2)
+            or sorted(case["order"]) != ["control","reader"]
+            or case["counterexample"] == case["expected"]):
+        raise ValueError("缺少对应的用例、反例或身份")
+    evidence = role_context([opt], setup)["1"].get(str(case["witness"]))
+    if not evidence or domain not in evidence["domains"]:
+        raise ValueError("领域用例与引用行不匹配")
+    scope = "role_hypothesis" if role else "observation_only"
+    key=opt["roles"][role-1] if role else None
+    if key:
+        # If the permission case is not about the same resource, it must not
+        # receive execution credit. The model can still plan a contrast with roles=0.
+        if key not in opt["domain"] or opt["domain"].index(key)+1 not in evidence["domains"]:
+            raise ValueError("权限草案无关联领域原文")
+        claim=next(c for c in setup["observed"]["claims"] if c["blueprint"]==key)
+        if not re.search(r"(?i)\b(?:roles?|permissions?|access|authoriz\w*|privileges?|read.only|viewers?)\b|角色|权限|授权|只读",evidence["quote"]) or evidence["ref"] not in claim["refs"]:
+            raise ValueError("引用行没有直接陈述权限")
+    return dict(
+        protocol=2,binding=digest([opt,case,setup["result"],evidence]),
+        permission=opt["permission"],domain=opt["domain"][domain-1],
+        roles=key,role_basis=scope,source={k:v for k,v in evidence.items()if k!="domains"},
+        path=opt["collection"],actors=["seed_admin",*case["order"]],records=case["records"],
+        evidence="isolated_collection_sample",basis="assumption",
+    )
+# END ROLE BASIS
+
+
 def verify_role_collection(s,p):
     a=p.get("automation",{})
     proposed=a.get("role_collection")
@@ -9414,7 +9474,7 @@ def verify_role_collection(s,p):
         return
     env=a["environment"]
     rows=[r for r in env["recovery"] if r.get("state")=="provisioned" and r.get("selection",{}).get("choice")]
-    check(proposed["version"]==1 and len(rows)==1 and env["snapshot"]==p["project"]["source_sha256"],
+    check(type(proposed["version"]) is int and proposed["version"] in (1,2) and len(rows)==1 and env["snapshot"]==p["project"]["source_sha256"],
           "角色集合与部署版本不同")
     setup=rows[0]
     selected=numbered(setup["options"],setup["selection"]["choice"])
@@ -9450,6 +9510,8 @@ def verify_role_collection(s,p):
     check(indices==[proposed["call"]],"集合计划调用不完整")
     i=indices[0]
     req={"instruction":proposed["instruction"],"evidence":{},"goals":{},"options":{}}
+    if proposed["version"]==2:
+        req["witnesses"]=role_context(opts,setup)
     goals={k for q in opts for t in ("roles","domain") for k in q[t]}
     for c in setup["observed"]["claims"]:
         if c["blueprint"] in goals:
@@ -9471,15 +9533,27 @@ def verify_role_collection(s,p):
         check(proposed["state"]=="declined" and not proposed.get("contract") and out is None,"模型没有批准该操作")
         return
     option=numbered(opts,answer["choice"])
-    test=proposed["contract"]
     n=answer["records"]
+    if proposed["version"]==2:
+        try:
+            expected_test=role_basis(option,answer,setup)
+        except ValueError as exc:
+            check(proposed["state"]=="unsupported" and not proposed.get("contract") and out is None
+                  and proposed.get("error")==str(exc)
+                  and any(g.get("source")=="role-collection-plan" for g in s["gaps"]),
+                  "不匹配的引用不得形成可执行操作")
+            return
+    else:
+        check("witness" not in answer,"角色协议版本不同")
+        expected_test=dict(protocol=1,binding=digest([option,answer,setup["result"]]),permission=option["permission"],
+                  domain=numbered(option["domain"],answer["domain"]),roles=numbered(option["roles"],answer["roles"]),
+                  path=option["collection"],actors=["seed_admin",*answer["order"]],records=n,
+                  evidence="isolated_collection_sample",basis="assumption")
+    test=proposed["contract"]
     check(proposed["state"]=="planned" and type(n) is int and n in (1,2)
           and sorted(answer["order"])==["control","reader"]
           and all(re.search("[一-龥]",answer[k])for k in ("title","expected","reason","counterexample"))
-          and test==dict(protocol=1,binding=digest([option,answer,setup["result"]]),permission=option["permission"],
-                  domain=numbered(option["domain"],answer["domain"]),roles=numbered(option["roles"],answer["roles"]),
-                  path=option["collection"],actors=["seed_admin",*answer["order"]],records=n,
-                  evidence="isolated_collection_sample",basis="assumption"),"角色检查与模型方案不一致")
+          and test==expected_test,"角色检查与模型方案不一致")
     if not out:
         check(any(g.get("source")=="role-collection" for g in s["gaps"]),"缺少角色读回结果或失败原因")
         return
