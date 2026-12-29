@@ -9734,6 +9734,347 @@ def verify_flask_services(plan, source=None, files=None):
             )
 
 
+def laravel_vite_config(root, spec):
+    """Inspect literal plugin options without importing an application or evaluating JS."""
+    work = root / spec["workdir"]
+    config = root / spec["config"]
+    check([p for p in work.glob("vite.config.*") if re.fullmatch(r"vite\.config\.[cm]?[jt]s", p.name)] == [config],
+          "Vite 配置文件不唯一")
+    # Group brackets before selecting fields. Comments, quoted strings and nested
+    # objects cannot supply declarations in the surrounding scope.
+    token = re.compile(r"""//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60|[\w$]+|[^\s]""")
+    stack = [("", [])]
+    pairs = {")": "(", "}": "{", "]": "["}
+    for match in token.finditer(config.read_text(encoding="utf-8-sig")):
+        value = match[0]
+        if value.startswith(("//", "/*")):
+            continue
+        if value in ("(", "{", "["):
+            stack.append((value, []))
+        elif value in pairs:
+            check(len(stack) > 1 and stack[-1][0] == pairs[value], "Vite 配置结构不完整")
+            group = stack.pop()
+            stack[-1][1].append(group)
+        else:
+            stack[-1][1].append(value)
+    check(len(stack) == 1, "Vite 配置结构不完整")
+    tokens = stack[0][1]
+
+    def one(items):
+        check(len(items) == 1, "Vite 配置声明缺失或重复")
+        return items[0]
+
+    def inside(item, kind):
+        check(isinstance(item, tuple) and item[0] == kind, "Vite 配置不是静态声明")
+        return item[1]
+
+    def parts(group, kind):
+        rows = [[]]
+        for t in inside(group, kind):
+            if t == ",":
+                rows.append([])
+            else:
+                rows[-1].append(t)
+        return rows[:-1] if not rows[-1] else rows
+
+    def literal(item):
+        check(isinstance(item, str) and re.fullmatch(r"""(["'])([\w./@+\-]+)\1""", item),
+              "Vite 路径必须为静态字符串")
+        return item[1:-1]
+
+    def fields(group):
+        options = {}
+        for pair in parts(group, "{"):
+            check(pair and isinstance(pair[0], str) and
+                  (len(pair) == 1 or len(pair) >= 3 and pair[1] == ":"), "Vite 动态配置无法核实")
+            key = pair[0].strip("'\"")
+            check(key not in options, "Vite 配置重复")
+            options[key] = pair[2:] if len(pair) > 1 else pair
+        return options
+
+    plugin = one([tokens[i+1] for i,t in enumerate(tokens[:-3]) if t == "import" and tokens[i+2] == "from"
+                  and tokens[i+3] in ('"laravel-vite-plugin"', "'laravel-vite-plugin'")])
+    start = one([i+2 for i,t in enumerate(tokens[:-2]) if t == "export" and tokens[i+1] == "default"])
+    expression = tokens[start:]
+    if ";" in expression:
+        expression = expression[:expression.index(";")]
+    if expression and expression[0] == "defineConfig":
+        expression = one(parts(one(expression[1:]), "("))
+    check(expression, "Vite 默认导出缺失")
+    if len(expression) == 1:
+        body = expression[0]
+    else:
+        check("function" in expression[:-1] or expression[-3:-1] == ["=", ">"],
+              "Vite 默认导出不是静态对象或配置函数")
+        body = expression[-1]
+        if isinstance(body, tuple) and body[0] == "(":
+            body = one(inside(body, "("))
+        else:
+            block = inside(body, "{")
+            body = one([block[i+1] for i,t in enumerate(block[:-1]) if t == "return"])
+    config_fields = fields(body)
+    check("root" not in config_fields and not ("build" in config_fields and
+          {"outDir", "manifest", "rollupOptions", "rolldownOptions", "ssr", "lib"}
+          .intersection(fields(one(config_fields["build"])))), "Vite 输出被覆盖")
+    plugins = parts(one(config_fields.get("plugins", [])), "[")
+    call = one([p[1] for p in plugins if len(p) == 2 and p[0] == plugin])
+    arg = one(one(parts(call, "(")))
+    opts = fields(arg) if isinstance(arg, tuple) and arg[0] == "{" else {"input": [arg]}
+    values = one(opts.get("input", []))
+    inputs = [literal(one(row)) for row in parts(values, "[")] if isinstance(values, tuple) else [literal(values)]
+    public = literal(one(opts.get("publicDirectory", ['"public"'])))
+    build = literal(one(opts.get("buildDirectory", ['"build"'])))
+    check(sorted(inputs) == spec["inputs"] and not Path(public).is_absolute() and not Path(build).is_absolute()
+          and all(re.fullmatch(r"[\w./-]+", s) for s in (public, build))
+          and (work / public / build).resolve() == root / "public/build",
+          "Laravel Vite 输入或构建目标与源码不符")
+
+
+def laravel_vite_sources(root, spec, dependencies, built):
+    """Rebind the npm producer to its own snapshot, not another member's build."""
+    work, files = spec["workdir"], spec["sources"]
+    member = str(Path(work) / "package.json")
+    locked = {"package.json", "package-lock.json", member}
+    check(any(r.get("source") in ("built", "cached") and locked <= set(r.get("files", []))
+              for r in dependencies), "Laravel 前端没有对应的 npm 安装记录")
+    attestations = [r for r in dependencies if r.get("source") == "npm-verified-root"]
+    for record in attestations:
+        check(record.get("ci_scripts") == "disabled"
+              and record.get("package_sha256") == files["package.json"]
+              and record.get("lock_sha256") == files["package-lock.json"]
+              and (work == "." or record.get("member_sha256", {}).get(member) == files[member]),
+              "npm 工作区安装与前端构建来源不同")
+    if root is None:
+        verify_attested_paths(files, None)
+        return
+    root = Path(root).resolve(strict=True)
+    check(all((root / name).resolve() == root / name for name in files), "前端来源路径含链接")
+    verify_attested_paths(files, root)
+    if built:
+        check((root / "public").is_dir() and not (root / "public").is_symlink()
+              and not any((root / "public" / name).exists() or (root / "public" / name).is_symlink()
+                          for name in ("hot", "build")), "已有前端目录或开发服务，不能认作新产物")
+    package = read((root / member).read_bytes())
+    scripts = package.get("scripts", {})
+    task, seen = "build", set()
+    while task not in seen:
+        seen.add(task)
+        line = scripts.get(task, "")
+        alias = re.fullmatch(r"(?:node --run|npm run|pnpm run) ([\w:-]+)", line)
+        if not alias:
+            break
+        task = alias[1]
+    check(line == "vite build" and any("laravel-vite-plugin" in package.get(field, {})
+          for field in ("devDependencies", "dependencies")), "未声明 Laravel Vite 构建")
+    lock = read((root / "package-lock.json").read_bytes())
+    table = lock["packages"]
+    check(all(any(path in table and not table[path].get("link")
+                  for path in ("node_modules/" + name, work + "/node_modules/" + name))
+              for name in ("vite", "laravel-vite-plugin")), "Vite 依赖未锁定")
+    if work != ".":
+        declared = read((root / "package.json").read_bytes()).get("workspaces")
+        patterns = declared.get("packages") if isinstance(declared, dict) else declared
+        name = package.get("name")
+        check(lock.get("lockfileVersion") in (2, 3)
+              and isinstance(patterns, list) and (work in patterns or str(Path(work).parent) + "/*" in patterns)
+              and table.get("", {}).get("workspaces") == declared and work in table
+              and isinstance(name, str) and table[work].get("name", Path(work).name) == name
+              and all(table[work].get(key) == package.get(key) for key in
+                      ("version", "dependencies", "devDependencies", "peerDependencies", "optionalDependencies"))
+              and table.get("node_modules/" + name) == {"link": True, "resolved": work}
+              and table["node_modules/" + name]["link"] is True
+              and not any((root / work / lock).exists() for lock in
+                          ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock")),
+              "前端子包未由当前根工作区和依赖锁共同声明")
+        inferred, overrides = "name" not in table[work], len(package.get("overrides", {}))
+        if inferred or overrides:
+            binding = dict(path=work, name=name, inferred_name=inferred, inactive_member_overrides=overrides)
+            check(any(any(digest(m) == digest(binding) for m in r.get("members", [])) for r in attestations),
+                  "未核实 npm 工作区推断包名或成员覆盖项")
+    laravel_vite_config(root, spec)
+
+
+def laravel_vite_files(row):
+    """Validate the measured inventory and every declared entry, not just a manifest hash."""
+    items, entries = row.get("files"), row.get("entries")
+    check(isinstance(items, list) and isinstance(entries, dict)
+          and sorted(entries) == row["laravel_vite"]["inputs"], "Vite 入口交付不完整")
+    allowed = {".js", ".mjs", ".css", ".json", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+               ".svg", ".woff", ".woff2", ".ttf", ".ico", ".avif"}
+    paths = {}
+    for f in items:
+        check(isinstance(f, dict) and isinstance(f.get("path"), str), "Vite 文件路径无效")
+        path = f["path"]
+        check(set(f) == {"path", "size", "sha256"} and type(f["size"]) is int and f["size"] > 0
+              and re.fullmatch("[a-f0-9]{64}", f["sha256"])
+              and re.fullmatch(r"public/build(?:/[A-Za-z0-9_@+-][A-Za-z0-9_@+.-]*)+", path)
+              and Path(path).suffix.lower() in allowed and path not in paths,
+              "Vite 文件为空、重复、越界或格式不合法")
+        paths[path] = f
+    check(list(paths) == sorted(paths) and "public/build/manifest.json" in paths
+          and not any(str(parent) in paths for name in paths for parent in Path(name).parents),
+          "前端文件清单无效或缺失")
+    for entry in entries.values():
+        check(isinstance(entry, dict) and set(entry) == {"file", "css"} and isinstance(entry["file"], str)
+              and entry["file"].endswith((".js", ".mjs", ".css"))
+              and "public/build/" + entry["file"] in paths and isinstance(entry["css"], list)
+              and all(isinstance(c, str) and c.endswith(".css") and "public/build/" + c in paths for c in entry["css"]),
+              "前端入口或关联样式没有相应产物")
+    return paths["public/build/manifest.json"]["sha256"]
+
+
+def laravel_vite_service(env, service, row, manifest):
+    """Only a measured copy in the selected application proves delivery."""
+    profile = env.get("php_initialization") or {}
+    action = profile.get("profile") or {}
+    ready = env.get("ready") or {}
+    files, ref = row["files"], service["laravel_vite"]
+    check(service.get("name") == ready.get("application") == "application"
+          and [x for x in env["services"] if x.get("name") == "application"] == [service]
+          and type(ready.get("status")) is int and ready["status"] in (200, 301, 302, 303, 307, 308)
+          and service.get("source_readonly") is True and service.get("port") == 8080
+          and service.get("stages") == ["install", "migrate", "serve"]
+          and re.fullmatch("[0-9a-f]{64}", service.get("container", ""))
+          and re.fullmatch("sha256:[0-9a-f]{64}", service.get("image", ""))
+          and profile.get("state") == "service_responded" and profile.get("entry") == "artisan migrate --no-interaction"
+          and action.get("kind") == "artisan_migrate" and action.get("framework") == "laravel"
+          and action.get("entry") == service.get("entry") == "public/index.php"
+          and action.get("mode") == "isolated_new_database" and action.get("template") == ".env.example"
+          and action.get("database") in ("mysql", "mariadb", "pgsql", "sqlite") and positive_id(action.get("migrations"))
+          and re.fullmatch("[0-9a-f]{64}", action.get("source", "")),
+          "未核实 Laravel 前端的应用服务或初始化依据")
+    check(isinstance(ref, dict) and type(ref.get("count")) is int
+          and ref == dict(build=digest(row), manifest_sha256=manifest, count=len(files),
+                          readback_sha256=digest(files)), "应用内前端回读与构建记录不一致")
+    return action
+
+
+def laravel_vite_activation(env, service, action, row, root):
+    """A component readback alone cannot attest to a model-selected workflow."""
+    trials = []
+    for attempt in env.get("recovery", []):
+        choice = (attempt.get("selection") or {}).get("choice")
+        if (attempt.get("state") == "ready" and type(choice) is int
+                and 0 < choice <= len(attempt.get("options", [])) and attempt["options"][choice-1] == action):
+            trials.append(attempt.get("trial") or {})
+    check(len(trials) == 1 and trials[0].get("services") == digest(env["services"]),
+          "应用服务与选定的 Laravel 恢复操作不同")
+    start, end = trials[0].get("dep_start"), trials[0].get("dep_end")
+    dependencies = env["dependencies"]
+    check(type(start) is type(end) is int and 0 <= start < end <= len(dependencies)
+          and any(r.get("stack") == "js" and r.get("source") in ("built", "cached") and r.get("image") == row["image"]
+                  for r in dependencies[:start]),
+          "缺少 Laravel 应用依赖安装区间")
+    installs = [d for d in dependencies[start:end] if d.get("source") == "composer-lock"
+                and d.get("stack") == "php" and d.get("state") == "installed"
+                and d.get("dev") is d.get("plugins") is d.get("scripts") is False
+                and d.get("vendor") == "vendor" and d.get("runtime_check") == "check-platform-reqs --no-dev"
+                and d.get("image") == service["image"]]
+    check(len(installs) == 1 and set(installs[0].get("inputs", {})) == {"composer.json", "composer.lock"},
+          "Laravel 应用镜像未绑定本轮只读依赖安装")
+    verify_attested_paths(installs[0]["inputs"], root)
+    if root is not None:
+        root = Path(root).resolve(strict=True)
+        check("laravel/framework" in read((root / "composer.json").read_bytes()).get("require", {})
+              and any(pkg.get("name") == "laravel/framework"
+                      for pkg in read((root / "composer.lock").read_bytes()).get("packages", [])),
+              "Laravel 应用声明与依赖锁不符")
+        check(all((root / name).resolve() == root / name for name in ("database/migrations", "config", "app/Config"))
+              and not any((root / name).exists() or (root / name).is_symlink()
+                          for name in (".env", "bootstrap/cache/config.php")), "应用初始化目录或配置不可信")
+        inputs = ["composer.json", "composer.lock", "artisan", "bootstrap/app.php", "public/index.php", ".env.example"]
+        if (root / "index.php").is_file():
+            inputs.append("index.php")
+        database = [name for name in ("config/database.php", "app/Config/database.php") if (root / name).is_file()]
+        migrations = [p.relative_to(root).as_posix() for p in (root / "database/migrations").glob("*.php")]
+        inputs += database + migrations
+        check(len(database) == 1 and migrations and len(migrations) == action.get("migrations")
+              and all((root / name).is_file() and (root / name).resolve() == root / name for name in inputs)
+              and digest({name: sha((root / name).read_bytes()) for name in inputs}) == action["source"],
+              "Laravel 应用入口、数据库或迁移与本次启动源不一致")
+
+
+def verify_laravel_vite(p, root=None):
+    """Check Laravel Vite v1 receipts separately from any test or business verdict."""
+    try:
+        _verify_laravel_vite(p, root)
+    except (AttributeError, KeyError, IndexError, TypeError) as error:
+        raise ValueError("Laravel Vite 回执或源码声明结构无效") from error
+
+
+def _verify_laravel_vite(p, root):
+    env = (p.get("automation") or {}).get("environment") or {}
+    project = p.get("project") or {}
+    ready = []
+    for row in env.get("static_builds", []):
+        if "laravel_vite" not in row:
+            check(not (row.get("output") == "public/build" and "entries" in row and "go_vite" not in row
+                       and any(isinstance(f, dict) and f.get("path") == "public/build/manifest.json"
+                               for f in row.get("files", []))), "缺少 Laravel Vite 交付协议")
+            continue
+        spec = row["laravel_vite"]
+        check(isinstance(spec, dict) and set(spec) == {"protocol", "workdir", "runner", "inputs", "config",
+                                                       "sources", "output", "manifest"},
+              "Laravel Vite 来源记录不完整")
+        work, inputs, config = spec["workdir"], spec["inputs"], spec["config"]
+        member = str(Path(work) / "package.json")
+        runner = "npm-build" if work == "." else "npm-build-" + sha(member.encode())[:12]
+        relative = r"[A-Za-z0-9_@+-][A-Za-z0-9_@+.-]*(?:/[A-Za-z0-9_@+-][A-Za-z0-9_@+.-]*)*"
+        check(env.get("environment") == "isolated" and env.get("snapshot") == project.get("source_sha256")
+              and re.fullmatch("[0-9a-f]{64}", env.get("snapshot", ""))
+              and spec["protocol"] == "laravel-vite/v1" and (work == "." or re.fullmatch(relative, work))
+              and runner == spec["runner"] and project.get("workdirs", {}).get(runner) == work == row.get("workdir")
+              and project.get("runners", {}).get(runner) == row.get("image")
+              and re.fullmatch("sha256:[a-f0-9]{64}", row.get("image", ""))
+              and row.get("command") == ["npm", "--offline", "--no-audit", "run", "build"]
+              and spec["output"] == row.get("output") == "public/build"
+              and spec["manifest"] == "public/build/manifest.json"
+              and re.fullmatch(r"vite\.config\.[cm]?[jt]s", Path(config).name)
+              and config == str(Path(work) / Path(config).name)
+              and isinstance(inputs, list) and inputs and inputs == sorted(set(inputs))
+              and all(re.fullmatch(relative, i) for i in inputs)
+              and isinstance(spec["sources"], dict)
+              and set(spec["sources"]) == {"package.json", "package-lock.json", member, config,
+                                           *(str(Path(work) / name) for name in inputs)},
+              "Laravel Vite 快照、运行器、输入或输出不符")
+        deps = [d for d in env.get("dependencies", []) if d.get("stack") == "js" and d.get("image") == row["image"]]
+        state, phase = row.get("state"), row.get("phase")
+        laravel_vite_sources(root, spec, deps, state in ("ready", "staged"))
+        if state == "blocked":
+            check(phase in ("prepare", "build", "transfer") and re.fullmatch("[A-Za-z_][A-Za-z0-9_]*", row.get("error", ""))
+                  and not row.get("files") and not row.get("entries"), "前端构建受阻却声称产物已交付")
+            if "exit_code" in row and phase != "transfer":
+                check(phase == "build" and type(row["exit_code"]) is int and row["exit_code"] != 0
+                      and re.fullmatch("[0-9a-f]{64}", row.get("output_sha256", "")),
+                      "前端受阻阶段与退出记录不符")
+            if phase != "transfer":
+                continue
+        progress = row.get("build_progress")
+        check(type(row.get("exit_code")) is int and row["exit_code"] == 0
+              and re.fullmatch("[0-9a-f]{64}", row.get("output_sha256", ""))
+              and isinstance(progress, dict) and isinstance(progress.get("phases"), list)
+              and all(type(progress.get(k)) is int and progress[k] >= 0
+                      for k in ("elapsed_ms", "pressure_full_ms", "renewals", "files_observed"))
+              and isinstance(row.get("preparation"), list)
+              and all(isinstance(r, dict) and type(r.get("exit_code")) is int and r["exit_code"] == 0
+                      and r.get("workdir") == work and r.get("package_sha256") == spec["sources"][member]
+                      and re.fullmatch("[0-9a-f]{64}", r.get("output_sha256", "")) for r in row["preparation"]),
+              "缺少成功的 Laravel Vite 构建回执")
+        if state == "blocked":
+            continue
+        check((state, phase) in (("staged", "staged"), ("ready", "delivered")),
+              "前端暂存状态与交付阶段冲突")
+        manifest = laravel_vite_files(row)
+        if state == "ready":
+            check("error" not in row, "存在未解决的前端交付异常")
+            ready.append((row, manifest))
+    refs = [s for s in env.get("services", []) if "laravel_vite" in s]
+    check(len(ready) == len(refs) <= 1, "Laravel Vite 交付与服务回读没有一一对应")
+    if refs:
+        action = laravel_vite_service(env, refs[0], *ready[0])
+        laravel_vite_activation(env, refs[0], action, ready[0][0], root)
+
+
 def verify_gateway_origin(p, root=None):
     env = (p.get("automation") or {}).get("environment") or {}
     chosen = []
@@ -9798,6 +10139,7 @@ def verify_time_install(p,root=None):
     verify_materials(environment,project,root)
     verify_gateway_origin(p,root)
     verify_go_vite(p,root)
+    verify_laravel_vite(p,root)
     for dep in environment.get("dependencies",[]):
         if dep.get("source")!="npm-at-commit":
             continue
