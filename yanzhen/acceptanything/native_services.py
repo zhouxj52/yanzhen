@@ -137,3 +137,172 @@ def collect_static(app, settings, common, bindings):
             settings_sha256=hashlib.sha256(file.read_bytes()).hexdigest()))
     except ValueError:
         return dict(command=cmd,exit_code=None,record=dict(scope="native-only",status="blocked"))
+
+
+@contextmanager
+def isolated_pytest(project, profile):
+    """Keep disposable pytest data off the business network and out of evidence."""
+    import re
+
+    from . import extensions, registry
+    from .sandbox import Sandbox, call
+
+    slots = profile["services"]
+    require(slots and set(slots) <= {"postgres", "redis"}, "测试服务清单无效")
+    sb = Sandbox(secrets.token_hex(16), project)
+    try:
+        sb.net = sb.network(True)
+        net_id = sb.networks[0]
+        require(
+            re.fullmatch(r"[a-f0-9]{64}", net_id)
+            and call("network", "inspect", "--format", "{{.Internal}}", net_id)
+            == "true",
+            "原生测试需要独占内部网络",
+        )
+        bindings, services, events = {}, {}, []
+        for kind, item in sorted(slots.items()):
+            tag = kind + ":" + item["version"]
+            require(extensions._PROVIDER.fullmatch(tag), "测试服务版本无效")
+            host = "native-" + kind
+            with registry.tracing(events):
+                sb.infrastructure(host, (kind, item["version"]))
+            service = sb.info["services"][-1]
+            proof = service.get("probe") or {}
+            require(
+                service["name"] == host
+                and service["requested"] == tag
+                and proof.get("state") == "ready"
+                and proof.get("method")
+                == ("database-query" if kind == "postgres" else "ping"),
+                "原生测试服务缺少就绪证据",
+            )
+            if service["provider"] not in (tag, "mirror.gcr.io/library/" + tag):
+                require(
+                    any(
+                        r.get("requested") == tag
+                        and r.get("state") == "confirmed"
+                        and r.get("image") == service["image"]
+                        and r.get("tag") == service["provider"]
+                        for r in events
+                    ),
+                    "测试服务镜像中转缺少来源记录",
+                )
+            row = {
+                k: service[k]
+                for k in (
+                    "name",
+                    "container",
+                    "requested",
+                    "provider",
+                    "image",
+                    "probe",
+                )
+            }
+            if kind == "postgres":
+                row["extensions"] = extensions.ensure_extensions(
+                    service["container"], tuple(profile["extensions"])
+                )
+                uri = f"postgresql://runner:{sb.secret}@{host}:5432/test"
+            else:
+                uri = f"redis://{host}:6379/0"
+            services[kind] = row
+            bindings[item["fixture"]["key"]] = uri
+        yield {
+            "network": net_id,
+            "bindings": bindings,
+            "evidence": {
+                "version": 1,
+                "scope": "native-only",
+                "network": "internal",
+                "network_id": net_id,
+                "snapshot": project["source_sha256"],
+                "profile": profile,
+                "services": services,
+                "registry": events,
+            },
+        }
+    finally:
+        require(not sb.close(), "原生测试独立服务或网络未释放")
+
+
+# The worker must independently reach the private peers, not just the provider's loopback.
+# No project modules, connection strings or credentials are imported by these probes.
+PYTEST_REACH = """import socket,sys
+for kind in sys.argv[1:]:
+    with socket.create_connection(('native-'+kind,5432 if kind=='postgres' else 6379),timeout=4) as client:
+        if kind=='redis':
+            client.sendall(b'*1\\r\\n$4\\r\\nPING\\r\\n')
+            if client.makefile('rb').readline(32)!=b'+PONG\\r\\n':
+                sys.exit(2)
+    print(kind)
+"""
+
+
+def pytest_environment(db, worker, image):
+    """Prove network membership before passing ephemeral URLs to pytest alone."""
+    import json
+    import re
+
+    from ..verifyagent.source_runner import docker
+    from .sandbox import call
+
+    receipt = db["evidence"]
+    net = db["network"]
+    worker_id = call("inspect", "--format", "{{.Id}}", worker)
+    require(
+        re.fullmatch("[0-9a-f]{64}", worker_id)
+        and call("inspect", "--format", "{{.Image}}", worker_id) == image,
+        "原生测试容器镜像与执行计划不一致",
+    )
+    peers = [worker_id, *(r["container"] for r in receipt["services"].values())]
+    state = json.loads(
+        call(
+            "network",
+            "inspect",
+            "--format",
+            '{"internal":{{json .Internal}},"members":{{json .Containers}}}',
+            net,
+        )
+    )
+    require(
+        state["internal"] is True and sorted(state["members"]) == sorted(peers),
+        "原生测试网络非独占",
+    )
+    for peer in peers:
+        networks = json.loads(
+            call("inspect", "--format", "{{json .NetworkSettings.Networks}}", peer)
+        )
+        require(
+            [v["NetworkID"] for v in networks.values()] == [net],
+            "原生测试服务或工作容器连接了其他网络",
+        )
+    checks = sorted(receipt["services"])
+    probe = docker(
+        "exec",
+        worker_id,
+        "python",
+        "-I",
+        "-S",
+        "-c",
+        PYTEST_REACH,
+        *checks,
+        timeout=20,
+        capture=True,
+        check=False,
+    )
+    require(
+        probe.returncode == 0 and probe.stdout.decode("ascii").splitlines() == checks,
+        "原生测试容器未连通所有临时服务",
+    )
+    receipt["worker"] = {
+        "container": worker_id,
+        "image": image,
+        "members": sorted(peers),
+        "reached": checks,
+        "bindings": sorted(db["bindings"]),
+    }
+    return tuple(
+        part
+        for key, value in sorted(db["bindings"].items())
+        for part in ("-e", key + "=" + value)
+    )

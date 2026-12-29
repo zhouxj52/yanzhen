@@ -232,6 +232,13 @@ def intake(location, kind, ref, directory, anonymous=False):
         runners["pytest"] = (
             "yanzhen-python-web-runner:1" if source_kind == "sample" else py_image
         )
+        from ..verifyagent.projects import folder
+
+        from .pytest_providers import discover_for_plan
+
+        provider = discover_for_plan(folder(project["id"]) / "source")
+        if provider:
+            result["pytest_providers"] = provider
     if explicit_node and not result.get("node_suites") and not root_test:
         covered = [Path(result["workdirs"][k]) for k in result.get("nested_tests", {})]
         outside = [f for f in explicit_node if not any(Path(f).is_relative_to(d) for d in covered)]
@@ -494,7 +501,16 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
         angular = runner.startswith("npm-build") and bool(
             angular_bundle(source, subdir)
         )
-        from .native_services import isolated_database
+        from .native_services import isolated_database, isolated_pytest
+        providers = project.get("pytest_providers") if task == "pytest" else None
+        if providers:
+            from .pytest_providers import discover_for_plan
+            require(
+                subdir == "." and providers.get("services")
+                and providers == discover_for_plan(source)
+                and not project.get("local_suites", {}).get(task),
+                "原生测试服务存在歧义或与冻结快照不符",
+            )
         from .configuration import django_ci_flags
         flags=django_ci_flags(source/subdir,project["django_settings"]) if django else {}
         bind_db = django and not (direct and project.get("django_test_profile"))
@@ -510,14 +526,16 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
             from . import symfony_runtime
             require(php_profile in symfony_runtime.options(source), "PHP 配置与快照不符")
         from . import build_cache, local_suites
-        with local_suites.start(source, project, task) as trial, build_cache.prepare(source / subdir, enabled=runner.startswith("npm-build")) as (mount, web_assets), isolated_database(project,source/subdir,bind_db, **({"php_profile":php_profile} if php_profile else {})) as db, workspace(
+        database = isolated_pytest(project, providers) if providers else isolated_database(
+            project,source/subdir,bind_db, **({"php_profile":php_profile} if php_profile else {}))
+        with local_suites.start(source, project, task) as trial, build_cache.prepare(source / subdir, enabled=runner.startswith("npm-build")) as (mount, web_assets), database as db, workspace(
             source,
             image,
             private_network=db["network"] if db else None,
             **({"loopback":trial["container"], "shared":trial["shared"]} if trial else {}),
             go_compile=runner == "go-test",
             **({"php_events": True} if pest_events else {}),
-            long_tests=django or bool(php_profile) or runner=="go-test"
+            long_tests=django or bool(providers) or bool(php_profile) or runner=="go-test"
             or isinstance(node_suite, dict)
             or bool(nested and nested.get("workspace"))
             or runner.startswith("npm-build"),
@@ -527,7 +545,7 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
             node_compile=runner.startswith("npm-build")
             or nested is not None
             or node_suite is not None,
-            compile_tools=mixed or node_suite is not None
+            compile_tools=mixed or bool(providers) or node_suite is not None
             or runner.startswith("npm-build")
             or php
             or django
@@ -829,7 +847,8 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
                 if laravel:
                     from . import database_clients
                     database_clients.bind(project, runner, db)
-                preparation.append(dict(command=["database","temporary"],exit_code=0,record=db["evidence"]))
+                operation = ["pytest", "providers"] if providers else ["database", "temporary"]
+                preparation.append({"command": operation, "exit_code": 0, "record": db["evidence"]})
             xpass = []
             events = b"{}"
             summary_tail = b""
@@ -1107,7 +1126,7 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
 
             run_suite = docker
             suite_before = memory_events(container) if django or php_profile or isinstance(node_suite, dict) else None
-            if django or pest_events:
+            if django or pest_events or providers:
                 from functools import partial
                 from .native_progress import execute as supervised
                 run_suite = partial(supervised, container)
@@ -1138,6 +1157,9 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
                     check=False,
                 )
             elif runner == "pytest":
+                if providers:
+                    from .native_services import pytest_environment
+                    common = ("exec", *pytest_environment(db, container, image), *common[1:])
                 proc = run_suite(
                     *common,
                     "sh",
@@ -1145,7 +1167,7 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
                     '"$@" >/tmp/pytest.log 2>&1',
                     "test",
                     *command,
-                    timeout=720 if django else 90,
+                    timeout=720 if django or providers else 90,
                     check=False,
                 )
                 events = docker(
@@ -1229,11 +1251,14 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
     report["junit_sha256"] = hashlib.sha256(xml.stdout).hexdigest()
     tests = distill(report, project, cwd, external)
     failed = sum(t["status"] == "failed" for t in tests)
+    match = re.search(rb"(\d+) deselected", summary_tail)
+    deselected = int(match[1]) if match else 0
     report.update(
         workdir=cwd,
         complete=(
             bool(tests)
             and report.get("complete", True)
+            and (not providers or not deselected)
             and report.get("node_exit_consistent", True)
             and all(preparation_succeeded(p) for p in preparation)
             and proc.returncode == int(bool(failed))
@@ -1241,9 +1266,7 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
         ),
         metrics={"tests.failed": failed},
         preparation=preparation,
-        deselected=int(m[1])
-        if (m := re.search(rb"(\d+) deselected", summary_tail))
-        else 0,
+        deselected=deselected,
         unexpected_passes=xpass,
         exit_code=proc.returncode,
         command=list(command),
