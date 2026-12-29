@@ -174,7 +174,14 @@ def alternatives(sb):
         for detector in (node_workspaces, staged_nodes):
             options.extend(discover(detector.__name__, detector, sb.root, default=[]))
     if sb.networks:
-        from . import django_recovery, go_deploy, php_runtime, service_profiles, symfony_runtime
+        from . import (
+            django_recovery,
+            go_deploy,
+            php_runtime,
+            service_profiles,
+            symfony_runtime,
+            web_entry,
+        )
 
         for provider, arg in (
             (php_runtime.options, sb.root),
@@ -182,6 +189,7 @@ def alternatives(sb):
             (django_recovery.options, sb),
             (go_deploy.alternatives, sb),
             (service_profiles.choices, sb),
+            (web_entry.options, sb.root),
         ):
             options.extend(discover(provider.__module__.split(".")[-1], provider, arg, default=[]))
     return [o for o in options if safe(str(o))]
@@ -275,6 +283,9 @@ def retry(sb, option):
         serve_php(sb, runtime=option)
     elif option["kind"] == "staged_node":
         launch_staged(sb, option)
+    elif option["kind"] == "web_entry":
+        from . import web_entry
+        web_entry.run(sb, option)
     elif option["kind"] == "workspace_node":
         launch_workspace(sb, option)
     elif option["kind"] == "declared_config":
@@ -307,6 +318,12 @@ async def choose(model, journal, observed, choices, save):
         "observed": observed,
         "options": {str(i + 1): v for i, v in enumerate(choices)},
     }
+    if any(o["kind"] == "web_entry" for o in choices):
+        request["instruction"] += (
+            "web_entry 可依据清单、入口和锁文件，尝试运行独立的 TypeScript 服务或 Next.js 开发站点。"
+            "不执行任意脚本，不启用文件监视，不附加外部数据源。选择与目标一致的服务。若已有证据表明"
+            "该服务需要缺失的数据库或其他前置条件，优先找可还原依赖的方案。开发站点可达不能证明生产部署。"
+        )
     if any(o.get("gateway_origin") for o in choices):
         request["instruction"] += (
             "gateway_origin 对应启动时明确缺失的应用公开地址。根据本次日志、配置声明和端口，"

@@ -6605,6 +6605,288 @@ def verify_fixture_binding(p,env,history):
           and set(state["principals"])==set(p["target"]["identities"])==set(state["roles"]),"测试用户缺少独立的准备记录")
 
 
+# BEGIN WEB ENTRY GRAMMAR
+WEB_ENTRY_LOCKS = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock")
+WEB_ENTRY_IGNORED = {
+    "benchmarks",
+    "dist",
+    "build",
+    "vendor",
+    "node_modules",
+    "coverage",
+    "e2e",
+    "test",
+    "tests",
+    "testdata",
+    "examples",
+    "samples",
+    "example",
+    "fixtures",
+    "docs",
+    "demos",
+    "demo",
+    "playground",
+    "scripts",
+    "stories",
+}
+
+
+def web_entry_path(name):
+    return bool(
+        type(name) is str
+        and re.fullmatch(r"(?:[\w][\w.-]*/)*[\w][\w.-]*", name)
+        and not WEB_ENTRY_IGNORED.intersection(x.lower() for x in name.split("/"))
+    )
+
+
+def web_entry_file(root, path):
+    if not web_entry_path(path):
+        raise ValueError("入口超出快照范围")
+    f = root / path
+    if not f.is_file() or f.is_symlink() or f.resolve(strict=True) != f:
+        raise ValueError("声明文件不是当前快照中的普通文件")
+    return f.read_bytes()
+
+
+def web_entry_object(items):
+    value = dict(items)
+    if len(value) != len(items):
+        raise ValueError("重复的包声明")
+    return value
+
+
+def web_entry_chain(scripts, key):
+    seen = []
+    while key in scripts and key not in seen:
+        if "pre" + key in scripts or "post" + key in scripts:
+            return
+        seen.append(key)
+        cmd = scripts[key]
+        if not isinstance(cmd, str):
+            return
+        alias = re.fullmatch(
+            r"(?:npm run|pnpm(?: run)?|yarn(?: run)?|node --run) ([a-z][a-z0-9:_-]*)",
+            cmd,
+        )
+        if not alias:
+            return seen, cmd
+        key = alias[1]
+
+
+def web_entry_script(pkg, key):
+    deps = {
+        k
+        for group in ("dependencies", "devDependencies")
+        for k, v in pkg.get(group, {}).items()
+        if isinstance(v, str) and v
+    }
+    chain = web_entry_chain(pkg.get("scripts", {}), key)
+    if not chain:
+        return
+    names, cmd = chain
+    port = 3000
+    next_app = re.fullmatch(
+        r"next dev(?: (--turbo|--turbopack|--webpack))?(?: (?:-p |--port[ =])([1-9][0-9]{3,4}))?",
+        cmd,
+    )
+    if next_app and {"next", "react", "react-dom"} <= deps:
+        port = int(next_app[2] or port)
+        if 1024 <= port <= 65535:
+            args = [
+                "next",
+                "dev",
+                *([next_app[1]] if next_app[1] else []),
+                "--hostname",
+                "0.0.0.0",
+                "--port",
+                str(port),
+            ]
+            return names, "next-dev", args, port
+        return
+    if "tsx" not in deps:
+        return
+    source = re.fullmatch(
+        r"(tsx(?: watch)?|node --import[ =]tsx) (?:\./)?((?:[\w.-]+/)*[\w.-]+\.(?:ts|mts|cts))",
+        cmd,
+    )
+    if not source or not web_entry_path(source[2]):
+        return
+    return names, "ts-service", ["node", "--import=tsx", "./" + source[2]], None
+
+
+def web_entry_option(root, directory, key):
+    if key not in ("start", "dev", "serve", "start:dev", "dev:server", "start:server"):
+        return
+    if directory != "." and not web_entry_path(directory):
+        return
+    root = root.resolve(strict=True)
+    member = Path(directory)
+    files = {}
+
+    def take(path):
+        rel = path.as_posix()
+        content = web_entry_file(root, rel)
+        files[rel] = hashlib.sha256(content).hexdigest()
+        return content
+
+    package = json.loads(
+        take(member / "package.json"), object_pairs_hook=web_entry_object
+    )
+    logical = web_entry_script(package, key)
+    if not logical:
+        return
+    names, runtime, argv, port = logical
+    if "db:init" in package["scripts"]:
+        # A separate installation plan is needed. Never implicitly skip or run it.
+        return
+    if runtime == "next-dev":
+        choices = sorted(
+            name + "/" + leaf + "." + ext
+            for name, leaf in (
+                ("src/app", "layout"),
+                ("app", "layout"),
+                ("src/pages", "index"),
+                ("pages", "index"),
+            )
+            for ext in ("js", "ts", "tsx", "jsx")
+            if (root / member / name / (leaf + "." + ext)).is_file()
+        )
+        if not choices:
+            return
+        for item in choices:
+            take(member / item)
+    else:
+        data = take(member / argv[-1]).decode("utf-8-sig")
+        if not re.search(r"\bprocess\.env\.PORT\b", data) or not re.search(
+            r"\.listen\s*\(", data
+        ):
+            return
+        port = 8080
+    # Only consider a lock at the declaring package or an explicitly locked npm member.
+    local = [n for n in WEB_ENTRY_LOCKS if (root / member / n).exists()]
+    if len(local) > 1:
+        return
+    installation = member
+    if directory != ".":
+        for ancestor in member.parents:
+            if not (root / ancestor / "package.json").is_file():
+                continue
+            parent = json.loads(
+                web_entry_file(root, (ancestor / "package.json").as_posix()),
+                object_pairs_hook=web_entry_object,
+            )
+            if (
+                parent.get("workspaces")
+                or (root / ancestor / "pnpm-workspace.yaml").exists()
+            ):
+                if local or ancestor != Path(".") or not parent.get("workspaces"):
+                    return
+                local = [n for n in WEB_ENTRY_LOCKS if (root / n).exists()]
+                if (
+                    local != ["package-lock.json"]
+                    or directory
+                    not in json.loads(
+                        take(Path(local[0])), object_pairs_hook=web_entry_object
+                    )["packages"]
+                ):
+                    return
+                take(Path("package.json"))
+                installation = ancestor
+                break
+    if len(local) != 1:
+        return
+    take(installation / local[0])
+    return {
+        "kind": "web_entry",
+        "protocol": 1,
+        "directory": directory,
+        "launcher": key,
+        "chain": names,
+        "runtime": runtime,
+        "argv": argv,
+        "port": port,
+        "installation": installation.as_posix(),
+        "lock": local[0],
+        "files": files,
+        "purpose": "isolated_observation",
+        "parity": "unverified",
+    }
+
+
+# END WEB ENTRY GRAMMAR
+
+
+def check_web_entry(env,row,act,root=None):
+    check(set(act)=={"kind","protocol","directory","launcher","chain","runtime","argv","port",
+                      "installation","lock","files","purpose","parity"} and act["kind"]=="web_entry" and
+          type(act["protocol"]) is int and act["protocol"]==1 and act["purpose"]=="isolated_observation"
+          and act["parity"]=="unverified" and act["lock"] in WEB_ENTRY_LOCKS
+          and act["launcher"] in ("start","dev","serve","start:dev","dev:server","start:server")
+          and act["chain"][0]==act["launcher"] and len(set(act["chain"]))==len(act["chain"])
+          and all(re.fullmatch(r"[a-z][a-z0-9:_-]*",x) for x in act["chain"]),
+          "服务选择不符合隔离入口约定")
+    app,inst=act["directory"],act["installation"]
+    check(all(x=="." or web_entry_path(x) for x in (app,inst)) and inst in (".",app)
+          and (inst==app or act["lock"]=="package-lock.json") and
+          all(web_entry_path(n) and re.fullmatch("[a-f0-9]{64}",h) for n,h in act["files"].items()),
+          "入口指向未审核目录")
+    files={(Path(app)/"package.json").as_posix(), (Path(inst)/"package.json").as_posix(),
+           (Path(inst)/act["lock"]).as_posix()}
+    port,argv=act["port"],act["argv"]
+    check(type(port)is int and 1024<=port<=65535 and type(argv)is list,
+          "服务端口或启动参数类型错误")
+    if act["runtime"]=="ts-service":
+        check(port==8080 and len(argv)==3 and argv[:2]==["node","--import=tsx"]
+              and re.fullmatch(r"\./(?:[\w.-]+/)*[\w.-]+\.(?:ts|mts|cts)",argv[2])
+              and web_entry_path(argv[2][2:]),"TypeScript 服务命令不符合声明")
+        files.add((Path(app)/argv[2]).as_posix())
+        check(set(act["files"])==files,"服务脚本与入口文件未绑定")
+    else:
+        extra=set(act["files"])-files
+        check(act["runtime"]=="next-dev" and argv[:2]==["next","dev"]
+              and argv[2:-4] in ([],["--turbo"],["--turbopack"],["--webpack"])
+              and argv[-4:]==["--hostname","0.0.0.0","--port",str(port)]
+              and files<=set(act["files"]) and extra
+              and all(re.fullmatch(r"(?:src/)?(?:app/layout|pages/index)\.(?:js|ts|tsx|jsx)",
+                                    Path(n).relative_to(app).as_posix()) for n in extra),
+              "站点缺少布局或页面入口")
+    if root is not None:
+        check(digest(web_entry_option(root,app,act["launcher"]))==digest(act),
+              "服务运行入口、清单或依赖锁与源码不同")
+    if row["state"]!="ready":
+        check(row["state"]=="blocked" and not row.get("response"),"未成功启动却标记为就绪")
+        return
+    live=row["processes"]
+    services=env["services"]
+    required={"application","yz-edge"}
+    check(len(live)==len(services)==2 and {r["service"] for r in live}=={r["name"] for r in services}==required
+          and all(r["running"] is True and r["oom"] is False and r["exit_code"]==0 for r in live)
+          and row["response"]==env["ready"] and row["response"]["application"]=="application"
+          and not row["response"].get("ui"),"未核实服务和网关进程或 HTTP 响应")
+    ready=row["response"]
+    history=env["readiness_history"][-1]
+    status=ready.get("status")
+    if ready.get("partial"):
+        observed=status==200 and any(x.get("path")==ready.get("probe") and x.get("status")==200
+                    and x.get("usable") is True for x in env.get("fallback_probes",[]))
+    else:
+        observed=ready.get("probe")=="/" and history.get(str(status),0)>0 and (
+            status==200 or status in (301,302,303,307,308) and history.get("redirect_200",0)>0
+                 and history.get("landing",{}).get("status")==200)
+    check(observed,"服务入口及重定向缺少相符的探测记录")
+    service=next(s for s in services if s["name"]=="application")
+    check(service["source_readonly"] is True and service["entry"]==" ".join(argv)
+          and service["workdir"]==app and service["port"]==port and service["declaration"]==digest(act)
+          and service["mode"]==act["runtime"] and service["parity"]=="unverified",
+          "试运行与选中声明不匹配")
+    trial=row["trial"]
+    packages=env["dependencies"][trial["dep_start"]:trial["dep_end"]]
+    check(any(dep["stack"]=="js" and dep.get("image")==service["image"] and act["lock"] in dep["files"]
+              and "package.json" in dep["files"]
+              and (Path(app).relative_to(inst)/"package.json").as_posix() in dep["files"] for dep in packages),
+          "服务镜像与本次锁文件安装记录不匹配")
+
+
 def verify_recovery_trial(env, row, action):
     kind=action["kind"]
     services=env.get("services",[])
@@ -6662,6 +6944,9 @@ def verify_recovery_trial(env, row, action):
         check(row["state"]==("seeded" if changed else "unconfirmed"),"未核实基础数据变化")
         return
     check(row["state"] not in {"seeded","present","unconfirmed"},"初始化记录指向其他操作")
+    if kind=="web_entry":
+        check(trial,"缺少服务执行区间")
+        check_web_entry(env,row,action)
     if not trial and kind not in ("declared_listener","doctrine_migrate","isolated_build_tools","source_wheel"):return
     check(isinstance(trial, dict), "未保存恢复执行区间")
     deps=env["dependencies"]
@@ -7422,6 +7707,8 @@ def verify_deployment_sources(root,p):
         n=row.get("selection",{}).get("choice")
         if not n:continue
         opt=numbered(row["options"],n)
+        if opt["kind"]=="web_entry":
+            check_web_entry(env,row,opt,root)
         if opt["kind"]=="reference_group":
             verify_reference_sources(root,opt)
         if opt["kind"]=="fixture_member":
