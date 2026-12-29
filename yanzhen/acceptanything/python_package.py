@@ -270,7 +270,7 @@ class Package:
     def key(self):
         return (
             self.manifest
-            + b"\0python-package-profiles-v1\0"
+            + b"\0python-hash-verified-wheel-v1\0"
             + json.dumps([self.profile, self.requires, self.version]).encode()
         )
 

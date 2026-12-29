@@ -214,7 +214,7 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
     if git_archive:
         key, files, pins, staged = git_archive
     elif kind == "py":
-        from . import python_package
+        from . import python_package, python_wheels
 
         package = python_package.resolve(root, runtime=python_runtime)
         key, files = package.key, {"requirements.txt": package.manifest}
@@ -367,6 +367,10 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
             key += b"offline-node-gyp-v1" + files["package.json"]
     tag = "yz-deps:" + kind + "-" + hashlib.sha256(key).hexdigest()[:12]
     image = local(tag)
+    if kind == "py" and image and not python_wheels.verify_cached(
+        image=image, files=files, record=record, profile=package.profile
+    ):
+        image = None
     if modules and image:
         try:
             go_material.recheck(image, files, modules, record)
@@ -539,12 +543,19 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
                     return npm_time.restore(**recovery,build=(tmp,ci_recipe,platform))
                 from .restoration import locked_source, offline_build
 
-                archive = locked_source(root, reason) if kind == "py" else None
-                if not archive:
-                    raise ValueError("依赖构建未完成 " + reason)
-                (Path(tmp) / "Dockerfile").write_text(offline_build(recipe, archive))
-                record.append(dict(stack=kind, source="offline-wheel", archive=archive))
-                call("build", *platform, "--pull=false", "-t", tag, tmp, timeout=400)
+                # Only a Python failure on a declared exact release may reach
+                # isolated source recovery. Lock ownership stays with the resolver.
+                recovered = kind == "py" and python_wheels.recover(
+                    root=root, reason=reason, files=files, recipe=recipe,
+                    command=command, record=record, profile=package.profile,
+                )
+                if not recovered:
+                    archive = locked_source(root, reason) if kind == "py" else None
+                    if not archive:
+                        raise ValueError("依赖构建未完成 " + reason)
+                    (Path(tmp) / "Dockerfile").write_text(offline_build(recipe, archive))
+                    record.append(dict(stack=kind, source="offline-wheel", archive=archive))
+                    call("build", *platform, "--pull=false", "-t", tag, tmp, timeout=400)
             if addons:
                 record.append(dict(stack="js",source="offline-native",packages=addons))
             image = local(tag)
