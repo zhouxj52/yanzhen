@@ -111,8 +111,8 @@ def removable_container():
                 raise ValueError("隔离容器清理失败：" + name)
 
 
-def production_webpack_memory():
-    """Prefer a larger compiler allowance only on a sufficiently provisioned daemon."""
+def engine_memory():
+    """Read the daemon capacity, never the potentially different client host."""
     total = None
     try:
         result = docker("info", "--format", "{{.MemTotal}}", capture=True, check=False, timeout=10)
@@ -121,13 +121,26 @@ def production_webpack_memory():
             total = int(raw)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
+    return total
+
+
+def production_webpack_memory():
+    """Prefer a larger compiler allowance only on a sufficiently provisioned daemon."""
+    total = engine_memory()
     # At 8.4 GiB and above, leave at least 1.9 GiB outside this worker.
     large = total is not None and total * 10 >= 84 * (1 << 30)
     return {"engine_bytes": total, "memory_mib": 6656 if large else 5000}
 
 
 @contextmanager
-def workspace(source, image, *, compile_tools=False, pytest_events=None, go_compile=False, node_compile=False, long_tests=False, large_build=False, private_network=None, build_cache=None, watch_build=False, php_events=False, loopback=None, shared=(), webpack_budget=None):
+def workspace(source, image, *, compile_tools=False, pytest_events=None, go_compile=False, node_compile=False, long_tests=False, large_build=False, private_network=None, build_cache=None, watch_build=False, php_events=False, loopback=None, shared=(), webpack_budget=None, go_budget=None):
+    if go_budget is not None:
+        from .go_budget import plan
+        if (type(go_budget) is not dict or go_budget or not (compile_tools and go_compile and long_tests)
+                or node_compile or pytest_events or php_events or large_build or watch_build
+                or private_network is not None or shared or webpack_budget is not None or build_cache is not None):
+            raise ValueError("Go 自测预算仅限隔离的原生测试工作区")
+        go_budget.update(plan(engine_memory(), loopback is not None))
     if webpack_budget is not None:
         if (type(webpack_budget) is not dict or webpack_budget or
                 not (compile_tools and node_compile and large_build and watch_build and long_tests)
@@ -150,6 +163,11 @@ def workspace(source, image, *, compile_tools=False, pytest_events=None, go_comp
                 replacements.update({"--memory=384m":"--memory=3500m","/tmp:rw,nosuid,nodev,size=128m,mode=1777":"/tmp:rw,exec,nosuid,nodev,size=2000m,mode=1777"})
             if go_compile or large_build:
                 replacements.update({"--memory=384m":"--memory=5000m","/tmp:rw,nosuid,nodev,size=128m,mode=1777":"/tmp:rw,exec,nosuid,nodev,size=3800m,mode=1777"})
+            if go_budget:
+                replacements["--memory=384m"] = f"--memory={go_budget['memory_mib']}m"
+                replacements["/tmp:rw,nosuid,nodev,size=128m,mode=1777"] = (
+                    f"/tmp:rw,exec,nosuid,nodev,size={go_budget['tmpfs_mib']}m,mode=1777"
+                )
             if webpack_budget:
                 replacements["--memory=384m"] = "--memory=" + str(webpack_budget["memory_mib"]) + "m"
             limits = [replacements.get(arg, arg) for arg in LIMITS]

@@ -269,14 +269,22 @@ def decide(state, directory, bundle, run, coverage):
     for task in tasks:
         report = task.get("report")
         key = task["id"].removeprefix("native-")
-        if plan.get("go_event_contract") and report and (
+        if report and ("go_event_contract" in plan or "go_execution_protocol" in plan) and (
             key == "go-test" or key in plan["project"].get("go_modules", {})
         ):
             require(
                 report.get("format") == "go-test-json"
-                and report.get("event_contract") == plan["go_event_contract"] == "terminal-v2",
+                and report.get("event_contract") == plan.get("go_event_contract") == "terminal-v2",
                 "Go 自测报告与冻结的事件版本不符",
             )
+            if "go_execution_protocol" in plan or "go_execution" in report:
+                from ..verifyagent.go_budget import PROTOCOL, valid_execution
+
+                require(
+                    plan.get("go_execution_protocol") == PROTOCOL
+                    and valid_execution(report, linked=key in plan["project"].get("local_suites", {})),
+                    "Go 自测命令或资源凭证与冻结方案不符",
+                )
     if run and bundle and coverage:
         tasks.extend(business(bundle, run, coverage))
     rules = gates.evaluate(plan["rules"], tasks) if tasks and plan["rules"] else []

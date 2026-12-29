@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 
+from ..verifyagent.go_budget import COMMAND, valid_execution
 from ..verifyagent.schema import digest
 from .runtime_observation import compare
 
@@ -51,6 +52,7 @@ def commitment(report):
                 "metrics",
                 "tests",
                 "parents",
+                *(("go_execution",) if "go_execution" in report else ()),
             )
         }
     )
@@ -89,11 +91,15 @@ def closed(report):
                         "event_index",
                         "accounting_sha256",
                         "resources",
+                        "go_execution",
                     )
                 )
             )
         )
     try:
+        if "go_execution" in report or report.get("command") == list(COMMAND):
+            if not valid_execution(report):
+                return False
         count = counts(report)
         resources = report["resources"]
         recomputed = compare(resources.get("before"), resources.get("after"))

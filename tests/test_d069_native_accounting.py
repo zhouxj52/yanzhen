@@ -368,7 +368,16 @@ def test_old_artifact_retains_its_decision_and_unknown_counts():
 
 
 def test_mixed_native_workflow_projection_and_policy(monkeypatch, tmp_path):
+    from yanzhen.verifyagent import go_budget
+
     report = run_report(resources=compare(3, 4))
+    report["command"] = list(go_budget.COMMAND)
+    report["go_execution"] = {
+        "protocol": go_budget.PROTOCOL, "budget": go_budget.plan(None, False),
+        "memory_before": None, "memory_after": None, "stdout_bytes": len(sample()),
+        "stderr_bytes": 0, "stderr_sha256": hashlib.sha256(b"").hexdigest(),
+    }
+    report["accounting_sha256"] = go_accounting.commitment(report)
     job = object.__new__(workflow.Job)
     job.auto = False
     job.directory = tmp_path
@@ -390,6 +399,7 @@ def test_mixed_native_workflow_projection_and_policy(monkeypatch, tmp_path):
     s = job.state
     s["approval"] = {"digest": s["digest"], "approved": True}
     assert s["plan"]["go_event_contract"] == "terminal-v2"
+    assert s["plan"]["go_execution_protocol"] == go_budget.PROTOCOL
     asyncio.run(job.step("native"))
     assert s["stages"][0]["status"] == "blocked"
     assert [g["kind"] for g in s["gaps"]] == [
@@ -436,6 +446,10 @@ def test_mixed_native_workflow_projection_and_policy(monkeypatch, tmp_path):
     counters["package_errors"] = 0
     with pytest.raises(ValueError):
         REVIEW["verify_projection"](s, files)
+    execution = report.pop("go_execution")
+    with pytest.raises(ValueError):
+        bridge.decide(s, tmp_path, None, None, {})
+    report["go_execution"] = execution
     report["event_contract"] = "terminal-v1"
     with pytest.raises(ValueError):
         bridge.decide(s, tmp_path, None, None, {})

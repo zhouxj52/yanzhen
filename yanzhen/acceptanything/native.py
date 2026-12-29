@@ -531,12 +531,14 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
         from . import build_cache, local_suites
         database = isolated_pytest(project, providers) if providers else isolated_database(
             project,source/subdir,bind_db, **({"php_profile":php_profile} if php_profile else {}))
+        go_budget = {} if runner == "go-test" else None
         with local_suites.start(source, project, task) as trial, build_cache.prepare(source / subdir, enabled=runner.startswith("npm-build")) as (mount, web_assets), database as db, workspace(
             source,
             image,
             private_network=db["network"] if db else None,
             **({"loopback":trial["container"], "shared":trial["shared"]} if trial else {}),
             go_compile=runner == "go-test",
+            **({"go_budget": go_budget} if go_budget is not None else {}),
             **({"php_events": True} if pest_events else {}),
             long_tests=django or bool(providers) or bool(php_profile) or runner=="go-test"
             or isinstance(node_suite, dict)
@@ -646,11 +648,17 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
             if runner == "go-test":
                 if trial:
                     common = ("exec", *trial["client"], *common[1:])
-                common = ("exec", "-e", "GOMEMLIMIT=1400MiB", *common[1:])
-                command = ["go", "test", "-p=1", "-json", "-mod=readonly", "./..."]
+                from ..verifyagent.go_budget import COMMAND
                 from .native_progress import go_execute
+
+                require(go_budget, "Go 测试缺少隔离工作区预算")
+                common = (
+                    "exec", "-e", f"GOMEMLIMIT={go_budget['gomemlimit_mib']}MiB",
+                    "-e", f"GOMAXPROCS={go_budget['gomaxprocs']}", *common[1:],
+                )
+                command = list(COMMAND)
                 try:
-                    result = go_execute(container, common, command, image)
+                    result = go_execute(container, common, command, image, budget=go_budget)
                 except ValueError as exc:
                     cause = exc.__cause__
                     if not isinstance(cause, subprocess.TimeoutExpired) or not hasattr(cause, "go_report"):

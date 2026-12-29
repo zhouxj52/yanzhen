@@ -12610,8 +12610,10 @@ def verify_module_scopes(tasks, project, deps, source):
         if report:
             check(report["format"]=="go-test-json" and report["image"] == facts["image"]
                   and report.get("module")==facts and report.get("workdir")==directory
-                  and report["command"]==["go","test","-p=1","-json","-mod=readonly","./..."],
+                  and report["command"] == go_suite_command("go_execution" in report),
                   "Go 模块报告与冻结计划不一致")
+            if "go_execution" in report:
+                verify_go_execution(report)
         if source is not None:
             test_files=[]
             root = Path(source)
@@ -19569,6 +19571,58 @@ def verify_node_phases(report):
     )
 
 
+def go_suite_command(fresh):
+    """Old archives ran the package list once without disabling the test result cache."""
+    return ["go", "test", "-p=1", *(["-count=1"] if fresh else []), "-json", "-mod=readonly", "./..."]
+
+
+def verify_go_execution(report):
+    """Recompute the envelope independently of the runner and the reported counters."""
+    record = report["go_execution"]
+    check(
+        report["command"] == go_suite_command(True)
+        and isinstance(record, dict)
+        and set(record) == {
+            "protocol", "budget", "memory_before", "memory_after",
+            "stdout_bytes", "stderr_bytes", "stderr_sha256",
+        }
+        and record["protocol"] == "go-native/v1"
+        and isinstance(record["budget"], dict),
+        "Go 自测命令或资源凭证无效",
+    )
+    budget = record["budget"]
+    total, linked = budget.get("engine_bytes"), budget.get("linked")
+    check(type(linked) is bool and (total is None or type(total) is int and 0 < total < 10**20),
+          "Go 资源上限来源无效")
+    memory = 5000
+    if total is not None:
+        available = total // 1048576 - 3800 * int(linked)
+        memory = min(5000, max((available + 1) // 2, available - 2048))
+    tmpfs = memory * 76 // 100
+    check(
+        memory >= 384 and digest(budget) == digest(dict(
+            engine_bytes=total, linked=linked, memory_mib=memory, tmpfs_mib=tmpfs,
+            gomemlimit_mib=(memory - tmpfs) * 3 // 4, gomaxprocs=1 + int(memory >= 4096),
+        )),
+        "Go 内存盘、并发或运行时预算不符",
+    )
+    for key in ("memory_before", "memory_after"):
+        sample = record[key]
+        check(sample is None or (
+            isinstance(sample, dict) and set(sample) == {"current_bytes", "peak_bytes", "tmp_used_bytes"}
+            and all(type(n) is int and 0 <= n < 2**64 for n in sample.values())
+        ), "Go 内存观测不符")
+    outputs = [(record["stdout_bytes"], report["output_sha256"])]
+    if record["stderr_bytes"] is not None or record["stderr_sha256"] is not None:
+        outputs.append((record["stderr_bytes"], record["stderr_sha256"]))
+    for size, value in outputs:
+        check(type(size) is int and size >= 0 and isinstance(value, str)
+              and re.fullmatch("[0-9a-f]{64}", value)
+              and (size == 0) == (sha(b"") == value), "Go 输出大小或摘要不符")
+    check(record["stdout_bytes"] or not report["event_count"] and not report["packages"],
+          "空输出不能包含 Go 测试结果")
+
+
 def verify_go_ledger(report, index):
     """Reconstruct independent counters from run references, package events and cgroup snapshots."""
     required = {
@@ -19589,12 +19643,18 @@ def verify_go_ledger(report, index):
         "tests",
         "parents",
     }
+    if "go_execution" in report:
+        required.add("go_execution")
+    else:
+        check(report.get("command") != go_suite_command(True), "缺少 Go 自测资源凭证")
     check(
         required <= report.keys()
         and re.fullmatch("[0-9a-f]{64}", report["output_sha256"])
         and report.get("accounting_sha256") == digest({k: report[k] for k in required}),
         "Go 自测原件摘要与事件记录不符",
     )
+    if "go_execution" in report:
+        verify_go_execution(report)
     log = report["event_index"]
     check(
         set(log) == {"observed_packages", "started", "stream_valid", "timed_out", "timeout"}
@@ -19735,6 +19795,9 @@ def verify_go_ledger(report, index):
 def reviewed_go_counts(tasks, plan):
     counts = Counter()
     contract = plan.get("go_event_contract")
+    fresh = "go_execution_protocol" in plan
+    check(not fresh or (plan["go_execution_protocol"] == "go-native/v1" and contract == "terminal-v2"),
+          "未知 Go 执行协议")
     project = plan.get("project") or {}
     check(
         "go_event_contract" not in plan or contract == "terminal-v2", "未知 Go 事件版本"
@@ -19751,8 +19814,8 @@ def reviewed_go_counts(tasks, plan):
                 and report.get("format") == "go-test-json"
                 and task["state"] == "completed"
                 and task.get("report_ref") == "native.json"
-                and report["command"]
-                == ["go", "test", "-p=1", "-json", "-mod=readonly", "./..."]
+                and ("go_execution" in report) == fresh
+                and report["command"] == go_suite_command(fresh)
                 and report["image"] == project["runners"][runner],
                 "Go 报告不符合冻结方案",
             )
@@ -19760,6 +19823,9 @@ def reviewed_go_counts(tasks, plan):
             continue
         check(go_task and contract == "terminal-v2", "Go 事件未绑定到冻结方案")
         row = verify_go_events(report)
+        if fresh:
+            check(report["go_execution"]["budget"]["linked"] is (runner in project.get("local_suites", {})),
+                  "Go 原生测试关联服务与预算不符")
         delta = row.pop("oom_kill_delta")
         counts.update(row)
         counts["suites"] += 1
@@ -19821,10 +19887,15 @@ def reviewed_go_scopes(tasks):
         if r.get("format") != "go-test-json" or "event_contract" not in r:
             continue
         counts = r.get("accounting") or {}
+        measured = {}
+        if "go_execution" in r:
+            verify_go_execution(r)
+            measured["execution"] = r["go_execution"]
         results.append(
             dict(
                 id=task["id"],
                 contract=r["event_contract"],
+                **measured,
                 complete=r["complete"],
                 recorded_tests=len(r["tests"]),
                 test_outcomes=dict(Counter(v["status"] for v in r["tests"])),
@@ -19843,7 +19914,7 @@ def reviewed_go_scopes(tasks):
 
 def verify_go_events(report):
     if report.get("event_contract") != "terminal-v2" and report.get("format") == "go-test-json":
-        check(not {"resources", "accounting", "event_index", "accounting_sha256"} & report.keys(),
+        check(not {"resources", "accounting", "event_index", "accounting_sha256", "go_execution"} & report.keys(),
               "旧版 Go 报告不能附带新版计数")
     if "event_contract" not in report:
         return

@@ -181,22 +181,79 @@ def go_compile_units(container):
     return 0
 
 
-def go_execute(container, common, command, image, *, idle=600, interval=15):
-    """Renew on a new compilation high-water mark or terminal records only. Preserve stdout, exit status and all skipped cases."""
-    import tempfile
+def go_memory_sample(container):
+    """Measure cgroup v2 for this container and used blocks on its private tmpfs.
 
+    The peak is for the container lifetime, not an individual test. Missing
+    counters are unknown. Never forward output from guest utilities.
+    """
+    try:
+        result = docker(
+            "exec", container, "sh", "-ec",
+            "cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak; "
+            "df -kP /tmp | awk 'NR==2 {print $3}'",
+            capture=True, check=False, timeout=8,
+        )
+        if result.returncode or not re.fullmatch(
+            rb"[0-9]{1,19}\n[0-9]{1,19}\n[0-9]{1,16}\n?", result.stdout
+        ):
+            return None
+        current, peak, used_kib = map(int, result.stdout.splitlines())
+        return dict(current_bytes=current, peak_bytes=peak, tmp_used_bytes=used_kib * 1024)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def go_execute(container, common, command, image, *, budget=None, idle=600, interval=15):
+    """Renew on a new compilation high-water mark or terminal records only. Preserve stdout, exit status and all skipped cases."""
+    import hashlib
+    import tempfile
+    import threading
+
+    from ..verifyagent.go_budget import PROTOCOL
+    from .go_accounting import commitment
     from .native import go_report
     from .runtime_observation import compare, memory_events
 
+    def drain_stderr(pipe):
+        # Stream diagnostic bytes separately. Never keep guest logs or secrets
+        # in the evidence bundle, memory, or an extra unbounded scratch file.
+        size = 0
+        sha = hashlib.sha256()
+        try:
+            for chunk in iter(lambda: pipe.read(65536), b""):
+                size += len(chunk)
+                sha.update(chunk)
+        except (OSError, ValueError):
+            # A broken diagnostic pipe is not a zero-length stream. Preserve
+            # received test events even if the auxiliary measurement failed.
+            execution.update(stderr_bytes=None, stderr_sha256=None)
+        else:
+            execution.update(stderr_bytes=size, stderr_sha256=sha.hexdigest())
+
+    if budget is not None:
+        execution = {
+            "protocol": PROTOCOL,
+            "budget": budget,
+            "memory_before": go_memory_sample(container),
+        }
     # The Go command can outlive a killed test child and return 1 instead of 137.
     before = memory_events(container, runner=docker)
 
     def collect(stream, code, *, timeout=None):
         resources = compare(before, memory_events(container, runner=docker))
+        if budget is not None:
+            reader.join()
+            execution["memory_after"] = go_memory_sample(container)
         stream.seek(0)
-        return go_report(
+        report = go_report(
             stream, code, command, image, resources=resources, timeout=timeout
         )
+        if budget is not None:
+            execution["stdout_bytes"] = stream.tell()
+            report["go_execution"] = execution
+            report["accounting_sha256"] = commitment(report)
+        return report
 
     with (
         tempfile.NamedTemporaryFile() as log,
@@ -205,9 +262,12 @@ def go_execute(container, common, command, image, *, idle=600, interval=15):
             ["docker", *common, *command],
             stdin=subprocess.DEVNULL,
             stdout=log,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE if budget is not None else subprocess.DEVNULL,
         ) as proc,
     ):
+        if budget is not None:
+            reader = threading.Thread(target=drain_stderr, args=(proc.stderr,), daemon=True)
+            reader.start()
         previous = started = time.monotonic()
         seen = set()
         compiled = 0

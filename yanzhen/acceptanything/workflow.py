@@ -17,6 +17,7 @@ from .. import store
 from ..verifyagent import repository as repo
 from ..verifyagent import source_workflow as sdk_runtime
 from ..verifyagent.examples import SAVE_REQUIREMENT, persistence
+from ..verifyagent.go_budget import PROTOCOL as GO_EXECUTION_PROTOCOL
 from ..verifyagent.planning import ModelUnavailable, draft
 from ..verifyagent.projects import MANAGED_ORIGINS
 from ..verifyagent.replay import reduce_run
@@ -1021,7 +1022,7 @@ class Job:
                 "复验规则发生变化，须重新初验",
             )
         plan = dict(
-            **({"go_event_contract": "terminal-v2"} if any(
+            **({"go_event_contract": "terminal-v2", "go_execution_protocol": GO_EXECUTION_PROTOCOL} if any(
                 key == "go-test" or key in self.project.get("go_modules", {})
                 for key in (self.project or {}).get("runners", {})
             ) else {}),
