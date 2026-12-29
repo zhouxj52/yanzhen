@@ -111,8 +111,30 @@ def removable_container():
                 raise ValueError("隔离容器清理失败：" + name)
 
 
+def production_webpack_memory():
+    """Prefer a larger compiler allowance only on a sufficiently provisioned daemon."""
+    total = None
+    try:
+        result = docker("info", "--format", "{{.MemTotal}}", capture=True, check=False, timeout=10)
+        raw = result.stdout.strip()
+        if not result.returncode and re.fullmatch(rb"[1-9][0-9]{0,19}", raw):
+            total = int(raw)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    # At 8.4 GiB and above, leave at least 1.9 GiB outside this worker.
+    large = total is not None and total * 10 >= 84 * (1 << 30)
+    return {"engine_bytes": total, "memory_mib": 6656 if large else 5000}
+
+
 @contextmanager
-def workspace(source, image, *, compile_tools=False, pytest_events=None, go_compile=False, node_compile=False, long_tests=False, large_build=False, private_network=None, build_cache=None, watch_build=False, php_events=False, loopback=None, shared=()):
+def workspace(source, image, *, compile_tools=False, pytest_events=None, go_compile=False, node_compile=False, long_tests=False, large_build=False, private_network=None, build_cache=None, watch_build=False, php_events=False, loopback=None, shared=(), webpack_budget=None):
+    if webpack_budget is not None:
+        if (type(webpack_budget) is not dict or webpack_budget or
+                not (compile_tools and node_compile and large_build and watch_build and long_tests)
+                or go_compile or php_events or pytest_events or private_network is not None
+                or loopback is not None or shared or build_cache is not None):
+            raise ValueError("生产构建资源仅限独立离线 Webpack 工作区")
+        webpack_budget.update(production_webpack_memory())
     with removable_container() as name:
         limits = LIMITS
         if compile_tools:
@@ -128,6 +150,8 @@ def workspace(source, image, *, compile_tools=False, pytest_events=None, go_comp
                 replacements.update({"--memory=384m":"--memory=3500m","/tmp:rw,nosuid,nodev,size=128m,mode=1777":"/tmp:rw,exec,nosuid,nodev,size=2000m,mode=1777"})
             if go_compile or large_build:
                 replacements.update({"--memory=384m":"--memory=5000m","/tmp:rw,nosuid,nodev,size=128m,mode=1777":"/tmp:rw,exec,nosuid,nodev,size=3800m,mode=1777"})
+            if webpack_budget:
+                replacements["--memory=384m"] = "--memory=" + str(webpack_budget["memory_mib"]) + "m"
             limits = [replacements.get(arg, arg) for arg in LIMITS]
         if large_build:
             # Multi-locale bundles and source maps can exceed available tmpfs.

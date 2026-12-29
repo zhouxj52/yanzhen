@@ -18,7 +18,7 @@ from pathlib import Path
 import esprima
 
 from ..verifyagent.source_runner import docker, workspace
-from . import assets, build_cache
+from . import assets, build_cache, runtime_observation
 from .build_progress import Watch
 from .formats import require
 from .npm_workspace import unique
@@ -567,39 +567,49 @@ sys.stdout.buffer.write(f.read_bytes())
 
 
 def run_step(row, phase, args, *command, watch=None):
-    from .runtime import diagnostic
+    from .native import build_issue
 
     row["phase"] = phase
-    proc = docker(
-        *args,
-        "sh",
-        "-c",
-        '"$@" 2>&1',
-        "invoke",
-        *command,
-        capture=True,
-        check=False,
-        timeout=600 if watch else 180,
-        **({"progress": watch} if watch else {}),
-    )
-    entry = {
-        "phase": phase,
-        "exit_code": proc.returncode,
-        "output_sha256": (watch.output_sha256 if watch else None)
-        or digest(proc.stdout),
-    }
+    container = args[-1]
+    before = runtime_observation.memory_events(container)
+    entry = {"phase": phase, "exit_code": None}
     row["steps"].append(entry)
-    if watch:
-        entry["build_progress"] = watch.receipt()
-    if proc.returncode:
-        match = re.search(
+    try:
+        proc = docker(
+            *args,
+            "sh",
+            "-c",
+            '"$@" 2>&1',
+            "invoke",
+            *command,
+            capture=True,
+            check=False,
+            timeout=600 if watch else 180,
+            **({"progress": watch} if watch else {}),
+        )
+    finally:
+        resources = entry["resources"] = runtime_observation.compare(
+            before, runtime_observation.memory_events(container)
+        )
+        if watch:
+            entry["build_progress"] = watch.receipt()
+    entry.update(
+        exit_code=proc.returncode,
+        output_sha256=(watch.output_sha256 if watch else None) or digest(proc.stdout),
+    )
+    if proc.returncode or resources.get("oom_kill_delta", 0):
+        missing = re.search(
             rb"ModuleNotFoundError: No module named '([A-Za-z0-9_.]+)'", proc.stdout
         )
-        entry["reason"] = (
-            "缺少 Python 模块 " + match[1].decode()
-            if match
-            else diagnostic(proc.stdout)
-        )
+        if resources.get("oom_kill_delta", 0):
+            reason = "构建期间容器发生内存不足终止事件"
+        elif proc.returncode in (137, 143):
+            reason = "构建中断，退出码与进程被终止一致，未确认内存不足"
+        elif missing:
+            reason = "缺少 Python 模块 " + missing[1].decode()
+        else:
+            reason = build_issue(proc.stdout, proc.returncode, resources)
+        entry["reason"] = reason
         raise ValueError("Flask 静态资源构建未完成")
 
 
@@ -678,6 +688,7 @@ def compile_assets(root, schema, files, row):
         row["node"],
         compile_tools=True,
         node_compile=True,
+        webpack_budget=row.setdefault("memory_budget", {}),
         large_build=True,
         watch_build=True,
         long_tests=True,
@@ -870,5 +881,7 @@ def prepare(sb):
             and re.fullmatch(r"[\u4e00-\u9fff A-Za-z_-]+", str(exc))
             else type(exc).__name__
         )
-        sb.issues.append("Flask 静态资源未交付 " + row["phase"])
+        if row["steps"] and row["steps"][-1].get("reason"):
+            row["reason"] = row["steps"][-1]["reason"]
+        sb.issues.append("Flask 静态资源未交付 " + row["phase"] + " " + row["reason"])
         return []

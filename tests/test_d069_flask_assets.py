@@ -13,6 +13,18 @@ import pytest
 
 from yanzhen.acceptanything import flask_assets as fa
 
+
+@pytest.fixture(autouse=True)
+def no_container(monkeypatch):
+    monkeypatch.setattr(fa.runtime_observation, "memory_events", lambda *_: None)
+    monkeypatch.setattr(
+        fa, "docker", lambda *a, **k: pytest.fail("unexpected container")
+    )
+    monkeypatch.setattr(
+        fa, "workspace", lambda *a, **k: pytest.fail("unexpected workspace")
+    )
+
+
 IMAGE = "sha256:" + "c" * 64
 PYTHON = "sha256:" + "b" * 64
 JS = """
@@ -342,3 +354,115 @@ def test_cached_build_must_match_before_reuse(tmp_path, monkeypatch, fault):
     else:
         assert fa.prepare(sb) == expected
         assert sb.info["flask_assets"]["rechecks"] == 1
+
+
+@pytest.mark.parametrize(
+    "code,events,oom",
+    [
+        (137, [3, 4], True),
+        (137, [1, 1], False),
+        (143, [None, None], False),
+        (137, [8, 1], False),
+        (0, [0, 1], True),
+    ],
+)
+def test_memory_kill_requires_new_cgroup_event(
+    tmp_path, monkeypatch, code, events, oom
+):
+    data = iter(({"oom_kill": n} if n is not None else None) for n in events)
+    monkeypatch.setattr(fa.runtime_observation, "memory_events", lambda *_: next(data))
+    monkeypatch.setattr(
+        fa, "docker", lambda *a, **k: SimpleNamespace(returncode=code, stdout=b"")
+    )
+    row = {"steps": []}
+    with pytest.raises(ValueError):
+        fa.run_step(row, "webpack", ("exec", "job"), "webpack")
+    result = row["steps"][0]
+    assert ("内存不足终止事件" in result["reason"]) == oom
+    assert bool(result["resources"].get("oom_kill_delta")) == oom
+    assert result["exit_code"] == code
+
+
+@pytest.mark.parametrize(
+    "total,limit",
+    [
+        (None, 5000),
+        ("invalid", 5000),
+        (8 << 30, 5000),
+        ((84 * (1 << 30)) // 10, 5000),
+        ((84 * (1 << 30)) // 10 + 1, 6656),
+        (18 << 30, 6656),
+    ],
+)
+def test_web_production_budget_retains_isolation_and_limits(
+    tmp_path, total, limit, monkeypatch
+):
+    from yanzhen.verifyagent import source_runner
+
+    calls = []
+
+    def operation(*args, **kwargs):
+        calls.append(args)
+        if args[0] == "info":
+            if total is None:
+                raise ValueError("unavailable")
+            return SimpleNamespace(returncode=0, stdout=str(total).encode())
+        return SimpleNamespace(returncode=0, stdout=b"")
+
+    monkeypatch.setattr(source_runner, "docker", operation)
+    receipt = {}
+    with source_runner.workspace(
+        tmp_path,
+        IMAGE,
+        compile_tools=True,
+        node_compile=True,
+        large_build=True,
+        watch_build=True,
+        long_tests=True,
+        webpack_budget=receipt,
+    ):
+        pass
+    assert receipt["memory_mib"] == limit
+    command = next(cmd for cmd in calls if cmd[0] == "run")
+    assert {
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--cpus=2",
+        "--pids-limit=220",
+        f"--memory={limit}m",
+    } <= set(command)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"go_compile": True},
+        {"private_network": "net"},
+        {"loopback": "net"},
+        {"compile_tools": False},
+        {"watch_build": False},
+        {"long_tests": False},
+        {"node_compile": False},
+        {"webpack_budget": {"memory_mib": 99999}},
+    ],
+)
+def test_web_memory_budget_not_available_for_services_or_tests(
+    tmp_path, monkeypatch, extra
+):
+    from yanzhen.verifyagent import source_runner
+
+    monkeypatch.setattr(
+        source_runner, "docker", lambda *a, **kw: pytest.fail("unexpected worker")
+    )
+    options = {
+        "compile_tools": True,
+        "node_compile": True,
+        "large_build": True,
+        "watch_build": True,
+        "long_tests": True,
+        "webpack_budget": {},
+        **extra,
+    }
+    with pytest.raises(ValueError), source_runner.workspace(tmp_path, IMAGE, **options):
+        pytest.fail("unexpected success")
