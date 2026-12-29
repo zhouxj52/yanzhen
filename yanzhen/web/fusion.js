@@ -1236,6 +1236,10 @@ function explorationPanel(s) {
       ...(r.table_probe.fields?{字段核对:({matched:"同一行两次匹配",difference:"返回字段有差异",unstable:"两次读取不一致",unverified:"未核实"})[r.table_probe.fields],比较字段:r.submitted_fields.fields.map(v=>v.field), ...(r.submitted_fields.clock?{提交时长分钟:r.submitted_fields.clock.minutes}:{})}:{}),
       响应:r.table_probe.observations.map(o=>({状态:o.status,匹配:o.cells?.matches,空白对照:o.cells?.absent,摘要:o.response_sha256}))}))):"")+
     '<p class="muted">探索结果仅供复核，不计入验收通过。</p>'+
+    (groups.some(g=>g.stop==="time_budget")?details("已结束的探索时段",groups.flatMap((g,i)=>g.stop==="time_budget"?[{
+      批次:i+1,秒数:Math.floor(g.window_closed.elapsed_ms/1000),已完成操作:g.operations,
+      尚无业务尝试:g.without_business.length,原因:"已完成当前操作，剩余目标未核验"
+    }]:[])):"")+
     stops.map(r=>{
       const d=r.stop_detail, id=stoppedGoal(r);
       const owner=drafts.get(id) || (r.closure?.scope==="batch" ? "本批剩余目标" :

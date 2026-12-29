@@ -3354,6 +3354,22 @@ def review_view_denial(row,j):
     check(numbered(row["batch"],row["move"]["goal"])==row["goal"], "页面线索目标不符")
 
 
+def review_turn_window(policy, batch):
+    present = "turn_window_s" in policy
+    if present:
+        check(type(policy["turn_window_s"]) is int and policy["turn_window_s"] == 900
+              and policy.get("stop_scope") == 1 and policy.get("drafts"),
+              "探索时段没有冻结授权")
+    if batch["stop"] != "time_budget":
+        check("window_closed" not in batch, "无故标记探索超时")
+        return
+    receipt = batch.get("window_closed")
+    check(present and isinstance(receipt,dict) and set(receipt)=={"elapsed_ms","boundary"}
+          and type(receipt["elapsed_ms"]) is int and receipt["elapsed_ms"]>=policy["turn_window_s"]*1000
+          and receipt["boundary"]=="before_turn" and "error" not in batch,
+          "探索时段或收尾位置不符")
+
+
 def verify_pilot_inputs(policy, discovery, j):
     """Reconstruct the exact sanitized planning request for each decision.
     A matching call id alone cannot validate later edits to a site's state.
@@ -3387,6 +3403,7 @@ def verify_pilot_inputs(policy, discovery, j):
         check(type(policy["navigation_memory"]) is int and policy["navigation_memory"]==1,
               "未知的页面历史版本")
     for index,b in enumerate(j["batches"]):
+        review_turn_window(policy, b)
         previous_views=review_route_history(steps[:cursor]) if has_history else []
         budget=b.get("browser_requests")
         if budget:
@@ -3506,6 +3523,8 @@ def verify_pilot_inputs(policy, discovery, j):
             if not scoped or r["status"] != "stop":
                 history.append({k:r[k] for k in ("actor","action","goal","status","reason","restricted_view","after","http") if k in r})
             cursor+=1
+        if b["stop"] == "time_budget":
+            check(all(step["status"] in ("stop","blocked","executed") for step in steps[cursor-b["decisions"]:cursor]),"在途请求被计作正常时段结束")
         if scoped:
             check(closed == (b["stop"] == "model_stop"), "单项目标暂停不得冒充整批结束")
         if b["stop"]=="model_stop":

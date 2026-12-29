@@ -124,6 +124,7 @@ def mandate(discovery, target, *, detailed=False):
         **({"observation_version": 1} if detailed and (
             discovery.get("reference_data") or discovery.get("test_identities")
             or discovery.get("blueprints")) else {}),
+        **({"turn_window_s": 900} if detailed and discovery.get("blueprints") else {}),
         **({"field_recheck": 1} if detailed and discovery.get("reference_data") else {}),
         **({"role_recheck": 1} if detailed and
            (discovery.get("test_identities") or {}).get("mode") == "paired_read" else {}),
@@ -514,7 +515,7 @@ class Explorer:
         # Old sealed policies must never silently acquire new tools.
         self.reader = None
         self.created_records, self.trail = {}, None
-        for version in ("stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
+        for version in ("turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
             if version not in policy:
                 current.pop(version, None)
         if "record_version" not in policy:
@@ -1012,6 +1013,19 @@ class Explorer:
     def step_key(self, view, action):
         return digest([view["actor"], view["path"], self.public([action])[0]])
 
+    def turn_expired(self, batch):
+        # Check only between turns. The provider and the browser retain their
+        # own transport limits. Never manufacture an unknown write/model result
+        # by cancelling work merely because the exploration window just ended.
+        limit = self.policy.get("turn_window_s")
+        if not limit or not hasattr(self, "_batch_origin"):
+            return False
+        elapsed = int((time.monotonic() - self._batch_origin) * 1000)
+        if elapsed < limit * 1000:
+            return False
+        batch["window_closed"] = {"elapsed_ms": elapsed, "boundary": "before_turn"}
+        return True
+
     async def explore(self, group, j):
         # Navigating away from a view while investigating one goal must not
         # close that view to a later, independent goal. Submission locks,
@@ -1035,6 +1049,8 @@ class Explorer:
         queries = set()
         while True:
             self.lease()
+            if self.turn_expired(j["batches"][-1]):
+                return "time_budget"
             if self.tool.network_budget < 0:
                 return "requests_exhausted"
             if self.policy.get("record_version") == 1:
@@ -1365,6 +1381,8 @@ class Explorer:
                     row["goal_map"] = mapping_digest
             if detailed:
                 row["earlier_obstacles"]=prompt["earlier_obstacles"]
+            if self.turn_expired(j["batches"][-1]):
+                return "time_budget"
             j["steps"].append(row)
             self.save()
             self.model.max_calls += 1
@@ -1720,7 +1738,8 @@ class Explorer:
                 prior_calls = len(self.model.calls)
                 prior_steps = len(j["steps"])
                 try:
-                    async with asyncio.timeout(900):
+                    self._batch_origin = time.monotonic()
+                    async with asyncio.timeout(None if self.policy.get("turn_window_s") else 900):
                         if self.policy.get("request_scope") == "batch":
                             # Quiesce previous pages including polling before issuing
                             # a new allotment. Keep object handles and write locks.
