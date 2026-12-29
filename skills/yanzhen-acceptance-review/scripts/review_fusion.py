@@ -8636,6 +8636,797 @@ def _flask_ready(env, receipt, row, origin, plan):
     )
 
 
+_FAS_JS = r"(?:webpack\.config|(?:[a-zA-Z_][\w-]*/)*[a-zA-Z_][\w-]*)\.[cm]?js"
+_FAS_PY = r"(?:[a-zA-Z_][\w-]*/)*[a-zA-Z_][\w-]*\.py"
+_FAS_JSON = r"[\w-]+\.json"
+_FAS_EXTENSIONS = frozenset(
+    {
+        "html",
+        "css",
+        "js",
+        "mjs",
+        "woff",
+        "woff2",
+        "png",
+        "jpg",
+        "jpeg",
+        "webp",
+        "ico",
+        "svg",
+        "gif",
+        "json",
+        "txt",
+        "wasm",
+        "bcmap",
+        "pfb",
+        "ttf",
+        "otf",
+        "avif",
+        "webmanifest",
+        "gz",
+        "br",
+        "xml",
+        "map",
+        "mp3",
+        "wav",
+        "mp4",
+        "eot",
+        "dat",
+    }
+)
+
+
+def _flask_webpack(schema, source):
+    """Trace literal import paths and static field access. Do not load a JavaScript engine."""
+    files = schema["sources"]
+    (entry,) = [p for p in files if re.fullmatch(r"webpack\.config\.[cm]?js", p)]
+    if source is None:
+        return
+    candidates = [
+        p.name for p in source.glob("webpack.config.*") if p.suffix in {".js", ".mjs", ".cjs"}
+    ]
+    check(candidates == [entry], "Webpack 启动配置不唯一")
+
+    def code(filename):
+        raw = (source / filename).read_text()
+        # Keep string boundaries for literal reads/imports. Strip comments first.
+        token = (
+            r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|"""
+            + chr(96)
+            + r"[^"
+            + chr(96)
+            + "]*"
+            + chr(96)
+            + r"|//[^\n]*|/\*[\s\S]*?\*/"
+        )
+        return re.sub(token, lambda m: " " if m[0].startswith("/") else m[0], raw)
+
+    text = code(entry)
+    imports = re.findall(r"""\bimport\s+(?:[^;]*?\s+from\s*)?['"]\./([^'"]+)['"]""", text)
+    modules = {entry, *[p for p in imports if re.fullmatch(_FAS_JS, p)]}
+    check(modules == {p for p in files if re.fullmatch(_FAS_JS, p)}, "Webpack 引入文件与源码不符")
+    reads = re.findall(r"""\b(?:fs\.)?readFileSync\s*\(\s*['"]\./([\w-]+\.json)['"]""", text)
+    check(reads == [schema["config"]], "Webpack 未读取声明的生成配置")
+
+    def chain(body, name):
+        matches = re.findall(
+            r"""(?<![\w$])['"]?""" + name + r"""['"]?\s*:\s*([\w$]+(?:\s*\.\s*[\w$]+)+)\s*(?=[,}])""",
+            body + "}",
+        )
+        check(len(matches) == 1, "Webpack 输出字段不明确")
+        return re.split(r"\s*\.\s*", matches[0])
+
+    matches = 0
+    for path in modules:
+        text = code(path)
+        if not re.search(r"""\bfrom\s*['"]webpack-manifest-plugin['"]""", text):
+            continue
+        (output,) = re.findall(r"""\boutput['"]?\s*:\s*\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}""", text)
+        (plugin,) = re.findall(r"new\s+WebpackManifestPlugin\s*\(\s*\{([^{}]*)\}", text)
+        (filename,) = re.findall(r"""\bfileName['"]?\s*:\s*['"]([^'"]+)['"]""", plugin)
+        dest = chain(output, "path")
+        url = chain(output, "publicPath")
+        check(
+            dest[1:] == schema["output"]
+            and url[1:] == schema["prefix"]
+            and dest[:-1] == url[:-1]
+            and chain(plugin, "publicPath") == url
+            and filename == schema["manifest"],
+            "Webpack 输出目录、资源前缀与清单定义不一致",
+        )
+        matches += 1
+    check(matches == 1, "缺少唯一的 Webpack 清单插件")
+
+
+def _flask_build_script(schema, source):
+    """Follow the declared generator, routes export and production build in source order."""
+    import ast
+
+    generator = ast.parse((source / schema["generator"]).read_bytes())
+    functions = {n.name: n for n in generator.body if isinstance(n, ast.FunctionDef)}
+    factory = functions[schema["factory"]]
+    check(
+        len(factory.args.args) == len(factory.args.defaults) and not factory.args.kwonlyargs,
+        "构建配置工厂不能无参调用",
+    )
+
+    def assignments(fn):
+        return {
+            n.targets[0].id: n.value
+            for n in fn.body
+            if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
+        }
+
+    def calls(fn, name):
+        return [n for n in ast.walk(fn) if isinstance(n, ast.Call) and ast.unparse(n.func) == name]
+
+    def named(variables, expr):
+        return variables.get(expr.id, expr) if isinstance(expr, ast.Name) else expr
+
+    def value(expr):
+        return expr.value if isinstance(expr, ast.Constant) else None
+
+    def flags(items, variables):
+        if len(items) == 1 and isinstance(items[0], ast.Starred):
+            item = named(variables, items[0].value)
+            if (
+                isinstance(item, ast.Call)
+                and isinstance(item.func, ast.Name)
+                and item.func.id in functions
+            ):
+                seq = [
+                    n
+                    for n in ast.walk(functions[item.func.id])
+                    if isinstance(n, ast.List) and any(value(k) == "--mode" for k in n.elts)
+                ]
+                if len(seq) != 1:
+                    return
+                item = seq[0]
+            if not isinstance(item, ast.List):
+                return
+            items = item.elts
+        return [
+            "production"
+            if isinstance(n, ast.IfExp)
+            and {value(n.body), value(n.orelse)} == {"development", "production"}
+            else value(n)
+            for n in items
+        ]
+
+    candidates = []
+    for fn in functions.values():
+        variables = assignments(fn)
+        for stmt in fn.body:
+            if not isinstance(stmt, ast.With) or len(stmt.items) != 1:
+                continue
+            ctx = stmt.items[0]
+            op = ctx.context_expr
+            if not (
+                isinstance(op, ast.Call)
+                and ast.unparse(op.func) == "open"
+                and op.args
+                and value(named(variables, op.args[0])) == schema["config"]
+                and isinstance(ctx.optional_vars, ast.Name)
+            ):
+                continue
+            for dump in calls(stmt, "json.dump"):
+                if not (
+                    len(dump.args) == 2
+                    and isinstance(dump.args[0], ast.Name)
+                    and ast.unparse(dump.args[1]) == ctx.optional_vars.id
+                ):
+                    continue
+                data = dump.args[0].id
+                ctor = variables.get(data)
+                if not (
+                    isinstance(ctor, ast.Call)
+                    and ast.unparse(ctor.func) == factory.name
+                    and not ctor.keywords
+                    and (
+                        not ctor.args
+                        or len(ctor.args) == len(factory.args.defaults) == 1
+                        and value(factory.args.defaults[0]) == "/"
+                    )
+                ):
+                    continue
+                route, build = [], []
+                for step in calls(fn, "subprocess.check_call"):
+                    if not step.args or step.keywords or not isinstance(step.args[0], ast.List):
+                        continue
+                    args = step.args[0].elts
+                    if (
+                        len(args) >= 4
+                        and ast.unparse(args[0]) == "sys.executable"
+                        and value(args[1]) == schema["emitter"]
+                        and value(args[2]) == "--output"
+                    ):
+                        target = named(variables, args[3])
+                        path = []
+                        while isinstance(target, ast.Subscript):
+                            path.insert(0, value(target.slice))
+                            target = target.value
+                        if (
+                            isinstance(target, ast.Name)
+                            and target.id == data
+                            and path == schema["map_field"]
+                        ):
+                            route.append(step.lineno)
+                    if [value(k) for k in args[:2]] == ["npx", "webpack"]:
+                        tail = args[2:]
+                    elif args and value(args[0]) in ("webpack", "./node_modules/.bin/webpack"):
+                        tail = args[1:]
+                    else:
+                        continue
+                    if flags(tail, variables) == schema["flags"]:
+                        build.append(step.lineno)
+                if len(route) == len(build) == 1 and dump.lineno < route[0] < build[0]:
+                    candidates.append(fn.name)
+    check(len(candidates) == 1, "生成配置、导出路由和生产构建缺少唯一顺序")
+
+
+def _flask_asset_target(schema, option, source):
+    """Link the exported URL map to the selected Flask factory and its manifest."""
+    import ast
+
+    script = ast.parse((source / schema["emitter"]).read_bytes())
+    module, factory = option["entry"][:-2].split(":")
+    aliases = {
+        imp.asname or imp.name
+        for stmt in ast.walk(script)
+        if isinstance(stmt, ast.ImportFrom) and not stmt.level and stmt.module == module
+        for imp in stmt.names
+        if imp.name == factory
+    }
+    check(
+        any(isinstance(node, ast.Attribute) and node.attr == "url_map" for node in ast.walk(script))
+        and any(
+            isinstance(node, ast.Call) and ast.unparse(node.func) in aliases
+            for node in ast.walk(script)
+        ),
+        "路由导出脚本未使用本次 Flask 工厂",
+    )
+    switches = []
+    for node in ast.walk(script):
+        if isinstance(node, ast.If) and not node.orelse:
+            test = re.fullmatch(r"not os\.environ\.get\('([A-Z_]*NO_GIT)'\)", ast.unparse(node.test))
+            if test and any(
+                isinstance(k, ast.List) and k.elts and getattr(k.elts[0], "value", None) == "git"
+                for k in ast.walk(node)
+            ):
+                switches.append(test[1])
+    check(switches == schema["switches"], "无 Git 模式缺少配置依据")
+    app = _flask_module(schema["sources"], module)
+    body = ast.parse((source / app).read_bytes())
+    (path,) = [
+        stmt.value
+        for stmt in ast.walk(body)
+        if isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Subscript)
+        and isinstance(stmt.targets[0].value, ast.Attribute)
+        and stmt.targets[0].value.attr == "config"
+        and getattr(stmt.targets[0].slice, "value", None) == "WEBPACKEXT_MANIFEST_PATH"
+    ]
+    if isinstance(path, ast.Call) and ast.unparse(path.func) in ("os.path.join", "path.join"):
+        literal = "/".join(ast.literal_eval(a) for a in path.args)
+    else:
+        literal = ast.literal_eval(path)
+    check(
+        re.fullmatch(r"(?:[A-Za-z_][\w-]*/)+" + re.escape(schema["manifest"]), literal),
+        "应用静态清单路径不符",
+    )
+    (fn,) = [f for f in body.body if isinstance(f, ast.FunctionDef) and f.name == factory]
+    expr = fn.body[-1].value
+    if isinstance(expr, ast.Name):
+        (expr,) = [
+            k.value
+            for k in fn.body
+            if isinstance(k, ast.Assign)
+            and len(k.targets) == 1
+            and ast.unparse(k.targets[0]) == expr.id
+        ]
+    check(
+        isinstance(expr, ast.Call)
+        and len(expr.args) == 1
+        and all(k.arg not in (None, "root_path") for k in expr.keywords),
+        "静态目录缺少明确的 Flask 构造器",
+    )
+    module = expr.args[0]
+    if isinstance(module, ast.Name) and module.id == "__name__":
+        base = Path(app).parent
+    else:
+        package = ast.literal_eval(module)
+        check(re.fullmatch(r"\w+(?:\.\w+)*", package), "静态资源包名不合规")
+        base = Path(*package.split("."))
+    static = [ast.literal_eval(k.value) for k in expr.keywords if k.arg == "static_folder"]
+    (folder,) = static or ["static"]
+    check(
+        re.fullmatch(r"[a-zA-Z_][\w-]*(?:/[a-zA-Z_][\w-]*)*", folder)
+        and (base / folder / Path(literal).parent).as_posix() == schema["destination"],
+        "静态交付目录与 Flask 构造器不符",
+    )
+
+
+def _flask_asset_schema(schema, option, source, manifest):
+    check(
+        set(schema)
+        == {
+            "protocol",
+            "config",
+            "manifest",
+            "output",
+            "prefix",
+            "generator",
+            "factory",
+            "emitter",
+            "map_field",
+            "flags",
+            "switches",
+            "destination",
+            "sources",
+        }
+        and schema["protocol"] == "flask-webpack/v1"
+        and re.fullmatch(_FAS_JSON, schema["config"], re.ASCII)
+        and re.fullmatch(_FAS_JSON, schema["manifest"], re.ASCII)
+        and re.fullmatch(r"(?:[a-zA-Z_][\w-]*/)+[a-zA-Z_][\w-]*", schema["destination"])
+        and re.fullmatch(_FAS_PY, schema["generator"])
+        and re.fullmatch(_FAS_PY, schema["emitter"])
+        and re.fullmatch(r"[a-zA-Z_]\w*", schema["factory"]),
+        "静态交付声明不完整",
+    )
+    arrays = [schema[k] for k in ("output", "prefix", "map_field")]
+    check(
+        all(isinstance(v, list) and v and all(isinstance(k, str) and k for k in v) for v in arrays)
+        and arrays[0][:-1] == arrays[1][:-1]
+        and isinstance(schema["switches"], list)
+        and len(schema["switches"]) <= 1
+        and all(re.fullmatch("[A-Z_]*NO_GIT", s) for s in schema["switches"]),
+        "静态输出路径、资源前缀或环境选项不合法",
+    )
+    flags = schema["flags"]
+    check(
+        isinstance(flags, list)
+        and len(flags) == len(set(flags))
+        and (
+            (
+                set(flags) - {"--profile", "--progress"} == {"--mode", "production"}
+                and flags.index("production") == flags.index("--mode") + 1
+            )
+            or set(flags) - {"--profile", "--progress"} == {"--mode=production"}
+        ),
+        "非生产 Webpack 构建",
+    )
+    sources = schema["sources"]
+    app = _flask_module(sources, option["entry"].split(":")[0])
+    check(
+        {"package.json", "package-lock.json", schema["generator"], schema["emitter"], app}
+        <= sources.keys()
+        and sources[app] == option["sources"][app]
+        and all(
+            k in ("package.json", "package-lock.json")
+            or re.fullmatch(_FAS_PY, k)
+            or re.fullmatch(_FAS_JS, k)
+            for k in sources
+        )
+        and all(
+            sources[k] == option["sources"][k] for k in (sources.keys() & option["sources"].keys())
+        ),
+        "静态资源输入缺失或对应另一份应用源码",
+    )
+    verify_attested_paths(sources, source)
+    if manifest is not None:
+        check(
+            all(manifest.get(k, {}).get("sha256") == v for k, v in sources.items())
+            and not any(
+                k == schema["destination"] or k.startswith(schema["destination"] + "/")
+                for k in manifest
+            ),
+            "交付源文件与快照不符或静态资源覆盖输入",
+        )
+    if source is not None:
+        source = Path(source).resolve(strict=True)
+        dest = source / schema["destination"]
+        check(
+            all((source / k).resolve(strict=True) == source / k for k in sources)
+            and dest.resolve() == dest
+            and dest.parent.is_dir()
+            and not dest.exists()
+            and not dest.is_symlink(),
+            "不允许覆盖源码或跨链接交付资源",
+        )
+    _flask_webpack(schema, source)
+    if source is not None:
+        packages = read((source / "package-lock.json").read_bytes())["packages"]
+        check(
+            all(
+                "node_modules/" + name in packages
+                for name in ("webpack", "webpack-cli", "webpack-manifest-plugin")
+            ),
+            "生产构建工具链未锁定",
+        )
+        _flask_build_script(schema, source)
+        _flask_asset_target(schema, option, source)
+        return packages
+
+
+def _flask_asset_steps(row):
+    """Validate a prefix of the build pipeline without reclassifying a stopped build."""
+    ready = row["status"] == "ready"
+    phase = row["phase"]
+    stages = {
+        "bindings": 0,
+        "recheck": 0,
+        "config": 1,
+        "routes": 2,
+        "dependencies": 2,
+        "webpack": 3,
+        "export": 3,
+        "manifest": 3,
+        "delivered": 3,
+    }
+    check(
+        phase in stages
+        and row["status"] in ("ready", "blocked")
+        and ready == (phase == "delivered")
+        and (
+            ("reason" not in row)
+            if ready
+            else isinstance(row.get("reason"), str) and bool(row["reason"].strip())
+        ),
+        "静态交付缺少真实终态",
+    )
+    steps = row["steps"]
+    check(
+        isinstance(steps, list)
+        and len(steps) == stages[phase]
+        and [s["phase"] for s in steps] == ["config", "routes", "webpack"][: len(steps)],
+        "构建记录跳过配置、路由或打包",
+    )
+    for i, step in enumerate(steps):
+        code = step["exit_code"]
+        fields = {"phase", "exit_code"}
+        resources = step.get("resources")
+        # Older failure-only receipts predate cgroup accounting. They have no
+        # independent OOM evidence and can never attest a successful delivery.
+        check(
+            isinstance(resources, dict) or (not ready and "resources" not in step), "构建缺少资源观测"
+        )
+        oom = False
+        if resources is not None:
+            fields.add("resources")
+            verify_resource_events({"resources": resources, "complete": ready, "tests": []})
+            if resources["state"] == "observed":
+                check(
+                    set(resources) == {"source", "state", "before", "after", "oom_kill_delta"}
+                    and set(resources["before"]) <= {"oom", "max", "oom_kill", "oom_group_kill"},
+                    "资源观测混入未声明字段",
+                )
+                oom = resources["oom_kill_delta"] > 0
+        if code is not None:
+            fields.add("output_sha256")
+            check(type(code) is int and _flask_sha(step["output_sha256"]), "构建退出码或输出摘要无效")
+        if code is None or code != 0 or oom:
+            check(not ready and phase == step["phase"] and i == len(steps) - 1, "构建失败后仍继续交付")
+            if code is not None:
+                fields.add("reason")
+                reason = step["reason"]
+                check(
+                    isinstance(reason, str)
+                    and reason
+                    and (resources is None or reason == row["reason"])
+                    and (reason == "构建期间容器发生内存不足终止事件") == oom,
+                    "构建异常原因与资源观测不符",
+                )
+        if step["phase"] == "webpack":
+            fields.add("build_progress")
+            p = step["build_progress"]
+            counts = {"elapsed_ms", "pressure_full_ms", "renewals", "files_observed"}
+            check(
+                set(p) == counts | {"phases"}
+                and all(state_tables(p[k]) for k in counts)
+                and p["pressure_full_ms"] <= p["elapsed_ms"]
+                and p["phases"] == sorted(set(p["phases"]))
+                and set(p["phases"])
+                <= {"compile", "compiled", "transform", "check", "render", "finalize"}
+                and p["renewals"] <= p["files_observed"] + len(p["phases"])
+                and bool(p["renewals"]) == bool(p["files_observed"] or p["phases"]),
+                "Webpack 构建时长或进度不符",
+            )
+        check(set(step) == fields, "构建步骤缺少输出或携带越级结果")
+
+    allowed = {"status", "phase", "declaration", "steps"}
+    if not ready:
+        allowed.add("reason")
+    if phase != "bindings" or "node" in row or "python" in row:
+        allowed |= {"node", "python"}
+        check(
+            _flask_image(row["node"]) and _flask_image(row["python"]) and row["node"] != row["python"],
+            "静态打包与 Python 入口使用的镜像无效",
+        )
+    generated = phase in {"dependencies", "webpack", "export", "manifest", "delivered"}
+    if generated or "inputs" in row:
+        allowed |= {"prefix", "inputs", "rule_groups"}
+        inputs = row["inputs"]
+        check(
+            len(steps) >= 2
+            and steps[1]["exit_code"] == 0
+            and not (steps[1].get("resources") or {}).get("oom_kill_delta")
+            and re.fullmatch(r"/(?:[\w-]+/)+", row["prefix"])
+            and positive_id(row["rule_groups"])
+            and len(inputs) == 2
+            and row["declaration"]["config"] in inputs
+            and all(re.fullmatch(_FAS_JSON, k, re.ASCII) and _flask_sha(v) for k, v in inputs.items()),
+            "静态输入、路由分组或本地前缀不符",
+        )
+    if "memory_budget" in row:
+        allowed.add("memory_budget")
+        cap = row["memory_budget"]
+        if cap:
+            total = cap["engine_bytes"]
+            check(
+                set(cap) == {"engine_bytes", "memory_mib"}
+                and (total is None or positive_id(total))
+                and type(cap["memory_mib"]) is int
+                and cap["memory_mib"] == (6656 if total and total * 10 >= 84 * (1 << 30) else 5000),
+                "构建内存与引擎容量不符",
+            )
+        check("inputs" in row and (cap or (phase == "routes" and not ready)), "未完成前置步骤却已编译")
+    elif ready:
+        raise ValueError("构建内存凭据缺失")
+    if len(steps) == 3 or "worker_budget" in row:
+        allowed.add("worker_budget")
+        check(
+            phase in {"dependencies", "webpack", "export", "manifest", "delivered"}
+            and type(row["worker_budget"]["cpu_quota"]) is int,
+            "构建资源出现在错误阶段",
+        )
+        verify_build_assets({"format": "build", "worker_budget": row["worker_budget"]})
+    if ready:
+        allowed |= {
+            "files",
+            "references",
+            "manifest_entries",
+            "unserved_documents",
+            "delivery",
+            "manifest_links",
+            "notice_packages",
+        }
+        if "rechecks" in row:
+            allowed.add("rechecks")
+            check(positive_id(row["rechecks"]), "静态复验次数有误")
+    check(allowed == set(row), "静态交付凭据不完整或失败后冒报可用")
+
+
+def _flask_asset_path(name):
+    p = Path(name)
+    check(
+        p.parts
+        and not p.is_absolute()
+        and p.as_posix() == name
+        and not any(
+            part.startswith(".") or "\\" in part or re.search(r"[\x00-\x1f\x7f]", part)
+            for part in p.parts
+        ),
+        "静态交付路径不在声明目录内",
+    )
+    return p
+
+
+def _flask_asset_index(row, packages=None):
+    """Reconcile copied file and npm notice inventories, not just aggregate counters."""
+    files = row["files"]
+    schema = row["declaration"]
+    destination = schema["destination"] + "/"
+    manifest = schema["manifest"]
+    links = row["manifest_links"]
+    docs = row["unserved_documents"]
+    metadata = row["notice_packages"]
+    proof = row["delivery"]
+    check(
+        isinstance(files, list)
+        and files
+        and isinstance(docs, list)
+        and isinstance(metadata, dict)
+        and isinstance(links, dict)
+        and len(links) == row["manifest_entries"]
+        and positive_id(row["manifest_entries"])
+        and positive_id(row["references"])
+        and all(_flask_sha(k) and isinstance(v, str) for k, v in links.items()),
+        "交付文件、清单引用和实际数量不符",
+    )
+    info = {}
+    size = 0
+    for file in files:
+        rel = file["path"]
+        check(
+            set(file) == {"path", "sha256", "size"}
+            and rel.startswith(destination)
+            and state_tables(file["size"])
+            and _flask_sha(file["sha256"])
+            and ((file["size"] == 0) == (file["sha256"] == sha(b""))),
+            "静态文件大小或摘要不符",
+        )
+        path = _flask_asset_path(rel[len(destination) :])
+        check(
+            path.suffix[1:].lower() in _FAS_EXTENSIONS and path.as_posix() not in info,
+            "静态文件重复或超出交付范围",
+        )
+        info[path.as_posix()] = file
+        size += file["size"]
+    check(
+        list(info) == sorted(info, key=Path)
+        and all(parent.as_posix() not in info for name in info for parent in Path(name).parents),
+        "交付文件列表顺序或父目录不一致",
+    )
+    known = {k for k, v in info.items() if v["size"]}
+    check(
+        manifest in known
+        and set(proof)
+        == {
+            "protocol",
+            "archive_sha256",
+            "archive_bytes",
+            "manifest_sha256",
+            "index_sha256",
+            "target",
+            "readonly",
+        }
+        and proof["protocol"] == "flask-static/v1"
+        and proof["target"] == "/run/yz-static"
+        and proof["readonly"] is True
+        and _flask_sha(proof["archive_sha256"])
+        and positive_id(proof["archive_bytes"])
+        and proof["archive_bytes"] % 512 == 0
+        and proof["manifest_sha256"] == info[manifest]["sha256"]
+        and proof["index_sha256"] == digest([schema, files, links, metadata, docs, row["prefix"]]),
+        "静态清单、包摘要、只读挂载或目录索引绑定不符",
+    )
+    observed = set(links.values())
+    linked = known & observed
+    missing = observed - known
+    check(
+        len(linked) == row["references"]
+        and any(p.endswith((".js", ".mjs", ".css")) for p in linked)
+        and [v["path"] for v in docs] == sorted(missing),
+        "清单缺少脚本、样式或未提供未服务文档",
+    )
+
+    def direct(name):
+        return links.get(sha(name.encode())) == name
+
+    aliases = Counter(links.values())
+    folders = set()
+    for doc in docs:
+        name = doc["path"]
+        path = _flask_asset_path(name)
+        check(
+            set(doc) == {"path", "sha256", "size", "served"}
+            and doc["served"] is False
+            and name not in info
+            and positive_id(doc["size"])
+            and _flask_sha(doc["sha256"])
+            and doc["sha256"] != sha(b"")
+            and direct(name)
+            and aliases[name] == 1
+            and len(path.parts) > 1
+            and path.name in {"README", "README.md", "LICENSE", "LICENSE.md", "NOTICE"},
+            "未服务文档缺失、存在别名或已混入已挂载文件",
+        )
+        size += doc["size"]
+        folders.add(path.parent.as_posix())
+    check(set(metadata) == folders, "文档与锁定 npm 包目录不符")
+    for folder, pkg in metadata.items():
+        package = folder + "/package.json"
+        main = (Path(folder) / _flask_asset_path(pkg["main"])).as_posix()
+        check(
+            set(pkg) == {"name", "version", "main", "metadata_sha256"}
+            and re.fullmatch(r"(?:@[a-z0-9_-][a-z0-9._-]*/)?[a-z0-9_-][a-z0-9._-]*", pkg["name"])
+            and re.fullmatch(r"[A-Za-z0-9_+.-]+", pkg["version"])
+            and package in linked
+            and main in linked
+            and main.endswith((".js", ".mjs"))
+            and direct(package)
+            and direct(main)
+            and pkg["metadata_sha256"] == info[package]["sha256"]
+            and (
+                packages is None
+                or packages.get("node_modules/" + pkg["name"], {}).get("version") == pkg["version"]
+            ),
+            "随包文档与包声明、锁定版本或实际脚本入口不符",
+        )
+    check(proof["archive_bytes"] >= size + 512 * (len(files) + len(docs)), "静态归档容量小于其文件总量")
+
+
+def _flask_asset_images(env, trial, option, record, packages=None):
+    if "node" not in record:
+        return
+    check(record["python"] == option["runtime"], "资产构建与应用不是同一 Python 版本")
+    receipts = env["dependencies"][: trial["dep_start"]]
+    candidates = [
+        item for item in receipts if item.get("image") == record["node"] and item.get("stack") == "js"
+    ]
+    check(
+        any(
+            item.get("source") in ("built", "cached", "npm-at-commit")
+            and _flask_sha(item["manifest"])
+            and {"package.json", "package-lock.json"} <= set(item["files"])
+            for item in candidates
+        ),
+        "构建未绑定已安装的 npm 根包镜像",
+    )
+    for item in candidates:
+        if item.get("source") not in ("npm-verified-root", "npm-at-commit"):
+            continue
+        scripts = "lifecycle" if item["source"] == "npm-at-commit" else "ci_scripts"
+        files = record["declaration"]["sources"]
+        check(
+            item["package_sha256"] == files["package.json"]
+            and item["lock_sha256"] == files["package-lock.json"]
+            and item[scripts] == "disabled"
+            and item["origin"] in ("built", "cached")
+            and _flask_sha(item["tree_sha256"])
+            and all(state_tables(item[k]) for k in ("installed", "required", "omitted_optional"))
+            and item["installed"] >= item["required"],
+            "交付使用的 npm 原件与还原凭据不符",
+        )
+        if packages is not None:
+            required = sum(1 for k, v in packages.items() if k and v.get("optional") is not True)
+            check(
+                item["required"] == required
+                and item["installed"] + item["omitted_optional"] == len(packages) - 1,
+                "npm 安装数量与根包锁文件不符",
+            )
+        if any(k in item for k in ("archive_verifier_sha256", "staged_sha256", "fixed_sources")):
+            check(
+                item["archive_verifier_sha256"]
+                == "6c91d108d8a847e3bdc06a150bc7fed1be9a93ddee94c860f84ec557fba7fc04"
+                and item["fixed_sources"]
+                and set(item["staged_sha256"]) == {"package.json", "package-lock.json"}
+                and all(_flask_sha(v) for v in item["staged_sha256"].values()),
+                "npm 临时安装副本缺少归档校验",
+            )
+
+
+def verify_flask_assets(env, trial, option, receipt, source=None, manifest=None):
+    """Check static material only. A mount says nothing about business outcomes."""
+    if "flask_assets" not in env:
+        return
+    row = env["flask_assets"]
+    check(
+        isinstance(row, dict) and receipt and trial.get("flask_assets_sha256") == digest(row),
+        "静态交付或失败记录未绑定本次试验",
+    )
+    previous = env.get("flask_assets_history", [])
+    check(
+        isinstance(previous, list) and (not previous or row["status"] == "blocked"),
+        "静态复验结果与历史交付冲突",
+    )
+    for item in [*previous, row]:
+        try:
+            _flask_asset_steps(item)
+            schema = item["declaration"]
+            packages = _flask_asset_schema(schema, option, source, manifest)
+            _flask_asset_images(env, trial, option, item, packages)
+            if "inputs" in item:
+                for key in item["inputs"]:
+                    check(
+                        (manifest is None or key not in manifest)
+                        and (
+                            source is None
+                            or not ((Path(source) / key).exists() or (Path(source) / key).is_symlink())
+                        ),
+                        "生成输入与源码冲突",
+                    )
+            if item["status"] == "ready":
+                _flask_asset_index(item, packages)
+        except (AttributeError, IndexError, KeyError, SyntaxError, TypeError) as exc:
+            raise ValueError("静态交付记录或源码结构不符") from exc
+    if receipt["state"] != "preparing":
+        check(
+            receipt["assets_mounted"] is (row["status"] == "ready"), "应用的挂载记录与静态交付结果不同"
+        )
+
+
 def _flask_trial(plan, env, row, opt, place):
     from datetime import datetime
 
@@ -8658,7 +9449,7 @@ def _flask_trial(plan, env, row, opt, place):
             "services",
             "flask_proof",
             "flask_service_rows",
-        }
+        } | ({"flask_assets_sha256"} if "flask_assets" in env else set())
         and state_tables(trial["duration_ms"])
         and datetime.fromisoformat(trial["started"]) <= datetime.fromisoformat(trial["ended"])
         and isinstance(rows, list)
@@ -8862,7 +9653,7 @@ def verify_flask_services(plan, source=None, files=None):
         trial = row.get("trial") or {}
         if not candidates:
             check(
-                not ({"flask_proof", "flask_service_rows"} & trial.keys()),
+                not ({"flask_proof", "flask_service_rows", "flask_assets_sha256"} & trial.keys()),
                 "未提供 Flask 候选却存在启动凭据",
             )
             continue
@@ -8902,7 +9693,7 @@ def verify_flask_services(plan, source=None, files=None):
             selected.append((row, opt))
         else:
             check(
-                not ({"flask_proof", "flask_service_rows"} & trial.keys())
+                not ({"flask_proof", "flask_service_rows", "flask_assets_sha256"} & trial.keys())
                 and (
                     choice
                     or (
@@ -8923,6 +9714,7 @@ def verify_flask_services(plan, source=None, files=None):
             )
     check(
         len(selected) <= 1
+        and ("flask_assets" not in env or len(selected) == len(places) == 1)
         and len(places) <= len(selected)
         and claimed == bool(selected and selected[0][0]["state"] == "ready"),
         "Flask 初始化缺少唯一选择、终态或部署回执",
@@ -8933,6 +9725,8 @@ def verify_flask_services(plan, source=None, files=None):
         if places:
             check(isinstance(place.get("flask_initialization"), dict), "Flask 网关缺少对应初始化")
         _flask_trial(plan, env, row, opt, place)
+        if "flask_assets" in env:
+            verify_flask_assets(env, row["trial"], opt, place["flask_initialization"], source, manifest)
         if claimed:
             check(
                 env["recovered"] == {"kind": "flask_services", "parity": "unverified"},
