@@ -1025,6 +1025,29 @@ const actorLabels = {
 };
 const actorLabel = name => Object.hasOwn(actorLabels, name) ? actorLabels[name] : name;
 const pilotAttempts = new Set(["create", "create_api", "search", "enter", "read_api", "compare_pages", "compare_json"]);
+function formNote(row) {
+  const counts = (view, field) => (view?.form_signals || []).reduce((n, f) => n + f[field], 0);
+  const parts = [], view = row.after;
+  if (row.action?.kind === "create" && row.authorization) {
+    const submitted = row.status === "executed" && row.form_proof?.payload_checked;
+    const repeated = submitted && (row.table_probe?.state === "returned" ||
+      (row.location_reads?.length === 2 && row.location_reads.every(o => o.outcome === "same")));
+    if (!submitted) parts.push("提交结果未确认");
+    else if (!repeated) {
+      const hits = view?.counts?.[row.action.slot] || 0;
+      parts.push(hits ? "当前页面含标记，保存结果待复核" : "已收到响应，保存结果待复核");
+    }
+  }
+  if (view?.form_signals) {
+    const invalid = counts(view, "flagged"), messages = counts(view, "messages"),
+      missing = counts(view, "missing"), unavailable = counts(view, "unavailable");
+    if (invalid || messages) parts.push("表单校验提示 " + messages + " 处，标记异常 " + invalid + " 项");
+    if (missing) parts.push("尚有 " + missing + " 项必填");
+    if (unavailable) parts.push(unavailable + " 个必选菜单无可用选项");
+  }
+  return parts.join(" · ");
+}
+
 function sampleNote(r) {
   const a = r.after?.sample;
   if (!a || r.status !== "executed") return "";
@@ -1177,6 +1200,7 @@ function draftTraces(s) {
       const v=r.restricted_view;
       notes.push(v.path+" 已显示，"+(v.denied||[]).length+" 次后台请求受限。仅作入口线索。");
     }
+    if (formNote(r)) notes.push(formNote(r));
     if (done && r.location_reads) notes.push("对象复查 "+r.location_reads.filter(o=>o.outcome==="same").length+" / 2 次匹配");
     if (done && r.after?.sample) notes.push(sampleNote(r));
     if (done && read) notes.push(read.slot + " · 页面命中 " + read.matches + " 次");
@@ -1403,6 +1427,7 @@ function explorationPanel(s) {
       ...(t.matches?{比对次数:t.matches}:{}),
     }))):"")+
     (r.record_read?'<p>'+esc(r.record_read.slot+" · "+(readStates[r.record_read.state]||"结果未确认")+" · HTTP "+r.record_read.status+" · "+r.record_read.matches+" 个标记")+'</p>':"")+
+    (formNote(r)?'<p>'+esc(formNote(r))+'</p>':"")+
     (r.form_proof?.payload_checked?'<p>'+esc("表单字段已核对 · "+r.form_proof.field+" · HTTP "+r.form_proof.status)+'</p>':"")+
     (r.location_reads ? details("创建后复查对象",r.location_reads.map((o,i)=>({
       次序:i+1,角色:o.actor,地址:o.path,响应:o.status || "未取得",

@@ -64,7 +64,20 @@ async def site(
         elif req.method == "POST":
             data = await req.post()
             writes.append((req.cookies.get("role"), dict(data)))
-            raise web.HTTPSeeOther(redirect or "/entries/" + data["title"])
+            if mode in ("invalid", "unconfirmed", "echo"):
+                html = FORM.replace("ENC", mime)
+                if mode == "invalid":
+                    html = html.replace(
+                        'name="title"', 'name="title" aria-invalid="true"'
+                    )
+                    html = html.replace(
+                        "</form>",
+                        '<ul class="errorlist"><li>secret-content</li></ul></form>',
+                    )
+                if mode == "echo":
+                    html = "<h2>" + data["title"] + "</h2>" + html
+            else:
+                raise web.HTTPSeeOther(redirect or "/entries/" + data["title"])
         elif writes and req.path == (redirect or "/entries/" + writes[0][1]["title"]):
             if gets is not None:
                 gets.append(req.cookies.get("role"))
@@ -103,6 +116,8 @@ async def site(
     )
     bind(target, {"writer": {"role": "author"}, "reader": {"role": "other"}})
     d = {"draft_version": 2, "blueprints": [{"id": "D", "refs": ["req"], "flow": FLOW}]}
+    if mode in ("invalid", "unconfirmed", "echo"):
+        d["blueprints"].append({"id": "D2", "refs": ["req2"], "flow": FLOW})
     policy = pilot.mandate(d, target, detailed=True)
 
     class Trace:
@@ -382,3 +397,69 @@ def test_redirect_cannot_choose_an_unrelated_record(path):
     assert not eligible(
         {"kind": "create", "source": "structured_form", "path": "/entries"}, path
     )
+
+
+@pytest.mark.parametrize(
+    ("mode", "phase"),
+    [("invalid", "form_feedback"), ("unconfirmed", "awaiting_read"), ("echo", "echo")],
+)
+def test_http_success_is_not_a_fresh_read_or_second_write_authorization(mode, phase):
+    policy, j, writes = asyncio.run(site(mode=mode))
+    assert len(writes) == 1 and "secret-content" not in repr(j)
+    row = j["steps"][1]
+    assert row["http"] == 200 and row["status"] == "executed"
+    assert pilot.form_feedback.submission_phase(row) == phase
+    assert verify["submission_phase"](row) == phase
+    assert row["before"]["form_signals"] == [
+        {
+            "fields": 7,
+            "required": 4,
+            "missing": 4,
+            "unavailable": 0,
+            "messages": 0,
+            "flagged": 0,
+        }
+    ]
+    signal = row["after"]["form_signals"][0]
+    assert signal["flagged"] == signal["messages"] == int(mode == "invalid")
+    nxt = j["steps"][2]
+    assert all(v.get("kind") != "create" for v in nxt["choices"])
+    assert nxt["progress"]["submissions"][0]["state"] == phase
+    for corrupt in ["state", "extra", "field", "repeat"]:
+        bad = deepcopy(nxt)
+        if corrupt == "state":
+            bad["progress"]["submissions"][0]["state"] = "fresh_read"
+        elif corrupt == "repeat":
+            bad["choices"].append(dict(row["action"], path=row["action"]["path"] + "/"))
+        elif corrupt == "field":
+            bad["before"]["form_signals"][0]["fields"] = False
+        else:
+            bad["before"]["form_signals"][0]["error"] = "sensitive"
+        with pytest.raises((ValueError, AssertionError)):
+            verify["review_feedback"](
+                policy, bad, verify["form_submissions"]([row]), {row["action"]["path"]}
+            )
+
+
+def test_no_submit_feedback_on_unverified_receipt():
+    policy, j, _ = asyncio.run(site(redirect="/entries/1337", gets=[]))
+    r = j["steps"][1]
+    assert (
+        pilot.form_feedback.submission_phase(r)
+        == verify["submission_phase"](r)
+        == "fresh_read"
+    )
+    for change in (
+        {"location_reads": r["location_reads"][:1]},
+        {"redirect_path": "/other"},
+        {"location_control": digest(r["marker"])},
+        {"actor": "stranger"},
+        {"http": 200},
+        {"form_proof": {}},
+        {"status": "blocked"},
+    ):
+        assert pilot.form_feedback.submission_phase(dict(r, **change)) != "fresh_read"
+    legacy = dict(policy)
+    legacy.pop("submission_version")
+    with pytest.raises((ValueError, AssertionError)):
+        verify["review_feedback"](legacy, r, [], set())

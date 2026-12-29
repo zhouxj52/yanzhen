@@ -23,7 +23,7 @@ from ..verifyagent.planning import ModelClient
 from ..verifyagent.pointers import count_rows
 from ..verifyagent.schema import Probe, Run, Strict, digest, now
 from ..verifyagent.security import PolicyError, TargetPolicy
-from . import agenda, catalog_read, planning_context, structured_forms
+from . import agenda, catalog_read, form_feedback, planning_context, structured_forms
 from .entrances import Directory
 from .exploration import path_ok, safe
 from .formats import require
@@ -133,7 +133,7 @@ def mandate(discovery, target, *, detailed=False):
             discovery.get("reference_data") or discovery.get("test_identities")
             or discovery.get("blueprints")) else {}),
         **({"sample_version": 1, "location_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") and not target.namespace_header else {}),
-        **({"structured_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
+        **({"structured_version": 1, "submission_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"agenda_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"turn_window_s": 900} if detailed and discovery.get("blueprints") else {}),
         **({"field_recheck": 1} if detailed and discovery.get("reference_data") else {}),
@@ -526,7 +526,7 @@ class Explorer:
         # Old sealed policies must never silently acquire new tools.
         self.reader = None
         self.created_records, self.trail = {}, None
-        for version in ("location_version","sample_version","structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
+        for version in ("submission_version","location_version","sample_version","structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
             if version not in policy:
                 current.pop(version, None)
         if "record_version" not in policy:
@@ -567,6 +567,8 @@ class Explorer:
         self.probe = "qa-" + secrets.token_hex(8)
         self.attempted = set()
         self.uncertain = set()
+        self.feedback = policy.get("submission_version")==1
+        require(not self.feedback or policy.get("structured_version")==1, "表单复核授权不完整")
         self.serial = 0
         self.last_read = {}
         self.explored = set()
@@ -760,6 +762,10 @@ class Explorer:
             opts = [o for o in opts if o["kind"] not in ("enter", "fill", "create")]
         elif self.policy.get("form_version")==1 and path!="[private]" and not DENY.search(path):
             from . import blank_forms
+            if self.feedback and scene and scene["forms"]:
+                signals=await form_feedback.observe(page)
+                if signals:
+                    state["form_signals"]=signals
             forms, missing = await blank_forms.discover(page,current_url,self.tool.redact)
             if self.policy.get("record_version") == 1:
                 forms.extend(await related_records.discover(page, current_url, self.trail, self.tool.redact))
@@ -788,6 +794,10 @@ class Explorer:
         self.last_observed_url = current_url
         return state, self.options(opts)
 
+    def destination(self, action):
+        path = action["path"]
+        return form_feedback.locked_destination(path) if self.feedback else path
+
     def options(self, opts):
         if self.reader is not None and self.tool.network_budget > 0:
             opts.extend(self.reader.options(self.actor))
@@ -802,7 +812,7 @@ class Explorer:
             if o["kind"] in ("create", "read_api"):
                 if o["kind"] == "read_api":
                     menu.append(o)
-                if o["path"] in self.uncertain:
+                if self.destination(o) in self.uncertain:
                     continue
                 menu.append(
                     dict(
@@ -1200,6 +1210,8 @@ class Explorer:
             else:
                 forms.pop(here, None)
             feedback = progress(group, j["steps"][start:])
+            if self.feedback:
+                feedback["submissions"]=form_feedback.form_submissions(j["steps"])
             active_goals = [i for i in range(1, len(group) + 1) if i not in parked]
             if scoped_stop:
                 # Never renumber a draft mid-batch. Give the model the cause of
@@ -1417,6 +1429,9 @@ class Explorer:
                     prompt["evidence"]["seen_pages"]=agenda.seen_pages(j["steps"])
                 if form_active:
                     prompt["instruction"] += structured_forms.GUIDE
+                    if self.feedback:
+                        prompt["instruction"] = prompt["instruction"].replace("evidence.writes 只代表写入已受理。", "evidence.writes 只表示操作取得响应。")
+                        prompt["instruction"] += form_feedback.GUIDE
                 if self.policy.get("sample_version")==1:
                     prompt["instruction"] += catalog_read.GUIDE
                 j.setdefault("instructions",prompt["instruction"])
@@ -1523,7 +1538,7 @@ class Explorer:
                         op_key not in self.attempted, "同一目标的写入已尝试，不重复提交"
                     )
                     self.attempted.add(op_key)
-                    self.uncertain.add(act["path"])
+                    self.uncertain.add(self.destination(act))
                 row.update(
                     status="dispatched",
                     authorization=digest(
@@ -1579,8 +1594,8 @@ class Explorer:
                                     row["restricted_view"]=glimpse
                                     raise ValueError("页面已加载，后台写请求被拦截，仅作入口线索")
                             raise ValueError("页面请求受限，无法核实完整操作")
-                if act["kind"] in ("create", "create_api"):
-                    self.uncertain.discard(act["path"])
+                if act["kind"] == "create_api" or act["kind"] == "create" and not self.feedback:
+                    self.uncertain.discard(self.destination(act))
                 if act.get("source") == "created_record":
                     row["record_read"] = after["record_read"] = related_records.observation(act, row["http"], after)
                 row.update(status="executed", after=after)
@@ -1590,6 +1605,8 @@ class Explorer:
                 if act.get("source") == "prepared_form":
                     from .prepared_forms import table_probe
                     await table_probe(self, row)
+                if self.feedback and form_feedback.submission_phase(row)=="fresh_read":
+                    self.uncertain.discard(self.destination(act))
                 for slot, count in after["counts"].items():
                     if act["kind"] not in (
                         "open",

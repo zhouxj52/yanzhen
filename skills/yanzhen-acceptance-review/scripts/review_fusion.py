@@ -3629,6 +3629,118 @@ def review_comparison(policy,step,used):
           peer=peer,checks=checks))),"样本对照结论与读回不一致")
 
 
+# BEGIN SUBMISSION FEEDBACK
+def form_signals_valid(rows):
+    return (
+        type(rows) is list
+        and bool(rows)
+        and all(
+            type(x) is dict
+            and set(x)
+            == {"fields", "required", "missing", "unavailable", "flagged", "messages"}
+            and all(type(n) is int and n >= 0 for n in x.values())
+            and 0 < x["fields"] >= x["required"] >= x["missing"] >= x["unavailable"]
+            and x["fields"] >= x["flagged"]
+            for x in rows
+        )
+    )
+
+
+def submission_phase(row):
+    action = row.get("action") or {}
+    if action.get("kind") != "create" or "authorization" not in row:
+        return None
+    if row.get("status") != "executed":
+        return "uncertain"
+    form = row.get("form_proof") or {}
+    before = row.get("before") or {}
+    after = row.get("after") or {}
+    if form.get("payload_checked") is not True or after.get("identity_prompt"):
+        return "awaiting_read"
+    marker = digest(row["marker"])
+    reads = row.get("location_reads") or []
+    table = row.get("table_probe") or {}
+    if (
+        action.get("source") == "prepared_form"
+        and table.get("state") == "returned"
+        and table.get("marker_sha256") == marker
+        and table.get("slot") == action["slot"]
+        and table.get("actor") == row["actor"]
+    ):
+        return "fresh_read"
+    if (
+        len(reads) == 2
+        and row.get("redirect_path") == after["path"]
+        and row.get("http") in (302, 303)
+        and after["counts"].get(action["slot"], 0) > 0
+        and row.get("location_control")
+        and row["location_control"] != marker
+        and all(
+            item.get("actor") == row["actor"]
+            and item.get("path") == after["path"]
+            and item.get("status") == 200
+            and item.get("view") == "created"
+            and item.get("outcome") == "same"
+            and item.get("observations") == [marker]
+            and digest(item.get("matches")) == digest([1, 0])
+            for item in reads
+        )
+    ):
+        return "fresh_read"
+    if after.get("path") in {before.get("path"),action["path"]} and any(
+        x["flagged"] or x["messages"] for x in after.get("form_signals", [])
+    ):
+        return "form_feedback"
+    if after["counts"].get(action["slot"], 0) > 0:
+        return "echo"
+    return "awaiting_read"
+
+
+def form_submissions(steps):
+    return [
+        {
+            "call": r["call"],
+            "actor": r["actor"],
+            "slot": r["action"]["slot"],
+            "path": r["action"]["path"],
+            "state": phase,
+        }
+        for r in steps
+        if (phase := submission_phase(r)) is not None
+    ]
+
+
+def locked_destination(path):
+    # Keep trailing slash aliases together when the browser follows a redirect.
+    return path.rstrip("/") or "/"
+
+
+# END SUBMISSION FEEDBACK
+
+
+def review_feedback(policy, step, submissions, locked):
+    enabled="submission_version" in policy
+    for view in (step["before"],step.get("after") or {}):
+        if "form_signals" in view:
+            check(enabled and form_signals_valid(view["form_signals"])
+                  and not view.get("identity_prompt") and not view.get("browser_error")
+                  and view.get("path")!="[private]" and (view.get("scene") or {}).get("forms",0)>0,
+                  "表单校验信息缺少授权、来源或计数无效")
+    progress=step["progress"]
+    if not enabled:
+        check("submissions" not in progress, "未授权的表单反馈")
+        return
+    check(digest(progress["submissions"])==digest(submissions),"所见的提交反馈与既有操作不符")
+    for action in step["choices"] + ([step["action"]] if step.get("action") else []):
+        check(action["kind"] not in {"create","create_api"} or locked_destination(action["path"]) not in locked,
+              "尚未独立读回，禁止重复提交")
+    if step.get("action",{}).get("kind") in {"create","create_api"} and "authorization" in step:
+        destination=locked_destination(step["action"]["path"])
+        if step["status"]!="executed" or step["action"]["kind"]=="create" and submission_phase(step)!="fresh_read":
+            locked.add(destination)
+    submissions.extend(form_submissions([step]))
+
+
 def verify_pilot_inputs(policy, discovery, j):
     """Reconstruct the exact sanitized planning request for each decision.
     A matching call id alone cannot validate later edits to a site's state.
@@ -3637,6 +3749,11 @@ def verify_pilot_inputs(policy, discovery, j):
           and policy.get("request_scope")=="batch", "未知的页面观测或批次授权版本")
     scoped = "stop_scope" in policy
     sampled=set()
+    submissions, locked=[],set()
+    if "submission_version" in policy:
+        check(type(policy["submission_version"]) is int and policy["submission_version"]==1
+              and policy.get("structured_version")==1 and policy.get("agenda_version")==1,
+              "未授权的表单提交反馈")
     agenda = "agenda_version" in policy
     if "location_version" in policy:
         check(type(policy["location_version"]) is int and policy["location_version"]==1
@@ -3709,6 +3826,7 @@ def verify_pilot_inputs(policy, discovery, j):
         closed = False
         for r in steps[cursor:cursor+b["decisions"]]:
             review_comparison(policy,r,sampled)
+            review_feedback(policy,r,submissions,locked)
             available = [i for i in range(1, len(batch) + 1) if i not in parked]
             if scoped:
                 check(not closed and (r["status"] != "stop" or "goal" not in r),

@@ -136,6 +136,13 @@ def test_direct_draft_links_survive_reordering_without_granting_a_pass():
                 .removesuffix("\n")
                 .removesuffix("init();")
             )
+            note=page.evaluate("""() => formNote({
+                status: "executed", action:{kind:"create",slot:"R1"}, authorization:"sealed",
+                form_proof:{payload_checked:true},http:200,
+                after:{counts:{R1:1},form_signals:[{messages:2,flagged:1,missing:3,unavailable:1}]}
+            })""")
+            assert all(s in note for s in ("保存结果待复核","校验提示 2 处","异常 1 项","3 项必填","1 个必选菜单"))
+            assert "已保存" not in note
             sample["pilot"]["steps"].append(
                 {
                     "call": 6,
