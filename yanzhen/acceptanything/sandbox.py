@@ -117,13 +117,23 @@ def dependency_files(root, kind):
                 )
         return manifest, {"requirements.txt": manifest}
     if kind == "go":
-        mod = (root / "go.mod").read_bytes()
+        from . import go_material
+
         require(
-            not re.search(rb"(?m)^\s*(replace|toolchain)\s", mod),
-            "Go 替换项或工具链需要单独准备",
+            not any((root / k).is_symlink() for k in ("go.mod", "go.sum")),
+            "Go 模块声明和锁文件不允许符号链接",
         )
+        mod = (root / "go.mod").read_bytes()
         lock = (root / "go.sum").read_bytes() if (root / "go.sum").is_file() else b""
-        return mod + b"\0" + lock, {"go.mod": mod, "go.sum": lock}
+        files = {"go.mod": mod, "go.sum": lock}
+        directives = go_material.directives(mod)
+        require(b"toolchain" not in directives, "Go 工具链需要单独准备")
+        if b"replace" in directives:
+            require(
+                go_material.locked(files),
+                "Go 替换项必须指向固定的远程模块，实际依赖须有完整 go.sum 且无歧义",
+            )
+        return mod + b"\0" + lock, files
     package = (root / "package.json").read_bytes()
     data = json.loads(package)
     if str(data.get("packageManager","")).startswith("yarn@") or (root / "yarn.lock").is_file():
@@ -220,11 +230,16 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
         from . import go_material
         from .runtime import go_tag
 
+        replacing = b"replace" in go_material.directives(files["go.mod"])
+        if public is True and files["go.sum"]:
+            modules = go_material.locked(files)
+        require(not replacing or modules, "Go 替换依赖仅允许公开快照的离线锁定安装")
         requested = go_tag(files["go.mod"])
         image, runtime = obtain(requested, ["mirror.gcr.io/library/" + requested])
         key += b"\0" + image.encode()
-        if public and files["go.sum"]:
-            modules = go_material.locked(files)
+        if replacing:
+            key += b"go-checked-replace-v1"
+        elif public is True and files["go.sum"]:
             key += b"go-checked-offline-v1" if modules else b"checksum-proxies-v1"
         record.append(
             dict(
