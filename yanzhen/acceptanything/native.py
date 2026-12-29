@@ -211,6 +211,9 @@ def intake(location, kind, ref, directory, anonymous=False):
             node = False
             runners["unsupported-js"] = None
     if python:
+        from .python_package import capture_plugins
+
+        capture_plugins(result)
         result["pytest_options"] = []
         if (
             not any(
@@ -991,8 +994,9 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
                         "ALLOWED_HOSTS=testserver,localhost",
                         *common[1:],
                     )
-                from .python_package import detect_plugins, pytest_options
-                plugins = None if django else detect_plugins(source)
+                from .python_package import bound_plugins, pytest_options
+
+                plugins = None if django else bound_plugins(project, source)
                 if (
                     not django
                     and ((source / "src").is_dir() or (plugins and plugins["local"]))

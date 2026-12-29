@@ -682,6 +682,28 @@ def detect_plugins(source):
     return result if any(result.values()) else None
 
 
+def capture_plugins(project):
+    """A malformed test-only declaration must not block application intake."""
+    from ..verifyagent.projects import folder
+
+    try:
+        plugins = detect_plugins(folder(project["id"]) / "source")
+    except PREPARATION_ERRORS:
+        project["pytest_plugins_unresolved"] = True
+    else:
+        if plugins:
+            project["pytest_plugins"] = plugins
+
+
+def bound_plugins(project, source):
+    require(
+        not project.get("pytest_plugins_unresolved"), "未能核对 pytest 夹具插件声明"
+    )
+    current = detect_plugins(source)
+    require(project.get("pytest_plugins") == current, "pytest 插件声明与接入快照不一致")
+    return current
+
+
 def pytest_options(docker, common, plugins, options, preparation):
     raw = docker(
         *common,
@@ -695,13 +717,22 @@ def pytest_options(docker, common, plugins, options, preparation):
         timeout=30,
     )
     require(raw.returncode == 0, "无法读取隔离环境内的测试插件声明")
+    from ..verifyagent.schema import digest
+
     selected = bind_plugins(plugins, options, raw.stdout)
+    data = json.loads(raw.stdout)
+    require(
+        raw.stdout == (json.dumps(data, sort_keys=True) + "\n").encode(),
+        "测试插件元数据回执格式异常",
+    )
     preparation.append(
         {
             "command": ["pytest", "plugin-metadata"],
             "exit_code": 0,
             "record": {
                 "sha256": hashlib.sha256(raw.stdout).hexdigest(),
+                "metadata": data,
+                "digest": digest(data),
                 "plugins": plugins,
                 "options": selected,
             },

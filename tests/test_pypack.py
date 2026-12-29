@@ -394,15 +394,19 @@ def test_flask_path_binds_only_the_service_and_declared_runtime(sample, monkeypa
 
 def test_query_is_isolated_and_receipt_is_bound_to_actual_provider(sample):
     req = package.detect_plugins(sample)
-    raw = json.dumps(
-        [
-            {
-                "pytest-mock": ["pytest_mock.plugin"],
-                "pytest-snapshot": ["pytest_snapshot.plugin"],
-            },
-            {"workshop": ["engine.checks"]},
-        ]
-    ).encode()
+    raw = (
+        json.dumps(
+            [
+                {
+                    "pytest-mock": ["pytest_mock.plugin"],
+                    "pytest-snapshot": ["pytest_snapshot.plugin"],
+                },
+                {"workshop": ["engine.checks"]},
+            ],
+            sort_keys=True,
+        ).encode()
+        + b"\n"
+    )
 
     def query(*args, **kwargs):
         assert args[0:6] == (
@@ -426,7 +430,13 @@ def test_query_is_isolated_and_receipt_is_bound_to_actual_provider(sample):
         prep,
     )
     assert options.count("pytest_mock.plugin") == 1
-    assert prep[0]["record"]["sha256"] == hashlib.sha256(raw).hexdigest()
+    from yanzhen.verifyagent.schema import digest
+
+    receipt = prep[0]["record"]
+    assert receipt["sha256"] == hashlib.sha256(raw).hexdigest()
+    assert receipt["metadata"] == json.loads(raw)
+    assert receipt["digest"] == digest(json.loads(raw))
+    assert receipt["plugins"] == req
 
 
 def test_non_flask_commands_and_pytest_fixture_names_do_not_imply_host(tmp_path):
@@ -483,3 +493,33 @@ def test_no_unproven_build_environment(tmp_path, bad):
     write(tmp_path, "pyproject.toml", "[build-system]\n" + bad)
     with pytest.raises(ValueError):
         package.resolve(tmp_path, build=True)
+
+
+def test_intake_binds_plugin_declarations_and_rejects_drift(sample, monkeypatch):
+    from yanzhen.acceptanything import native
+    from yanzhen.verifyagent.projects import folder
+
+    root = sample / "repo"
+    root.mkdir()
+    for item in list(sample.iterdir()):
+        if item != root:
+            item.rename(root / item.name)
+    write(root, "pytest.ini", "[pytest]\npython_files = verify_*.py")
+    write(root, "verify_main.py", "def test_check(): pass")
+    monkeypatch.setenv("YZ_PROJECT_ALLOWED_ROOTS", str(sample))
+    monkeypatch.setattr(
+        native, "docker", lambda *a, **kw: SimpleNamespace(stdout=b"", returncode=1)
+    )
+    project = native.intake(str(root), "branch", "", sample)
+    assert "pytest" in project["runners"]
+    original = folder(project["id"]) / "source"
+    assert package.bound_plugins(project, original) == package.detect_plugins(root)
+    write(root, "test-packages.txt", "pytest==9.0.1")
+    with pytest.raises(ValueError, match="不一致"):
+        package.bound_plugins(project, root)
+    write(root, "conftest.py", "pytest_plugins=unknown()")
+    unresolved = native.intake(str(root), "branch", "", sample)
+    assert unresolved["pytest_plugins_unresolved"] is True
+    assert "wheel" in unresolved["runners"]
+    with pytest.raises(ValueError, match="夹具插件"):
+        package.bound_plugins(unresolved, root)
