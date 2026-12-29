@@ -49,6 +49,12 @@ FAILURES = (
 )
 
 
+def _unique(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), "重复的元数据字段")
+    return result
+
+
 def _digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -82,6 +88,11 @@ def _manifest(files, profile):
 
 
 def _validate(row, pins):
+    require(
+        isinstance(row, dict)
+        and set(row) == {"pin", "url", "filename", "size", "sha256", "metadata_sha256"},
+        "无效的源码证明字段",
+    )
     pin = row["pin"]
     require(pin in pins and _pin(pin) == pin, "源码不属于本次清单")
     name, version = pin.split("==")
@@ -104,7 +115,7 @@ def _candidate(client, pin):
         .raise_for_status()
         .content
     )
-    metadata = json.loads(raw)
+    metadata = json.loads(raw, object_pairs_hook=_unique)
     info, entries = metadata["info"], metadata["urls"]
     require(
         canonicalize_name(info["name"], validate=True) == name
@@ -350,8 +361,11 @@ def _inspect(image):
         check=True,
         timeout=30,
     )
-    config = json.loads(result.stdout)
-    labels = config.get("Labels") or {}
+    config = json.loads(result.stdout, object_pairs_hook=_unique)
+    # Docker may omit Labels entirely for ordinary, unlabelled images.
+    labels = config.get("Labels")
+    if labels is None:
+        labels = {}
     require(isinstance(labels, dict), "镜像标记无效")
     if LABEL not in labels:
         require(
@@ -360,7 +374,15 @@ def _inspect(image):
         )
         return None
     require(config.get("User") == "65534:65534", "运行身份不符")
-    return json.loads(base64.b64decode(labels[LABEL], validate=True))
+    proof = json.loads(
+        base64.b64decode(labels[LABEL], validate=True), object_pairs_hook=_unique
+    )
+    require(
+        isinstance(proof, dict)
+        and set(proof) <= {"manifest_sha256", "profile", "archives", "libraries"},
+        "源码编译回执不明确",
+    )
+    return proof
 
 
 def verify_cached(*, image, record, files, profile):
@@ -448,16 +470,30 @@ def _build(command, folder, proof, step):
     return image
 
 
+def _has_lock(root):
+    # Do not let a sibling language in a monorepo suppress Python. Preserve
+    # every Python lock and any file whose ownership is unknown.
+    foreign = {
+        "yarn.lock",
+        "composer.lock",
+        "bun.lock",
+        "Cargo.lock",
+        "Gemfile.lock",
+        "mix.lock",
+    }
+    return any(
+        (p.name.endswith(".lock") and p.name not in foreign)
+        or (p.name.startswith("pylock") and p.suffix == ".toml")
+        for p in Path(root).iterdir()
+    )
+
+
 def recover(*, root, reason, files, recipe, command, record, profile):
     """Attempt a clean isolated rebuild. False leaves the original lock fallback intact."""
     try:
         manifest, lines, pins = _manifest(files, profile)
         first = _pin(reason)
-        if (
-            first not in pins
-            or any(Path(root).glob("*.lock"))
-            or any(Path(root).glob("pylock*.toml"))
-        ):
+        if first not in pins or _has_lock(root):
             return False
         require(
             command[:2] == ["docker", "build"]
@@ -470,6 +506,10 @@ def recover(*, root, reason, files, recipe, command, record, profile):
         tmp = Path(command[-1])
         require(
             tmp.is_absolute()
+            and not any(
+                p.is_symlink()
+                for p in (tmp, tmp / "Dockerfile", tmp / "requirements.txt")
+            )
             and (tmp / "Dockerfile").read_bytes() == recipe.encode()
             and (tmp / "requirements.txt").read_bytes() == manifest,
             "输入与原构建不符",

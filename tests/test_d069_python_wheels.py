@@ -438,3 +438,156 @@ def test_unverified_build_not_accepted(tmp_path, monkeypatch, mode):
             "publish_race": "publish",
         }[mode]
     )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "uv.lock",
+        "requirements.dev.lock",
+        "poetry.lock",
+        "unknown.lock",
+        "pylock.runtime.toml",
+        "pylock.toml",
+    ],
+)
+def test_polyglot_lock_authority(tmp_path, name):
+    for foreign in (
+        "composer.lock",
+        "yarn.lock",
+        "Cargo.lock",
+        "Gemfile.lock",
+        "bun.lock",
+        "mix.lock",
+    ):
+        (tmp_path / foreign).touch()
+    assert not wheels._has_lock(tmp_path)
+    (tmp_path / name).touch()
+    assert wheels._has_lock(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"Labels": 0},
+        {"Labels": False},
+        {"Labels": []},
+        {"Labels": {"io.yanzhen.python-wheels.v0": "!"}},
+        {"Labels": {wheels.LABEL: base64.b64encode(b"null").decode()}},
+        {
+            "Labels": {
+                wheels.LABEL: base64.b64encode(
+                    b'{"profile":"full","profile":"runtime"}'
+                ).decode()
+            }
+        },
+        {"Labels": {wheels.LABEL: base64.b64encode(b'{"unexpected":true}').decode()}},
+    ],
+)
+def test_malformed_receipt_never_treated_as_ordinary_cache(monkeypatch, data):
+    config = {"User": "65534:65534", **(data or {})}
+    monkeypatch.setattr(
+        wheels.subprocess,
+        "run",
+        lambda cmd, **_: subprocess.CompletedProcess(
+            cmd, 0, json.dumps(config).encode(), b""
+        ),
+    )
+    assert not wheels.verify_cached(
+        image=IMAGE,
+        record=[],
+        files={"requirements.txt": b"driver==1.2\n"},
+        profile="full",
+    )
+
+
+@pytest.mark.parametrize("field", ["requirements.txt", "Dockerfile"])
+def test_symlinked_context_declined(tmp_path, monkeypatch, field):
+    args = context(tmp_path)
+    path = Path(args["command"][-1]) / field
+    path.rename(tmp_path / field)
+    path.symlink_to(tmp_path / field)
+    monkeypatch.setattr(
+        wheels, "_collect", lambda *_: pytest.fail("unexpected acquisition")
+    )
+    assert not wheels.recover(**args)
+
+
+def test_library_cache_must_match_declared_system_dependencies(monkeypatch):
+    manifest = b"driver==1.2\nweasyprint==70.0\n"
+    data = proof(manifest)
+    monkeypatch.setattr(wheels, "_inspect", lambda _: data)
+    args = {
+        "image": IMAGE,
+        "record": [],
+        "files": {"requirements.txt": manifest},
+        "profile": "full",
+    }
+    assert not wheels.verify_cached(**args)
+    data["libraries"] = wheels._libraries(wheels._manifest(args["files"], "full")[1])
+    assert wheels.verify_cached(**args)
+    data["archives"][0]["unexpected"] = "hidden-field"
+    assert not wheels.verify_cached(**args)
+    assert "hidden-field" not in str(args["record"][-1])
+
+
+def test_real_offline_pip_direct_and_pinned_requirements(tmp_path):
+    """Exercise pip's actual resolver using only a synthetic wheel and --dry-run."""
+    ensurepip = pytest.importorskip("ensurepip")
+    archives = list(Path(ensurepip.__path__[0]).glob("_bundled/pip*.whl"))
+    if not archives:
+        pytest.skip("interpreter does not ship pip")
+    root = tmp_path.resolve()
+    folder = root / "0"
+    folder.mkdir()
+    (root / "downloads").mkdir()
+    (root / "pins.json").write_text('["driver==1.2"]')
+    (root / "requirements.txt").write_text("driver==1.2\n")
+    (root / "verify.py").write_text(wheels.VERIFY)
+    file = folder / "driver-1.2-py3-none-any.whl"
+    with zipfile.ZipFile(file, "w") as z:
+        z.writestr(
+            "driver-1.2.dist-info/METADATA",
+            "Metadata-Version: 2.1\nName: driver\nVersion: 1.2\n",
+        )
+        z.writestr(
+            "driver-1.2.dist-info/WHEEL",
+            "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        z.writestr("driver-1.2.dist-info/RECORD", "")
+    py = [sys.executable, "-I", "-B", "-S"]
+    cmd = [*py, str(root / "verify.py")]
+    subprocess.run(cmd, check=True)
+    code = (
+        "import runpy,sys; sys.path.insert(0, "
+        + repr(str(archives[0]))
+        + "); runpy.run_module('pip',run_name='__main__')"
+    )
+    subprocess.run(
+        [
+            *py,
+            "-c",
+            code,
+            "--isolated",
+            "install",
+            "--dry-run",
+            "--ignore-installed",
+            "--disable-pip-version-check",
+            "--no-cache-dir",
+            "--no-index",
+            "--only-binary=:all:",
+            "--find-links=downloads",
+            "--find-links=0",
+            "--report",
+            "report.json",
+            "-r",
+            "requirements.txt",
+            "-r",
+            "forced.txt",
+        ],
+        check=True,
+        cwd=root,
+        env={"PIP_CONFIG_FILE": "/dev/null", "HOME": str(root)},
+        capture_output=True,
+    )
+    subprocess.run([*cmd, "installed"], check=True)
