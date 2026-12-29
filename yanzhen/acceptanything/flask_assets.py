@@ -18,6 +18,7 @@ from pathlib import Path, PurePosixPath
 
 import esprima
 
+from ..verifyagent.schema import digest as json_digest
 from ..verifyagent.source_runner import docker, workspace
 from . import assets, build_cache, runtime_observation
 from .build_progress import Watch
@@ -728,7 +729,9 @@ def compile_assets(root, schema, files, row):
         ).stdout
 
 
-def package_notices(raw, names, dest, root, schema, doc, prefix, linked):
+def package_notices(
+    raw, names, dest, root, schema, doc, prefix, linked, *, packages_out
+):
     """Verify copied npm documentation without publishing it to the application.
 
     A basename by itself proves nothing. Require a direct copy of a package
@@ -759,7 +762,8 @@ def package_notices(raw, names, dest, root, schema, doc, prefix, linked):
             metadata in linked and doc.get(metadata) == prefix + metadata,
             "随包文档缺少绑定的包声明",
         )
-        pkg = json.loads((dest / metadata).read_bytes(), object_pairs_hook=unique)
+        manifest_data = (dest / metadata).read_bytes()
+        pkg = json.loads(manifest_data, object_pairs_hook=unique)
         package, version, entry = pkg["name"], pkg["version"], pkg["main"]
         require(
             isinstance(package, str)
@@ -767,7 +771,8 @@ def package_notices(raw, names, dest, root, schema, doc, prefix, linked):
                 r"(?:@[a-z0-9_-][a-z0-9._-]*/)?[a-z0-9_-][a-z0-9._-]*", package
             )
             and isinstance(version, str)
-            and version
+            and re.fullmatch(r"[A-Za-z0-9_+.-]+", version)
+            and isinstance(entry, str)
             and packages.get("node_modules/" + package, {}).get("version") == version,
             "随包文档缺少锁定的依赖版本",
         )
@@ -779,6 +784,13 @@ def package_notices(raw, names, dest, root, schema, doc, prefix, linked):
             and doc.get(main.as_posix()) == prefix + main.as_posix(),
             "随包文档未绑定运行入口",
         )
+        # Keep the three public lock/entry fields only, never arbitrary package metadata.
+        packages_out[path.parent.as_posix()] = {
+            "name": package,
+            "version": version,
+            "main": main.relative_to(path.parent).as_posix(),
+            "metadata_sha256": digest(manifest_data),
+        }
     records = {}
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
         for member in archive:
@@ -823,26 +835,38 @@ def mount(root, output, schema, row, raw):
         stage = Path(folder)
         dest = stage / schema["destination"]
         files = assets.unpack(raw, dest, require_index=False)
-        doc = json.loads(
-            (dest / schema["manifest"]).read_bytes(), object_pairs_hook=unique
-        )
+        manifest_blob = (dest / schema["manifest"]).read_bytes()
+        doc = json.loads(manifest_blob, object_pairs_hook=unique)
         require(isinstance(doc, dict) and doc, "Webpack 清单为空")
         known = {item["path"] for item in files if item["size"]}
         linked = set()
         notices = set()
+        links = {}
+        package_info = {}
         for key, url in doc.items():
             require(
                 isinstance(url, str) and url.startswith(row["prefix"]),
                 "清单引用了其他来源的静态资源",
             )
             name = url[len(row["prefix"]) :]
+            # Logical chunk names need not be public identifiers. Preserve their
+            # equality to delivered paths without exporting the raw manifest.
+            links[digest(key.encode())] = name
             if name in known:
                 linked.add(name)
             else:
                 require(key == name, "清单引用了未交付的静态资源")
                 notices.add(name)
         records = package_notices(
-            raw, notices, dest, root, schema, doc, row["prefix"], linked
+            raw,
+            notices,
+            dest,
+            root,
+            schema,
+            doc,
+            row["prefix"],
+            linked,
+            packages_out=package_info,
         )
         require(
             any(n.endswith((".js", ".mjs", ".css")) for n in linked),
@@ -852,7 +876,23 @@ def mount(root, output, schema, row, raw):
             item["path"] = schema["destination"] + "/" + item["path"]
         stage.chmod(0o755)
         stage.rename(output)
+    args = mount_args(output)
+    # This is a read-only staging receipt, not a claim of HTTP reachability.
+    # The application trial records whether it actually received the mount.
     row.update(
+        delivery={
+            "protocol": "flask-static/v1",
+            "archive_sha256": digest(raw),
+            "archive_bytes": len(raw),
+            "manifest_sha256": digest(manifest_blob),
+            "index_sha256": json_digest(
+                [schema, files, links, package_info, records, row["prefix"]]
+            ),
+            "target": "/run/yz-static",
+            "readonly": True,
+        },
+        manifest_links=links,
+        notice_packages=package_info,
         files=files,
         references=len(linked),
         manifest_entries=len(doc),
@@ -860,7 +900,7 @@ def mount(root, output, schema, row, raw):
         status="ready",
         phase="delivered",
     )
-    return mount_args(output)
+    return args
 
 
 def mount_args(output):
