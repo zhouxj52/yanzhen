@@ -1265,8 +1265,9 @@ async def prepare(sb, *, entry="/", on_verified=None, setup_planner=None):
                     if jar:
                         sb.sessions[role] = jar
                         if role == "member" and "method" not in evidence:
-                            # Kept only in memory. A second independent account must be distinct.
+                            # Retain only a fingerprint to bind later self-profile observations.
                             sb.registration_subject = digest(values["account"])
+                            evidence["synthetic_subject"] = sb.registration_subject
                         state = sb.info.setdefault(
                             "state", dict(framework="web", roles=[], paths=[])
                         )

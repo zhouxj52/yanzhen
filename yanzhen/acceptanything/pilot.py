@@ -1294,6 +1294,11 @@ class Explorer:
                             "query_trial 是当前成员对新记录做检索、无匹配对照、复查和清除条件。"
                             "matched 只代表该样本检索与反例一致，不能推为任意条件或权限结论。"
                         )
+                    if any(fact.get("kind")=="shared_record" for fact in j.get("scoped",[])):
+                        prompt["instruction"]+=(
+                            "shared_record 是本轮新建记录加入临时只读成员后，两人分别复读的样本。"
+                            "linked 描述关联条目的实际能见情况。不要重复写入、修改权限或推断写入限制已验证。"
+                        )
                     if any(fact.get("kind")=="related_record" for fact in j.get("scoped",[])):
                         prompt["instruction"]+=(
                             "related_record 是创建后列表与详情均已复读的关联记录。可以从已见界面找它的展示，"

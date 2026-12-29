@@ -1064,6 +1064,12 @@ class Job:
                                 plan["children"]=children
                     except (IndexError,KeyError,OSError,ValueError,TypeError,AttributeError,RecursionError) as exc:
                         self.gap("children","无法绑定关联操作 "+type(exc).__name__,kind="planning")
+                    from .collaboration_contract import share_policy
+                    try:
+                        if sharing := share_policy(plan, self.scope.root.resolve()):
+                            plan["collaboration"] = sharing
+                    except (ValueError, KeyError, OSError, TypeError, AttributeError, RecursionError) as exc:
+                        self.gap("collaboration", "无法绑定协作操作 " + type(exc).__name__, kind="planning")
         self.state.update(plan=plan, digest=digest(plan))
         self.state["design_review"] = []
         for call in self.state.get("model", {}).get("calls", []):
@@ -1391,6 +1397,13 @@ class Job:
                     await child_flow.run(self, lambda: save(self.state))
             except Exception as exc:
                 self.gap("children",type(exc).__name__,kind="execution")
+            try:
+                if (self.auto and self.state.get("plan", {}).get("collaboration")
+                        and not asyncio.current_task().cancelling()):
+                    from . import collaboration
+                    await collaboration.run(self, lambda: save(self.state))
+            except Exception as exc:
+                self.gap("collaboration", type(exc).__name__, kind="execution")
             finally:
                 self.peer_session = None
             # Keep exploratory writes out of frozen checks and their original readbacks.

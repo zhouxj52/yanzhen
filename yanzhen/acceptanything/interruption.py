@@ -48,6 +48,7 @@ def unresolved(state):
         "peer_result",
         "surface_report",
         "child_report",
+        "share_report",
         "query_result",
         "lookup_result",
         "preference_result",

@@ -66,6 +66,8 @@ def scoped(state):
     parent = digest(plan)
     facts = surface_facts(state.get("surface_report"))
     facts.extend(child_facts(state.get("child_report"), parent))
+    from .collaboration_contract import share_facts
+    facts.extend(share_facts(state.get("share_report"), parent))
     from .query_contract import query_facts
     facts.extend(query_facts(state.get("query_result"), parent))
     sample = state.get("preference_result")

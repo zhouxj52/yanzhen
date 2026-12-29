@@ -836,6 +836,30 @@ function recoveryPanel(s) {
       esc(queries.rounds?.some(r=>r.error)?"部分设计未完成":"未选择检索样本")+'</p>')+
       '<p class="muted">对已保存值和未提交值分别检索两次，再清除筛选。结果只适用于本次样本。</p></div>');
   }
+  const shared=s.share_report;
+  if(shared){
+    const states={observed:"双方复读一致",stopped:"模型停止",unavailable:"未完成",precondition_missing:"前置条件不足",
+      write_unconfirmed:"加入结果待确认",readback_incomplete:"复读未完成",planning:"正在设计",executing:"正在核对",
+      incomplete:"证据不足",owner_only:"仅创建者列表可见",difference:"观察结果不同"};
+    const names={self:"本人信息",detail:"记录详情",members:"成员列表",parent:"记录列表",linked:"关联列表"};
+    const outcomes={identity:"身份已核实",unbound:"账号不匹配",same_user:"身份重合",available:"可加入",occupied:"已有成员",
+      relation_unconfirmed:"未核实成员",relation_mismatch:"角色不符",added:"已收到回执",reader:"只读成员",
+      control_hit:"命中反例",absent:"未见",prior_hit:"加入前可见",not_observed:"未见",different_object:"记录不同",
+      owner_mismatch:"所有者不同",same:"匹配",unconfirmed:"结果待确认"};
+    const segment=(row,label)=>{
+      const title=label+" · "+(states[row.state]||"待核实")+" · "+(row.events||[]).length+" 次请求";
+      return '<details><summary>'+esc(title)+'</summary>'+
+        [row.decision?.purpose,row.decision?.expected,row.decision?.counterexample].filter(Boolean).map(v=>'<p>'+esc(v)+'</p>').join("")+
+        (row.events||[]).map((x,i)=>'<p>'+esc([(i+1)+". "+(x.actor==="member"?"创建者":"读者"),
+          x.phase==="add_reader"?"加入只读成员":names[x.view],x.status?"HTTP "+x.status:"",outcomes[x.observation]||"等待响应"].filter(Boolean).join(" · "))+'</p>').join("")+
+        details("请求与核对依据",row)+'</details>';
+    };
+    const rows=(shared.turns||[]).map(t=>segment(t,t.origin?t.origin.case+" / #"+t.origin.parent:"协作选择")+
+        (t.followup?segment(t.followup,"关联记录"):"")).join("");
+    html+=card("跨角色协作",'<div class="basis">'+rows+((shared.unbound||[]).length?
+      '<p>缺少身份或记录依据，未执行 '+shared.unbound.length+' 项</p>':"")+
+      '<p class="muted">仅记录两位临时用户实际看到的内容，未验证写入限制。</p>'+details("模型与协作记录",shared)+'</div>');
+  }
   const ct=s.child_report;
   if(ct){
     const labels={owner_only:"创建者两次核对一致",not_in_peer_responses:"创建者核对一致，对照列表未见",
@@ -1743,7 +1767,7 @@ function evidence(s, checks) {
           ? item(
               "model",
               "模型调用记录",
-              ((s.model.actual_model_requests || 0)+(s.environment_model?.actual_model_requests||0)+(s.adaptive?.usage?.actual_model_requests||0)+(s.pilot?.usage?.actual_model_requests||0)+(s.surface_report?.usage?.actual_model_requests||0)+(s.child_report?.usage?.actual_model_requests||0)+(s.scenario_execution?.usage?.actual_model_requests||0)+(s.live_decisions||[]).reduce((n,r)=>n+(r.usage?.actual_model_requests||0),0)) + " 次请求",
+              ((s.model.actual_model_requests || 0)+(s.environment_model?.actual_model_requests||0)+(s.adaptive?.usage?.actual_model_requests||0)+(s.pilot?.usage?.actual_model_requests||0)+(s.surface_report?.usage?.actual_model_requests||0)+(s.child_report?.usage?.actual_model_requests||0)+(s.share_report?.usage?.actual_model_requests||0)+(s.scenario_execution?.usage?.actual_model_requests||0)+(s.live_decisions||[]).reduce((n,r)=>n+(r.usage?.actual_model_requests||0),0)) + " 次请求",
             )
           : "") +
         item("workflow", "openJiuwen 工作流", s.workflow_id) +
@@ -1913,7 +1937,7 @@ function modelActivity(s) {
     next_observation:"分析页面", interaction:"规划交互", broadcast_journey:"规划视频验证",
     linked_view_plan:"设计列表与详情核对", role_collection_plan:"规划跨角色列表核对", peer_comparison:"设计同级账号对照", query_contrast:"设计检索正反例", surface_readback:"选择跨端核对入口",extend_collection:"选择关联操作",lookup_plan:"设计检索反例",browser_preference:"设计本地偏好复查"};
   const old = s.model_interruption, live = s.model_activity || [];
-  const batches = [s.model, s.environment_model, s.adaptive?.usage, s.pilot?.usage, s.surface_report?.usage, s.child_report?.usage,
+  const batches = [s.model, s.environment_model, s.adaptive?.usage, s.pilot?.usage, s.surface_report?.usage, s.child_report?.usage, s.share_report?.usage,
     s.scenario_execution?.usage, ...(s.live_decisions || []).map(d=>d.usage)];
   const unknown = new Map(), deferred = new Map(), rejected = new Map(), invalid = new Map();
   for (const usage of batches) for (const c of usage?.calls || []) {

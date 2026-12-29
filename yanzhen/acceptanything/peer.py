@@ -331,6 +331,7 @@ async def replicate(job, proof):
                 != original["comparison"][0]["view_sha256"],
                 "第二身份没有独立视图",
             )
+            proof["synthetic_subject"] = digest(values["account"])
             return jar
         finally:
             await b.close()
