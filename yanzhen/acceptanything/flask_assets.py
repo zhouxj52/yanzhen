@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 import json
 import re
 import subprocess
 import tarfile
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import esprima
 
@@ -727,6 +728,87 @@ def compile_assets(root, schema, files, row):
         ).stdout
 
 
+def package_notices(raw, names, dest, root, schema, doc, prefix, linked):
+    """Verify copied npm documentation without publishing it to the application.
+
+    A basename by itself proves nothing. Require a direct copy of a package
+    directory (manifest names equal output paths), with the installed version
+    declared by the input lock and its actual JS entry delivered. The archive
+    used here already passed assets.unpack's regular file and path checks.
+    """
+    if not names:
+        return []
+    lock = (root / "package-lock.json").read_bytes()
+    require(digest(lock) == schema["sources"]["package-lock.json"], "锁文件已变化")
+    packages = json.loads(lock, object_pairs_hook=unique)["packages"]
+    for name in names:
+        path = PurePosixPath(name)
+        require(
+            path.name in {"LICENSE", "LICENSE.md", "README", "README.md", "NOTICE"}
+            and len(path.parts) >= 2
+            and path.as_posix() == name
+            and not path.is_absolute()
+            and all(
+                not part.startswith(".") and "\\" not in part for part in path.parts
+            )
+            and doc.get(name) == prefix + name,
+            "清单引用了未交付的静态资源",
+        )
+        metadata = (path.parent / "package.json").as_posix()
+        require(
+            metadata in linked and doc.get(metadata) == prefix + metadata,
+            "随包文档缺少绑定的包声明",
+        )
+        pkg = json.loads((dest / metadata).read_bytes(), object_pairs_hook=unique)
+        package, version, entry = pkg["name"], pkg["version"], pkg["main"]
+        require(
+            isinstance(package, str)
+            and re.fullmatch(
+                r"(?:@[a-z0-9_-][a-z0-9._-]*/)?[a-z0-9_-][a-z0-9._-]*", package
+            )
+            and isinstance(version, str)
+            and version
+            and packages.get("node_modules/" + package, {}).get("version") == version,
+            "随包文档缺少锁定的依赖版本",
+        )
+        main = path.parent / entry
+        require(
+            main.is_relative_to(path.parent)
+            and main.as_posix() in linked
+            and main.suffix in (".js", ".mjs")
+            and doc.get(main.as_posix()) == prefix + main.as_posix(),
+            "随包文档未绑定运行入口",
+        )
+    records = {}
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+        for member in archive:
+            name = PurePosixPath(member.name).as_posix()
+            if name not in names:
+                continue
+            require(
+                member.isfile()
+                and not member.issparse()
+                and name not in records
+                and member.size,
+                "随包文档为空或重复",
+            )
+            body = archive.extractfile(member).read()
+            text = body.decode("utf-8")
+            require(
+                text.strip()
+                and not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", text),
+                "随包文档内容无效",
+            )
+            records[name] = {
+                "path": name,
+                "size": len(body),
+                "sha256": digest(body),
+                "served": False,
+            }
+    require(set(records) == names, "随包文档原件缺失")
+    return [records[name] for name in sorted(records)]
+
+
 def mount(root, output, schema, row, raw):
     require(
         not output.exists() and not output.is_symlink() and "," not in str(output),
@@ -747,14 +829,21 @@ def mount(root, output, schema, row, raw):
         require(isinstance(doc, dict) and doc, "Webpack 清单为空")
         known = {item["path"] for item in files if item["size"]}
         linked = set()
-        for url in doc.values():
+        notices = set()
+        for key, url in doc.items():
             require(
                 isinstance(url, str) and url.startswith(row["prefix"]),
                 "清单引用了其他来源的静态资源",
             )
             name = url[len(row["prefix"]) :]
-            require(name in known, "清单引用了未交付的静态资源")
-            linked.add(name)
+            if name in known:
+                linked.add(name)
+            else:
+                require(key == name, "清单引用了未交付的静态资源")
+                notices.add(name)
+        records = package_notices(
+            raw, notices, dest, root, schema, doc, row["prefix"], linked
+        )
         require(
             any(n.endswith((".js", ".mjs", ".css")) for n in linked),
             "清单未绑定脚本或样式",
@@ -763,7 +852,14 @@ def mount(root, output, schema, row, raw):
             item["path"] = schema["destination"] + "/" + item["path"]
         stage.chmod(0o755)
         stage.rename(output)
-    row.update(files=files, references=len(linked), status="ready", phase="delivered")
+    row.update(
+        files=files,
+        references=len(linked),
+        manifest_entries=len(doc),
+        unserved_documents=records,
+        status="ready",
+        phase="delivered",
+    )
     return mount_args(output)
 
 

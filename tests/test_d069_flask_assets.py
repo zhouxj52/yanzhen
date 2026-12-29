@@ -466,3 +466,106 @@ def test_web_memory_budget_not_available_for_services_or_tests(
     }
     with pytest.raises(ValueError), source_runner.workspace(tmp_path, IMAGE, **options):
         pytest.fail("unexpected success")
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "",
+        "missing",
+        "alias",
+        "untracked",
+        "duplicate",
+        "empty",
+        "nul",
+        "format",
+        "wrong_package",
+        "entry",
+        "entry_missing",
+        "lock_changed",
+        "nontext",
+        "not_notice",
+        "not_script",
+        "unrelated",
+        "other_missing",
+        "parent",
+        "unsafe",
+    ],
+)
+def test_static_copied_package_documents_are_present_verified_and_not_served(
+    tmp_path, fault
+):
+    sb = sample(tmp_path)
+    root = sb.root
+    lock = json.loads((root / "package-lock.json").read_bytes())
+    lock["packages"]["node_modules/@ui/widgets"] = {"version": "2.0.0"}
+    (root / "package-lock.json").write_text(json.dumps(lock))
+    schema = fa.declared(root)
+    prefix = "vendor/widgets/"
+    manual = prefix + {
+        "not_notice": "output.md",
+        "unsafe": "setup.py",
+        "parent": "../README.md",
+    }.get(fault, "README.md")
+    meta = prefix + "package.json"
+    main = prefix + "lib/main.js"
+    manifest = {n: "/compiled/" + n for n in (manual, meta, main)}
+    if fault == "alias":
+        manifest["main.js"] = manifest.pop(manual)
+    if fault == "untracked":
+        manifest.pop(meta)
+    if fault == "other_missing":
+        manifest["other.css"] = "/compiled/other.css"
+    if fault == "entry_missing":
+        manifest.pop(main)
+    if fault == "lock_changed":
+        (root / "package-lock.json").write_text("{}")
+    pkg = {
+        "name": "@ui/widgets",
+        "version": "1.9.2" if fault == "wrong_package" else "2.0.0",
+        "main": {
+            "entry": "missing.js",
+            "unrelated": "../main.js",
+            "not_script": "package.json",
+        }.get(fault, "./lib/main.js"),
+    }
+    contents = [
+        (meta, json.dumps(pkg).encode()),
+        (main, b"let x = 1"),
+        ("web.json", json.dumps(manifest).encode()),
+    ]
+    if fault != "missing":
+        contents.append(
+            (
+                manual,
+                {
+                    "empty": b"",
+                    "format": b"  \t\n",
+                    "nontext": b"\xff",
+                    "nul": b"ok\0",
+                }.get(fault, b"docs"),
+            )
+        )
+    if fault == "duplicate":
+        contents.append((manual, b"duplicate"))
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w:") as tar:
+        for path, body in contents:
+            item = tarfile.TarInfo(path)
+            item.size = len(body)
+            tar.addfile(item, io.BytesIO(body))
+    out = tmp_path / "out"
+    row = {"prefix": "/compiled/"}
+    if fault:
+        with pytest.raises(ValueError):
+            fa.mount(root, out, schema, row, raw.getvalue())
+        assert not out.exists()
+        return
+    fa.mount(root, out, schema, row, raw.getvalue())
+    assert row["references"] == 2 and row["manifest_entries"] == 3
+    assert row["unserved_documents"] == [
+        {"path": manual, "served": False, "size": 4, "sha256": fa.digest(b"docs")}
+    ]
+    assert not (out / DEST / manual).exists()
+    assert json.loads((out / DEST / "web.json").read_bytes()) == manifest
+    fa.verify_previous(out, root, row)
