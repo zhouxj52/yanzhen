@@ -239,6 +239,7 @@ def test_batch_isolation_and_inspect_before_publish(tmp_path, monkeypatch):
             assert "libpq5" in doc and doc.count("USER 65534:65534") == 2
             assert "libpq-dev" not in doc.split("FROM runtime_base\n")[-1]
             assert "RUN --network=none python -I -m pip install" in doc
+            assert "--find-links=/verified/0 --find-links=/verified/1" in doc
             assert "RUN --network=none python -I -m pip check" in doc
             assert "COPY . " not in doc
             Path(cmd[cmd.index("--iidfile") + 1]).write_text(IMAGE)
@@ -340,3 +341,35 @@ def test_independent_wheel_identity(tmp_path, change):
     (tmp_path / "report.json").write_text(json.dumps({"install": [row]}))
     result = subprocess.run([*cmd, "installed"], capture_output=True, check=False)
     assert (result.returncode == 0) == (change == "good")
+
+
+def test_bridge_requires_approved_python_receipt():
+    tag = "yz-runtime:" + "b" * 64
+    record = [
+        {
+            "stack": "py",
+            "source": "resolution",
+            "requested": "python:3.12-slim",
+            "selected": tag,
+            "base_image": IMAGE,
+        }
+    ]
+    rest = (
+        (wheels.ROOT / "scripts/fusion-runner/Dockerfile.python")
+        .read_text()
+        .partition("\n")[2]
+    )
+    bridged = f"FROM {tag}\n" + rest
+    assert wheels._header(bridged, record).startswith(f"FROM {tag} AS runtime_base\n")
+    assert wheels._header("FROM python:3.12-slim\n" + rest).startswith(
+        "FROM python:3.12-slim AS "
+    )
+    with pytest.raises(ValueError):
+        wheels._header(bridged, [])
+    for field, value in [
+        ("base_image", "tag"),
+        ("selected", "yz-runtime:" + "c" * 64),
+        ("requested", "other:1"),
+    ]:
+        with pytest.raises(ValueError):
+            wheels._header(bridged, [{**record[0], field: value}])

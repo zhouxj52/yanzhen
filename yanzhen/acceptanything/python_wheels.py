@@ -172,13 +172,34 @@ def _collect(pins, first, folder):
         return rows
 
 
-def _header(recipe):
+def _header(recipe, record=()):
     base, _, rest = (
         (ROOT / "scripts/fusion-runner/Dockerfile.python").read_text().partition("\n")
     )
     first, _, _ = recipe.partition("\n")
+    bridge = re.fullmatch(r"FROM (yz-runtime:[0-9a-f]{64})", first)
+    if bridge:
+        # The daemon may report a manifest digest, not the config digest in
+        # the bridge tag. The registry's receipt binds both references.
+        receipt = next(
+            (
+                r
+                for r in reversed(record)
+                if r.get("source") == "resolution" and r.get("stack") == "py"
+            ),
+            {},
+        )
+        require(
+            receipt.get("selected") == bridge[1]
+            and IMAGE.fullmatch(receipt.get("base_image", ""))
+            and re.fullmatch(
+                r"python:3\.\d+(?:\.\d+)?-slim", receipt.get("requested", "")
+            ),
+            "运行时桥缺少镜像回执",
+        )
     require(
-        first == base
+        bridge
+        or first == base
         or re.fullmatch(
             r"FROM (?:(?:mirror\.gcr\.io|docker\.io)/library/)?python:3\.\d+(?:\.\d+)?-slim",
             first,
@@ -272,7 +293,7 @@ RUN --network=none python -I -m pip wheel --disable-pip-version-check --no-index
     # must still resolve against the original manifest in the offline stage.
     doc += """FROM runtime_base AS binaries
 COPY binary.txt /tmp/binary.txt
-RUN mkdir /downloads && python -I -m pip download --only-binary=:all: --disable-pip-version-check --no-cache-dir --no-deps --dest=/downloads -r /tmp/binary.txt
+RUN mkdir /downloads && (python -I -m pip download --only-binary=:all: --disable-pip-version-check --no-cache-dir --dest=/downloads -r /tmp/binary.txt || (rm -rf /downloads/* && python -I -m pip download --only-binary=:all: --disable-pip-version-check --no-cache-dir --no-deps --dest=/downloads -r /tmp/binary.txt))
 FROM runtime_base
 WORKDIR /deps
 COPY requirements.txt ./
@@ -281,8 +302,9 @@ COPY --from=binaries /downloads/ /downloads/
 """
     for i in range(len(pins)):
         doc += f"COPY --from=wheel{i} /tmp/built/*.whl /verified/{i}/\n"
-    doc += """RUN --network=none python -I -S /verified/verify.py
-RUN --network=none python -I -m pip install --disable-pip-version-check --no-cache-dir --no-index --only-binary=:all: --find-links=/downloads --report /verified/report.json -r requirements.txt -r /verified/forced.txt
+    links = " ".join(f"--find-links=/verified/{i}" for i in range(len(pins)))
+    doc += f"""RUN --network=none python -I -S /verified/verify.py
+RUN --network=none python -I -m pip install --disable-pip-version-check --no-cache-dir --no-index --only-binary=:all: --find-links=/downloads {links} --report /verified/report.json -r requirements.txt -r /verified/forced.txt
 RUN --network=none python -I -S /verified/verify.py installed && rm -rf /verified /downloads
 ENV PYTHONDONTWRITEBYTECODE=1
 USER 65534:65534
@@ -417,7 +439,7 @@ def recover(*, root, reason, files, recipe, command, record, profile):
             and (tmp / "requirements.txt").read_bytes() == manifest,
             "输入与原构建不符",
         )
-        header = _header(recipe)
+        header = _header(recipe, record)
     except (ImportError, *FAILURES):
         return False
     step = {
