@@ -1,0 +1,342 @@
+"""Offline regressions. No Docker daemon, application code, or network needed."""
+
+import base64
+import json
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import httpx
+import pytest
+
+from yanzhen.acceptanything import python_wheels as wheels
+
+IMAGE = "sha256:" + "a" * 64
+TAG = "yz-deps:py-" + "b" * 12
+RAW = b"opaque verified archive"
+URL = "https://files.pythonhosted.org/packages/aa/12/" + "e" * 60 + "/"
+
+
+def metadata(name="driver", version="1.2", binary=None):
+    filename = f"{name}-{version}.tar.gz"
+    items = [
+        {
+            "url": URL + filename,
+            "filename": filename,
+            "digests": {"sha256": wheels._digest(RAW)},
+            "size": len(RAW),
+            "packagetype": "sdist",
+            "yanked": False,
+        }
+    ]
+    if binary:
+        items.append(
+            {"packagetype": "bdist_wheel", "filename": f"{name}-{version}-{binary}.whl"}
+        )
+    return {"info": {"name": name, "version": version}, "urls": items}
+
+
+def proof(manifest=b"driver==1.2\n", profile="full"):
+    row = metadata()["urls"][0]
+    return {
+        "manifest_sha256": wheels._digest(manifest),
+        "profile": profile,
+        "archives": [
+            {
+                "pin": "driver==1.2",
+                "url": row["url"],
+                "size": len(RAW),
+                "filename": row["filename"],
+                "sha256": wheels._digest(RAW),
+                "metadata_sha256": "a" * 64,
+            }
+        ],
+    }
+
+
+def context(tmp_path, manifest=b"driver==1.2\n"):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "setup.py").write_text('raise ValueError("never run")')
+    tmp = tmp_path / "original"
+    tmp.mkdir()
+    recipe = (wheels.ROOT / "scripts/fusion-runner/Dockerfile.python").read_text()
+    (tmp / "Dockerfile").write_text(recipe)
+    (tmp / "requirements.txt").write_bytes(manifest)
+    return {
+        "root": root,
+        "reason": "driver==1.2",
+        "files": {"requirements.txt": manifest},
+        "recipe": recipe,
+        "record": [],
+        "profile": "full",
+        "command": [
+            "docker",
+            "build",
+            "--platform=linux/arm64",
+            "--pull=false",
+            "-t",
+            TAG,
+            str(tmp),
+        ],
+    }
+
+
+def index(monkeypatch, overrides=None, payload=RAW):
+    def request(req):
+        if req.url.host == "files.pythonhosted.org":
+            return httpx.Response(200, content=payload)
+        assert req.url.host == "pypi.org"
+        _, _, name, version, _ = req.url.path.split("/")
+        return httpx.Response(
+            200, json=(overrides or {}).get(name, metadata(name, version))
+        )
+
+    transport = httpx.MockTransport(request)
+    monkeypatch.setattr(wheels.httpx, "HTTPTransport", lambda **_: transport)
+
+
+@pytest.mark.parametrize(
+    "tag",
+    ["py3-none-any", "cp312-cp312-manylinux2014_x86_64", "cp311-cp311-linux_aarch64"],
+)
+def test_linux_wheel_stays_binary(tag):
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, json=metadata(binary=tag))
+        )
+    ) as client:
+        assert wheels._candidate(client, "driver==1.2") is None
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "yanked",
+        "name",
+        "version",
+        "url",
+        "multiple",
+        "length",
+        "digest",
+        "source",
+        "filename",
+    ],
+)
+def test_invalid_release_never_builds(tmp_path, monkeypatch, fault):
+    data = metadata()
+    row = data["urls"][0]
+    if fault == "yanked":
+        row["yanked"] = True
+    if fault == "name":
+        data["info"]["name"] = "other"
+    if fault == "version":
+        data["info"]["version"] = "2.0"
+    if fault == "url":
+        row["url"] = row["url"].replace(
+            "files.pythonhosted.org", "files.pythonhosted.org.invalid"
+        )
+    if fault == "multiple":
+        data["urls"].append(row.copy())
+    if fault == "length":
+        row["size"] += 1
+    if fault == "digest":
+        row["digests"]["sha256"] = "0" * 64
+    if fault == "filename":
+        row.update(filename="other-1.2.tar.gz", url=URL + "other-1.2.tar.gz")
+    index(monkeypatch, {"driver": data}, b"x" * len(RAW) if fault == "source" else RAW)
+    monkeypatch.setattr(wheels, "_build", lambda *_: pytest.fail("unverified"))
+    args = context(tmp_path)
+    assert not wheels.recover(**args)
+    assert args["record"][-1]["state"] == "blocked"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        b"driver==1.2 --hash=sha256:1234\n",
+        b"driver>=1.2\n",
+        b"driver==1.2; sys_platform=='darwin'\n",
+        b"other==1.2\n",
+        b"driver==1.2\ndriver==1.3\n",
+        b"driver==1.2\n-e .\n",
+        b"driver==1.2\npkg @ https://www.example.invalid/abc\n",
+        b"driver==1.2\n--index-url https://www.example.invalid\n",
+        b"driver==1.2\nfile @ file:///tmp/a\n",
+        b"driver==1.2\n-r more.txt\n",
+    ],
+)
+def test_unbound_inputs_fail_without_acquisition(tmp_path, monkeypatch, bad):
+    monkeypatch.setattr(
+        wheels, "_collect", lambda *_: pytest.fail("unexpected acquisition")
+    )
+    assert not wheels.recover(**context(tmp_path, bad))
+
+
+@pytest.mark.parametrize(
+    "change", ["lock", "manifest", "command", "runtime", "recipe", "profile", "trigger"]
+)
+def test_unsafe_inputs_refused(tmp_path, monkeypatch, change):
+    args = context(tmp_path)
+    if change == "lock":
+        (args["root"] / "uv.lock").touch()
+    if change == "manifest":
+        args["files"]["requirements.txt"] += b"requests\n"
+    if change == "command":
+        args["command"].insert(2, "--network=host")
+    if change == "runtime":
+        args["recipe"] = "FROM untrusted\n" + args["recipe"]
+    if change == "recipe":
+        args["recipe"] += "RUN false\n"
+    if change == "profile":
+        args["profile"] = "override"
+    if change == "trigger":
+        args["reason"] = "driver==1.2 && true"
+    (Path(args["command"][-1]) / "Dockerfile").write_text(args["recipe"])
+    monkeypatch.setattr(
+        wheels, "_collect", lambda *_: pytest.fail("unexpected acquisition")
+    )
+    assert not wheels.recover(**args)
+
+
+def test_batch_isolation_and_inspect_before_publish(tmp_path, monkeypatch):
+    args = context(tmp_path, b"driver==1.2\npsycopg2==2.9.12\nsimple==1.0\n")
+    index(
+        monkeypatch,
+        {
+            "psycopg2": metadata("psycopg2", "2.9.12", "cp312-cp312-win_amd64"),
+            "simple": metadata("simple", "1.0", "py3-none-any"),
+        },
+    )
+    calls = []
+    config = {}
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[1] == "build":
+            assert cmd[:4] == args["command"][:4]
+            assert TAG not in cmd
+            ctx = Path(cmd[-1])
+            assert ctx != Path(args["command"][-1])
+            assert {p.name for p in ctx.iterdir()} == {
+                "driver-1.2.tar.gz",
+                "psycopg2-2.9.12.tar.gz",
+                "Dockerfile",
+                "requirements.txt",
+                "binary.txt",
+                "pins.json",
+                "verify.py",
+            }
+            assert (ctx / "binary.txt").read_text() == "simple==1.0\n"
+            assert (ctx / "requirements.txt").read_bytes() == args["files"][
+                "requirements.txt"
+            ]
+            doc = (ctx / "Dockerfile").read_text()
+            assert doc.count("FROM compiler AS wheel") == 2
+            assert doc.count("RUN --network=none python -I -m pip wheel") == 2
+            assert "build-essential libpq-dev" in doc
+            assert "libpq5" in doc and doc.count("USER 65534:65534") == 2
+            assert "libpq-dev" not in doc.split("FROM runtime_base\n")[-1]
+            assert "RUN --network=none python -I -m pip install" in doc
+            assert "RUN --network=none python -I -m pip check" in doc
+            assert "COPY . " not in doc
+            Path(cmd[cmd.index("--iidfile") + 1]).write_text(IMAGE)
+            label = doc.splitlines()[-1].split("=", 1)[1]
+            config.update(Labels={wheels.LABEL: json.loads(label)}, User="65534:65534")
+        if cmd[-1] == IMAGE:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(config).encode(), b"")
+        return subprocess.CompletedProcess(cmd, 0, IMAGE.encode(), b"")
+
+    monkeypatch.setattr(wheels.subprocess, "run", run)
+    assert wheels.recover(**args)
+    assert calls[1][-1] == IMAGE
+    assert calls[2] == ["docker", "image", "tag", IMAGE, TAG]
+    step = args["record"][-1]
+    assert step["state"] == "verified" and step["image"] == IMAGE
+    assert {a["pin"] for a in step["archives"]} == {"driver==1.2", "psycopg2==2.9.12"}
+    assert (Path(args["command"][-1]) / "Dockerfile").read_text() == args["recipe"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["plain", "good", "other", "profile", "digest", "user", "badjson", "duplicate"],
+)
+def test_cached_labels(monkeypatch, change):
+    p = proof()
+    if change == "profile":
+        p["profile"] = "runtime"
+    if change == "other":
+        p["manifest_sha256"] = "f" * 64
+    if change == "duplicate":
+        p["archives"] *= 2
+    if change == "digest":
+        p["archives"][0]["sha256"] = "bad"
+    label = base64.b64encode(json.dumps(p).encode()).decode()
+    config = {"Labels": {wheels.LABEL: label}, "User": "65534:65534"}
+    if change == "plain":
+        config["Labels"] = None
+    if change == "badjson":
+        config["Labels"][wheels.LABEL] = "!"
+    if change == "user":
+        config["User"] = "root"
+    monkeypatch.setattr(
+        wheels.subprocess,
+        "run",
+        lambda cmd, **_: subprocess.CompletedProcess(
+            cmd, 0, json.dumps(config).encode(), b""
+        ),
+    )
+    assert wheels.verify_cached(
+        image=IMAGE,
+        record=[],
+        files={"requirements.txt": b"driver==1.2\n"},
+        profile="full",
+    ) == (change in {"good", "plain"})
+
+
+@pytest.mark.parametrize(
+    "change", ["good", "name", "version", "filename", "report", "duplicate", "symlink"]
+)
+def test_independent_wheel_identity(tmp_path, change):
+    (tmp_path / "pins.json").write_text('["driver==1.2"]')
+    check = tmp_path / "verify.py"
+    check.write_text(wheels.VERIFY)
+    folder = tmp_path / "0"
+    folder.mkdir()
+    wheel = folder / (
+        "other-1.2-py3-none-any.whl"
+        if change == "filename"
+        else "driver-1.2-py3-none-any.whl"
+    )
+    name = "other" if change == "name" else "driver"
+    ver = "1.9" if change == "version" else "1.2"
+    with zipfile.ZipFile(wheel, "w") as z:
+        z.writestr("driver-1.2.dist-info/METADATA", f"Name: {name}\nVersion: {ver}\n")
+    if change == "duplicate":
+        (folder / "another.whl").write_bytes(wheel.read_bytes())
+    if change == "symlink":
+        wheel.rename(tmp_path / "link")
+        wheel.symlink_to(tmp_path / "link")
+    cmd = [sys.executable, "-I", "-B", "-S", str(check)]
+    result = subprocess.run(cmd, capture_output=True, check=False)
+    if change not in {"good", "report"}:
+        assert result.returncode != 0
+        return
+    assert result.returncode == 0
+    sha = wheels._digest(wheel.read_bytes())
+    assert (
+        tmp_path / "forced.txt"
+    ).read_text() == f"driver @ {wheel.as_uri()}#sha256={sha}\n"
+    row = {
+        "metadata": {"name": name, "version": ver},
+        "download_info": {
+            "url": wheel.as_uri(),
+            "archive_info": {
+                "hashes": {"sha256": sha if change == "good" else "f" * 64}
+            },
+        },
+    }
+    (tmp_path / "report.json").write_text(json.dumps({"install": [row]}))
+    result = subprocess.run([*cmd, "installed"], capture_output=True, check=False)
+    assert (result.returncode == 0) == (change == "good")
