@@ -114,6 +114,8 @@ def intake(location, kind, ref, directory, anonymous=False):
             result["revision"]=capture(result, provenance, *revision)
         except (OSError, ValueError):
             result["revision_unavailable"]=True
+            # Without a verified tree the link remains an explicit omission.
+            result["provenance"].get("inputs",{}).pop("internal_links",None)
     py_image = os.getenv("YZ_PYTEST_IMAGE", "yanzhen-python-runner:1")
     node_image = os.getenv("YZ_NODE_IMAGE", "node:22-alpine")
     result["workdirs"] = {}
@@ -419,6 +421,9 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
             project.get("provenance", {}).get("inputs", {}).get("executable", [])
         ):
             (source / name).chmod(0o755)
+        from .git_links import stage as stage_links
+        restored_links = stage_links(project, source)
+        extra_files = {"git_links": restored_links} if restored_links else {}
         source.chmod(0o755)
         mixed = runner == "wheel" and bool(project.get("wheel_toolchain"))
         metadata_step = None
@@ -621,6 +626,7 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
                     result.update(module=module, workdir=subdir)
                 if trial:
                     result.update(preparation=[dict(command=["local","service"],exit_code=0,record=trial["facts"])])
+                result.update(extra_files)
                 return result
             builds = {
                 "wheel": (
@@ -735,6 +741,7 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
                         produced["distribution_gap"] = type(exc).__name__
                 return dict(
                     format="build",
+                    **extra_files,
                     **produced,
                     preparation=prerequisites,
                     shared_dependencies=angular,
@@ -1198,6 +1205,7 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
         report["progress_events"] = proc.observations
     from .native_evidence import distill
 
+    report.update(extra_files)
     report["junit_sha256"] = hashlib.sha256(xml.stdout).hexdigest()
     tests = distill(report, project, cwd, external)
     failed = sum(t["status"] == "failed" for t in tests)

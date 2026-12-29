@@ -57,6 +57,7 @@ def inventory(root, raw, files, public):
     omitted, restored, modes, seen = [], [], [], set()
     references = archive_references(files) if public else {}
     normalized = []
+    links = []
     npm = {}
     for row in raw.split("\0"):
         if not row:
@@ -69,6 +70,8 @@ def inventory(root, raw, files, public):
         path = root / name
         if mode not in ("100644", "100755"):
             require(name not in files, "链接或子模块混入快照")
+            if public and mode == "120000":
+                links.append((name,oid))
             omitted.append(
                 dict(path=name, reason="link" if mode == "120000" else "submodule")
             )
@@ -176,7 +179,10 @@ def inventory(root, raw, files, public):
     require(
         set(files) <= seen and len(files) + len(omitted) == len(seen), "源码清单未闭合"
     )
+    from .git_links import capture
+    internal = capture(root, links, files, omitted)
     return dict(
+        **({"internal_links": internal} if internal else {}),
         git_entries=len(seen),
         matched=len(files),
         omitted=omitted,

@@ -164,3 +164,40 @@ def restore(project, root):
             zlib.compress(b"tree " + str(len(tree)).encode("ascii") + b"\0" + tree)
         )
     return desc
+
+
+def validate_links(project, entries):
+    """Require the path, mode and object ID in the detached commit's own tree."""
+    base = folder(project["id"])
+    revision = project["revision"]
+    payload, tree, batch = [(base / k).read_bytes() for k in ("revision", "root_tree", "directories")]
+    prov = project["provenance"]
+    desc = verify(payload, prov["commit"], prov["committed_at"])
+    desc["root_tree"] = tree_id(payload, tree)
+    directory = directories(tree, batch)
+    desc["directory_count"] = len(directory) + 1
+    desc["directory_sha256"] = hashlib.sha256(batch).hexdigest()
+    require(desc == revision, "源码提交的目录树与声明不同")
+    directory[desc["root_tree"]] = tree
+    parsed = {}
+
+    def ls(oid):
+        if oid not in parsed:
+            cursor = 0
+            raw = directory[oid]
+            files = {}
+            while cursor < len(raw):
+                end = raw.index(b"\0", cursor)
+                mode,name = raw[cursor:end].split(b" ",1)
+                require(name not in files, "Git 目录含重名对象")
+                files[name]=(mode,raw[end+1:end+21].hex())
+                cursor = end+21
+            parsed[oid] = files
+        return parsed[oid]
+
+    for item in entries:
+        mode,oid = b"40000",desc["root_tree"]
+        for part in item["path"].split("/"):
+            require(mode == b"40000", "链接的父级必须是目录")
+            mode,oid = ls(oid).get(part.encode(),(None,None))
+        require(mode == b"120000" and oid == item["oid"], "链接对象未绑定到提交")

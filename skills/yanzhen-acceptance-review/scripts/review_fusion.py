@@ -1534,6 +1534,7 @@ def verify_web(raw, plan, status):
             == w["project.json"]["source_sha256"],
             "源码快照变化",
         )
+        verify_git_links(plan["project"],w["source-manifest.json"])
         for task in status.get("native",[]):
             if task["id"].startswith("native-"):
                 verify_native_signals(task.get("report") or {}, plan["project"],None,w["source-manifest.json"])
@@ -5343,6 +5344,182 @@ def verify_php_platform(row,root):
     else:
         check(t["state"]=="unavailable" and t["reason"] and "interpreter" not in row and "image" not in t,
               "工具链回退状态不实")
+
+
+# BEGIN GIT LINK CHECKS
+def link_blob(raw):
+    data = raw.encode("utf-8", errors="strict")
+    return hashlib.sha1(
+        b"blob " + str(len(data)).encode() + b"\0" + data, usedforsecurity=False
+    ).hexdigest()
+
+
+def link_component(part):
+    return bool(
+        part
+        and not part.endswith((" ", "."))
+        and part not in (".", "..")
+        and part.casefold()
+        not in {
+            ".git",
+            ".svn",
+            ".hg",
+            ".ssh",
+            ".aws",
+            ".azure",
+            "__pycache__",
+            "node_modules",
+            ".cache",
+            ".artifacts",
+            ".tmp",
+            ".venv",
+            "venv",
+            ".idea",
+            ".npmrc",
+            ".pypirc",
+            "id_rsa",
+            "id_ed25519",
+            "credentials",
+        }
+        and not part.casefold().startswith(".env")
+        and not part.casefold().endswith(
+            (".pem", ".key", ".p12", ".pfx", ".log", ".zip", ".pyc")
+        )
+    )
+
+
+def link_target(name, text):
+    from pathlib import PurePosixPath
+
+    if (
+        not isinstance(text, str)
+        or not text
+        or text.startswith("/")
+        or "//" in text
+        or re.search(r"[\x00-\x1f\x7f:\\]", text)
+        or not name
+        or name.startswith("/")
+        or re.search(r"[\x00-\x1f\x7f:\\]", name)
+        or "//" in name
+    ):
+        raise ValueError("非相对链接")
+    if not all(link_component(s) for s in name.split("/")):
+        raise ValueError("非公开链接名")
+    parts = list(PurePosixPath(name).parts[:-1])
+    descending = False
+    for part in text.split("/"):
+        if part == "..":
+            # Never simplify "possibly-link/../other" in untrusted paths.
+            if not parts or descending:
+                raise ValueError("链接出界或跳过目录")
+            parts.pop()
+        elif part != ".":
+            if not link_component(part):
+                raise ValueError("非公开目标")
+            parts.append(part)
+            descending = True
+    target = "/".join(parts)
+    if not target or name.startswith(target + "/") or name == target:
+        raise ValueError("循环链接")
+    return target
+
+
+def link_description(name, text, oid, files, omitted):
+    """files maps regular files in the immutable snapshot to content hashes."""
+    target = link_target(name, text)
+    if link_blob(text) != oid or omitted.get(name) != "link":
+        raise ValueError("链接对象或清单不一致")
+    if target in files:
+        members = {target: files[target]}
+        kind = "file"
+    else:
+        prefix = target + "/"
+        members = {key: sha for key, sha in files.items() if key.startswith(prefix)}
+        kind = "directory"
+    if (
+        not members
+        or target in omitted
+        or name in files
+        or any(
+            target.startswith(key + "/") or key.startswith(target + "/")
+            for key in omitted
+        )
+    ):
+        raise ValueError("目标缺失、嵌套或含未收录文件")
+    for key in members:
+        if not all(link_component(part) for part in key.split("/")):
+            raise ValueError("链接成员不可用")
+    return {
+        "path": name,
+        "raw": text,
+        "target": target,
+        "oid": oid,
+        "kind": kind,
+        "members": len(members),
+        "content": digest(members),
+    }
+
+
+def link_receipt(project):
+    provenance = project.get("provenance", {})
+    links = provenance.get("inputs", {}).get("internal_links")
+    if not links:
+        return None
+    return {
+        "protocol": "git-relative-v1",
+        "scope": "temporary_source",
+        "snapshot": project["source_sha256"],
+        "commit": provenance["commit"],
+        "manifest": digest(links),
+        "restored": [r["path"] for r in links],
+    }
+
+
+# END GIT LINK CHECKS
+
+
+def verify_git_links(project, manifest=None):
+    provenance=project.get("provenance",{})
+    inputs=provenance.get("inputs",{})
+    entries=inputs.get("internal_links")
+    if entries is None:
+        return None
+    omissions={i["path"]:i["reason"] for i in inputs["omitted"]}
+    check(entries and provenance.get("anonymous") is True
+          and project.get("revision",{}).get("commit")==provenance["commit"]
+          and re.fullmatch("[a-f0-9]{40}",provenance["commit"])
+          and len(omissions)==len(inputs["omitted"])
+          and inputs["matched"]==project["files"]==inputs["git_entries"]-len(omissions)
+          and [r["path"] for r in entries]==sorted(set(r["path"] for r in entries)),
+          "临时链接缺少公开提交或路径清单")
+    files={k:v["sha256"] for k,v in manifest.items()} if manifest is not None else None
+    for item in entries:
+        name=item["path"]
+        target=link_target(name,item["raw"])
+        check(item.keys()=={"path","raw","target","oid","kind","members","content"}
+              and target==item["target"] and item["oid"]==link_blob(item["raw"])
+              and omissions.get(name)=="link" and target not in omissions
+              and not any(target.startswith(k+"/") or k.startswith(target+"/") for k in omissions)
+              and item["kind"] in ("file","directory") and type(item["members"]) is int and item["members"]>0
+              and (item["members"]==1 or item["kind"]=="directory")
+              and re.fullmatch("[a-f0-9]{64}",item["content"]),
+              "链接不属于当前普通文件清单或指向关联目录以外")
+        if files is not None:
+            check(item==link_description(name,item["raw"],item["oid"],files,omissions),
+                  "链接成员与源码快照不同")
+    return link_receipt(project)
+
+
+def verify_link_installations(project,env,tasks):
+    expected=verify_git_links(project)
+    if "git_links" in env:
+        check(expected and env["environment"]=="isolated" and env["git_links"]==expected,
+              "应用未按当前提交还原链接")
+    for item in tasks:
+        report=item.get("report") or {}
+        if "git_links" in report or (expected and item["state"]=="completed" and item["id"].startswith("native-")):
+            check(expected and report.get("git_links")==expected and item["id"].startswith("native-"),
+                  "原生执行副本的链接与声明不一致")
 
 
 def verify_materials(env, project, root=None):
@@ -11604,6 +11781,7 @@ def scoped_source(source, p, rows):
         == p["project"]["source_sha256"],
         "源码快照摘要不符",
     )
+    verify_git_links(p["project"],manifest)
     d = p["automation"]["discovery"]
     return verify_source(
         root,
@@ -11907,6 +12085,7 @@ def review(path, source=None):
     verify_sol_calls(s)
     verify_inventory(s, p)
     verify_native_context(s.get("native",[]),p,source)
+    verify_link_installations(p.get("project") or {},p.get("automation",{}).get("environment",{}),s.get("native",[]))
     if source is not None:
         verify_deployment_sources(source,p)
     scoped_observations = {

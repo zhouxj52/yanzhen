@@ -1376,7 +1376,9 @@ function provenance(s) {
     '<p>必验 '+items.filter(i=>i.required).length+' 项 · 已验证 '+(s.acceptance?.counts?.pass||0)+' 项 · 未满足 '+(s.acceptance?.counts?.fail||0)+' 项</p>' +
     (s.input.scope_confirmed ? "" : "<p>范围未确认，仅报告已执行部分</p>") +
     items.filter(i=>i.required).map(i=>'<details><summary>'+esc((labels[statuses.get(i.id)]||"待执行")+" · "+i.text)+'</summary><pre>'+esc(JSON.stringify(i,null,2))+'</pre></details>').join("")+
-    (a?.provenance?.inputs ? details("快照核对 · 已匹配 "+a.provenance.inputs.matched+" / "+a.provenance.inputs.git_entries,a.provenance.inputs) : "")+
+    (a?.provenance?.inputs ? details("快照核对 · 文件 "+a.provenance.inputs.matched+" / "+a.provenance.inputs.git_entries+
+      (a.environment?.git_links?" · 执行副本还原链接 "+a.environment.git_links.restored.length:""),
+      {...a.provenance.inputs,restored:a.environment?.git_links}) : "")+
     (d?.draft_status ? draftList(s, d) : "") +
     (d?.interaction ? details("模型选路与业务操作",d.interaction) : "")+
     (s.live_decisions?.length ? details("执行期模型决策与补充读回",s.live_decisions) : "")+

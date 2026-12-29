@@ -345,6 +345,9 @@ def checkout(directory, url, kind, ref, *, anonymous=False, revision=None):
                 )
             except (ValueError, OSError):
                 pass  # Optional version metadata must not prevent intake.
+        if not revision or len(revision)<3:
+            # Retain omissions unless commit and complete directory objects are available.
+            inputs.pop("internal_links",None)
         return files, dict(
             inputs=inputs,
             anonymous=anonymous,

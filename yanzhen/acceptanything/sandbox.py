@@ -965,7 +965,18 @@ class Sandbox:
         inputs = self.project["provenance"].get("inputs", {})
         for name in inputs.get("executable", []):
             (self.root / name).chmod(0o755)
+        restored = set()
+        if inputs.get("internal_links"):
+            from .git_links import stage
+            try:
+                receipt=stage(self.project,self.root)
+                self.info["git_links"]=receipt
+                restored.update(receipt["restored"])
+            except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                self.info["warnings"].append("临时链接未还原 "+type(exc).__name__)
         for miss in inputs.get("omitted", []):
+            if miss["reason"] == "link" and miss["path"] in restored:
+                continue
             if miss["reason"] != "policy" or re.search(
                 r"(?:^|/)(?:tests?|testdata|fixtures)/", miss["path"]
             ):
