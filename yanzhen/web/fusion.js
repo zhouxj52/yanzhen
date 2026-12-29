@@ -1280,8 +1280,18 @@ function draftTraces(s) {
         (t.state === "control_missing" ? "。404 无法单独证明访问被拒。" : ""),
       t, false, t.observations?.length);
   }
+  const planned=new Map();
+  for (const b of s.pilot?.batches||[]) {
+    for (const p of b.plan?.pathways||[]) planned.set(b.goals[p.goal-1],p);
+  }
   for (const t of entries) {
     if (t.progress) {
+      t.plan=planned.get(t.draft.id);
+      const note=t.progress.stop;
+      if(note?.channel==="review") {
+        t.retro=s.business_plan?.rounds?.[note.call-1]?.decision?.gaps?.[note.index];
+        if(t.retro) t.stop=t.retro.next_step;
+      }
       t.acted=t.progress.progress==="attempt"||t.progress.progress==="readback";
       t.observed=t.progress.progress==="readback";
       for(const r of t.timeline) {
@@ -1296,7 +1306,7 @@ function draftTraces(s) {
 }
 
 const draftPhases={readback:"有直接读回",attempt:"已尝试业务操作",limited_view:"仅见受限页面",preparation:"仅有过程记录",design:"仅完成设计"};
-const draftReasons={missing_basis:"依据不足",missing_identity:"缺少身份",missing_data:"缺少数据",missing_entry:"未发现入口",
+const draftReasons={unsupported_operation:"现有操作不支持",not_reached:"本批未推进到这一步",missing_basis:"依据不足",missing_identity:"缺少身份",missing_data:"缺少数据",missing_entry:"未发现入口",
   environment:"环境未就绪",external:"需要外部服务",no_progress:"未取得新证据",no_goal_reason:"批次结束，未说明此项原因",
   model_unknown:"组内有模型请求结果未知",time_budget:"本批探索时间用尽",requests_exhausted:"本批请求额度用尽",
   interrupted:"批次中断",operation_blocked:"有操作受阻",restricted_navigation:"后台请求受限",model_observed:"模型结束观察",
@@ -1304,7 +1314,7 @@ const draftReasons={missing_basis:"依据不足",missing_identity:"缺少身份"
 function draftReason(row) {
   if (!row || row.context==="model_observed") return "";
   const label=draftReasons[row.context]||"原因待核对";
-  return row.attribution==="model"?"模型判断 · "+label:label;
+  return row.attribution==="retrospective"?"模型复盘 · "+label:row.attribution==="model"?"模型判断 · "+label:label;
 }
 
 function draftStatus(t) {
@@ -1385,6 +1395,10 @@ function draftDetail(s, index) {
     ' · 原调用 ' + esc(prior.number) + ' · 已重新核对原文</p>' + details("设计回执", prior) : "";
   const focus = latest && !pairs ? '<div class="read-summary"><b>' + esc(latest.title) +
     '</b><p>' + esc(latest.note) + '</p></div>' : "";
+  const proposal=t.plan?'<details><summary>模型执行计划</summary><p>身份　'+esc(t.plan.actors.join(" → "))+
+    '</p><p>操作　'+esc(t.plan.plan)+'</p><p>反例　'+esc(t.plan.countercheck)+'</p><p>备选路径　'+esc(t.plan.alternative)+'</p></details>':"";
+  const review=t.retro?'<p><b>模型复盘</b>　'+esc(t.retro.explanation)+'</p>'+
+    (t.retro.observations.length?'<p class="muted">关联操作　'+esc(t.retro.observations.map(n=>"#"+n).join("、"))+'</p>':""):"";
   const gap = t.stop
     ? '<p><b>模型提出的下一步</b>　' + esc(t.stop) + '</p>'
     : "";
@@ -1393,7 +1407,7 @@ function draftDetail(s, index) {
     (r.note ? "<p>" + esc(r.note) + "</p>" : "") + details("操作原件", r.record) + "</details>").join("");
   panel(f.title, '<div class="draft-trace"><p class="muted">' + esc(draftStatus(t)) +
     ' · 仅列本次任务的直接关联记录</p>' + origin + '<h3>预期结果</h3><p>' + esc(f.expected) +
-    '</p>' + pairs + focus + gap +
+    '</p>' + pairs + focus + proposal + review + gap +
     (t.progress?details("进度来源与直接关联编号",t.progress):"")+'<h3>执行记录</h3>' +
     (records || '<p>暂无直接关联的分项或探索记录。</p>') +
     '<h3>用例设计</h3><p>' + esc((f.roles || []).join("、")) +
@@ -1767,7 +1781,7 @@ function evidence(s, checks) {
           ? item(
               "model",
               "模型调用记录",
-              ((s.model.actual_model_requests || 0)+(s.environment_model?.actual_model_requests||0)+(s.adaptive?.usage?.actual_model_requests||0)+(s.pilot?.usage?.actual_model_requests||0)+(s.surface_report?.usage?.actual_model_requests||0)+(s.child_report?.usage?.actual_model_requests||0)+(s.share_report?.usage?.actual_model_requests||0)+(s.scenario_execution?.usage?.actual_model_requests||0)+(s.live_decisions||[]).reduce((n,r)=>n+(r.usage?.actual_model_requests||0),0)) + " 次请求",
+              ((s.model.actual_model_requests || 0)+(s.environment_model?.actual_model_requests||0)+(s.adaptive?.usage?.actual_model_requests||0)+(s.pilot?.usage?.actual_model_requests||0)+(s.surface_report?.usage?.actual_model_requests||0)+(s.child_report?.usage?.actual_model_requests||0)+(s.share_report?.usage?.actual_model_requests||0)+(s.business_plan?.usage?.actual_model_requests||0)+(s.scenario_execution?.usage?.actual_model_requests||0)+(s.live_decisions||[]).reduce((n,r)=>n+(r.usage?.actual_model_requests||0),0)) + " 次请求",
             )
           : "") +
         item("workflow", "openJiuwen 工作流", s.workflow_id) +
@@ -1937,7 +1951,7 @@ function modelActivity(s) {
     next_observation:"分析页面", interaction:"规划交互", broadcast_journey:"规划视频验证",
     linked_view_plan:"设计列表与详情核对", role_collection_plan:"规划跨角色列表核对", peer_comparison:"设计同级账号对照", query_contrast:"设计检索正反例", surface_readback:"选择跨端核对入口",extend_collection:"选择关联操作",lookup_plan:"设计检索反例",browser_preference:"设计本地偏好复查"};
   const old = s.model_interruption, live = s.model_activity || [];
-  const batches = [s.model, s.environment_model, s.adaptive?.usage, s.pilot?.usage, s.surface_report?.usage, s.child_report?.usage, s.share_report?.usage,
+  const batches = [s.model, s.environment_model, s.adaptive?.usage, s.pilot?.usage, s.surface_report?.usage, s.child_report?.usage, s.share_report?.usage, s.business_plan?.usage,
     s.scenario_execution?.usage, ...(s.live_decisions || []).map(d=>d.usage)];
   const unknown = new Map(), deferred = new Map(), rejected = new Map(), invalid = new Map();
   for (const usage of batches) for (const c of usage?.calls || []) {

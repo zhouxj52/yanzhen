@@ -3,6 +3,7 @@
 from collections import Counter
 
 from ..verifyagent.schema import digest
+from .business_plan import batch_diagnoses
 
 
 # BEGIN DRAFT TRACE
@@ -218,13 +219,36 @@ def draft_evidence(s, p):
                     turn["state"] == "observed" and turn.get("readback"),
                 )
 
+    reviews = (
+        batch_diagnoses(s.get("business_plan"), pilot)
+        if (p.get("pilot") or {}).get("pathway_version") == 1
+        else {}
+    )
     for row in rows.values():
+        if (
+            row["id"] in reviews
+            and not row["stop"]
+            and not row["actions"]
+            and not row["evidence"]
+        ):
+            row["stop"] = reviews[row["id"]]
         stop = row["stop"]
         batch = row["batch"]
         lane = (a.get("preparation", {}).get("environment") or {}).get("state")
         if stop and stop["reason"] != "observed":
             reason = stop["reason"]
-            attribution = "model"
+            attribution = (
+                "retrospective" if stop.get("channel") == "review" else "model"
+            )
+        elif (
+            (p.get("pilot") or {}).get("pathway_version") == 1
+            and batch
+            and not row["calls"]
+            and not row["evidence"]
+            and batch["stop"] == "model_stop"
+        ):
+            reason = "not_reached"
+            attribution = "execution"
         elif batch and batch["stop"] in (
             "time_budget",
             "model_unknown",

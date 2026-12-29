@@ -582,6 +582,8 @@ class Explorer:
         self.reopens = set()
         self.local_views = {}
         self.sampled = set()
+        self.planner = None
+        self.advice = None
 
     async def page(self):
         page = await self.tool.page(self.actor)
@@ -1444,6 +1446,10 @@ class Explorer:
                         prompt["instruction"] += form_feedback.GUIDE
                 if self.policy.get("sample_version")==1:
                     prompt["instruction"] += catalog_read.GUIDE
+                if self.policy.get("pathway_version")==1:
+                    from . import business_plan
+                    prompt["instruction"] += business_plan.TURN_GUIDE
+                    business_plan.focused_request(prompt,self.advice)
                 j.setdefault("instructions",prompt["instruction"])
             row = {
                 "actor": self.actor,
@@ -1839,6 +1845,9 @@ class Explorer:
                 prior_calls = len(self.model.calls)
                 prior_steps = len(j["steps"])
                 try:
+                    if self.planner:
+                        self.advice = await self.planner.begin(group,j)
+                        batch["plan"]=self.advice
                     self._batch_origin = time.monotonic()
                     async with asyncio.timeout(None if self.policy.get("turn_window_s") else 900):
                         if self.policy.get("request_scope") == "batch":
@@ -1881,6 +1890,8 @@ class Explorer:
                     ]
                 if batch["stop"] == "model_unknown":
                     unresolved.update(batch["goals"])
+                if self.planner and "plan" in batch:
+                    await self.planner.close_batch(group, observations, batch, self.advice, len(j["batches"]))
         finally:
             await self.tool.close()
         await self.replay(j)
@@ -1919,6 +1930,7 @@ async def run(job, save):
     if policy.get("handoff_version")==1:
         from .continuation import handoff
         j["handoff"]=handoff(state,witnessed=policy.get("control_reads")==1)
+    planner=None
     try:
         controller = Explorer(
             job.target, plan["automation"]["discovery"], policy, model, lease, save
@@ -1926,11 +1938,16 @@ async def run(job, save):
         if policy.get("object_reads")==1:
             from .observed_objects import Reader
             controller.reader=Reader(job)
+        if policy.get("pathway_version")==1:
+            from .business_plan import Planner
+            planner=controller.planner=Planner(state,save,lease)
         await controller.run(j)
         if policy.get("role_recheck") == 1:
             from .role_contrast import run as recheck_roles
             await recheck_roles(controller, j, plan["automation"]["environment"])
     finally:
+        if planner:
+            planner.finish()
         j["usage"] = model.usage()
         for call in model.calls:
             leaf = call.get("underlying_call") or {}
