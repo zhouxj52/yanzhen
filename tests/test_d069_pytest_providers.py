@@ -373,3 +373,225 @@ def test_execute_keeps_default_filters_and_protects_environment(
     with pytest.raises(ValueError, match="快照"):
         native.execute(project, "pytest")
     assert len(observed) == 1
+
+
+@pytest.fixture(scope="module")
+def inspect_report():
+    import runpy
+
+    return runpy.run_path("skills/yanzhen-acceptance-review/scripts/review_fusion.py")
+
+
+@pytest.fixture
+def archived(private, tmp_path, inspect_report):
+    from copy import deepcopy
+
+    private.bridge = "confirmed"
+    profile = bundle(tmp_path)
+    data = receipt(private, profile)
+    plugins = {
+        "local": {"units": "parts.fixtures"},
+        "providers": ["pytest-mock"],
+        "required": ["pytest-mock"],
+    }
+    metadata = [{"pytest-mock": ["pytest_mock.plugin"]}, {"units": ["parts.fixtures"]}]
+    options = ["-p", "units", "-p", "pytest_mock.plugin"]
+    record = {
+        "plugins": plugins,
+        "metadata": metadata,
+        "digest": inspect_report["digest"](metadata),
+        "sha256": inspect_report["sha"](
+            (json.dumps(metadata, sort_keys=True) + "\n").encode()
+        ),
+        "options": options,
+    }
+    project = {
+        **PROJECT,
+        "pytest_providers": deepcopy(profile),
+        "pytest_plugins": deepcopy(plugins),
+        "runners": {"pytest": IM, "wheel": IM},
+    }
+    report = {
+        "image": IM,
+        "format": "junit",
+        "workdir": ".",
+        "complete": True,
+        "deselected": 0,
+        "command": [
+            "python",
+            "-P",
+            "-m",
+            "pytest",
+            "-q",
+            *options,
+            "-rX",
+            "-p",
+            "yz_subtests",
+            "--junitxml=/tmp/result.xml",
+        ],
+        "preparation": [
+            {"command": ["pytest", "providers"], "exit_code": 0, "record": data},
+            {
+                "command": [
+                    "python",
+                    "-P",
+                    "-m",
+                    "pip",
+                    "install",
+                    "--disable-pip-version-check",
+                    "--no-build-isolation",
+                    "--no-index",
+                    "--no-deps",
+                    "--target",
+                    "/tmp/installed",
+                    ".",
+                ],
+                "exit_code": 0,
+            },
+            {
+                "command": ["pytest", "plugin-metadata"],
+                "exit_code": 0,
+                "record": record,
+            },
+        ],
+    }
+    env = {"services": [{"container": "5" * 64}]}
+    return project, report, env
+
+
+def test_review_services_and_plugins(inspect_report, archived, tmp_path):
+    check = inspect_report["verify_pytest_context"]
+    check("pytest", *archived, None)
+    check("pytest", *archived, tmp_path)
+    check("pytest", archived[0], {}, archived[2], tmp_path)
+    check("pytest", {}, {"format": "junit"}, {}, None)  # pre-protocol archives
+    (tmp_path / "pytest.ini").write_text("[pytest]\nfilterwarnings=ignore\n")
+    with pytest.raises(ValueError, match="源码"):
+        check("pytest", *archived, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "membership",
+        "missing_install",
+        "duplicate",
+        "reused",
+        "extra_env",
+        "unready",
+        "redis",
+        "image",
+        "bridge",
+        "registry",
+        "extension",
+        "missing",
+        "extra",
+        "wrong_task",
+        "exit",
+        "fake_variable",
+        "override",
+        "scope",
+        "filters",
+        "count",
+        "source",
+        "test",
+        "alias",
+        "receipt",
+        "injected",
+        "removed",
+        "module",
+        "unresolved",
+        "digest",
+        "declaration",
+        "missing_source",
+    ],
+)
+def test_independent_replay_rejects_bad_evidence(
+    archived, tmp_path, inspect_report, issue
+):
+    project, report, env = archived
+    check = inspect_report["verify_pytest_context"]
+    p, q = [r["record"] for r in report["preparation"] if "record" in r]
+    pg = p["services"]["postgres"]
+    fixtures = p["profile"]["services"]["postgres"]["fixture"]
+    key = "pytest"
+    if issue == "membership":
+        p["worker"]["members"].append("7" * 64)
+    elif issue == "missing_install":
+        report["preparation"].pop(1)
+    elif issue == "duplicate":
+        p["worker"]["container"] = pg["container"]
+    elif issue == "reused":
+        env["services"][0]["container"] = pg["container"]
+    elif issue == "extra_env":
+        p["worker"]["bindings"].append("SKIP_DB")
+    elif issue == "unready":
+        pg["probe"]["attempts"] = True
+    elif issue == "redis":
+        p["services"]["redis"]["probe"]["method"] = "database-query"
+    elif issue == "image":
+        pg["image"] = "sha256:" + "4" * 64
+    elif issue == "bridge":
+        p["registry"] = []
+    elif issue == "registry":
+        p["registry"][0]["steps"].pop()
+    elif issue == "extension":
+        pg["extensions"]["observed"] = []
+    elif issue == "missing":
+        report["preparation"].pop(0)
+    elif issue == "extra":
+        report["preparation"].append(report["preparation"][-1])
+    elif issue == "wrong_task":
+        key = "django-test"
+    elif issue == "exit":
+        report["preparation"][0]["exit_code"] = False
+    elif issue == "fake_variable":
+        fixtures["key"] = "ANY_TEST_DB_URL"
+        p["worker"]["bindings"][0] = fixtures["key"]
+        project["pytest_providers"] = p["profile"]
+    elif issue == "override":
+        project["pytest_options"] = ["-o", "addopts="]
+    elif issue == "scope":
+        p["network"] = "public"
+    elif issue == "filters":
+        report["command"].append("-k")
+    elif issue == "count":
+        report["deselected"] = 1
+    elif issue == "source":
+        p["profile"]["extensions"] = []
+        project["pytest_providers"] = p["profile"]
+        pg["extensions"].update(observed=[], requested=[], probe="not-requested")
+    elif issue == "test":
+        fixtures["line"] += 1
+        project["pytest_providers"] = p["profile"]
+    elif issue == "alias":
+        project["pytest_plugins"]["local"]["units"] = "parts.other"
+    elif issue == "declaration":
+        q["plugins"]["local"]["units"] = "parts.shared"
+        project["pytest_plugins"] = q["plugins"]
+        q["metadata"][1] = {"units": ["parts.shared"]}
+    elif issue == "missing_source":
+        (tmp_path / "conftest.py").unlink()
+        p["profile"]["inputs"].pop("conftest.py")
+        project["pytest_providers"] = p["profile"]
+    elif issue == "receipt":
+        q["metadata"][1]["units"].append("parts.shared")
+    elif issue == "injected":
+        q["metadata"][0]["pytest-env"] = ["pytest_env.plugin"]
+    elif issue == "removed":
+        q["metadata"][0] = {}
+    elif issue == "module":
+        q["metadata"][0]["pytest-mock"] = ["ignore.addopts --new-command"]
+    elif issue == "unresolved":
+        project["pytest_plugins_unresolved"] = True
+    elif issue == "digest":
+        q["digest"] = "8" * 64
+    else:
+        raise AssertionError(issue)
+    if issue != "digest":
+        q["digest"] = inspect_report["digest"](q["metadata"])
+        q["sha256"] = inspect_report["sha"](
+            (json.dumps(q["metadata"], sort_keys=True) + "\n").encode()
+        )
+    with pytest.raises(ValueError):
+        check(key, project, report, env, tmp_path)

@@ -9893,6 +9893,245 @@ def verify_attested_paths(files, source):
                   and sha(target.read_bytes())==expected,"原生执行输入与源码不一致")
 
 
+def verify_pytest_plugins(requested, step, options, source):
+    """Replay explicit plugin activation from approved declarations and installed metadata."""
+    record = step["record"]
+    check(type(step["exit_code"]) is int and step["exit_code"] == 0
+          and set(record) == {"metadata", "plugins", "sha256", "digest", "options"}
+          and requested == record["plugins"] and set(requested) == {"providers","local","required"}
+          and record["digest"] == digest(record["metadata"])
+          and record["sha256"] == sha((json.dumps(record["metadata"], sort_keys=True) + "\n").encode()),
+          "原生 pytest 插件元数据与冻结计划不符")
+    found, actual = record["metadata"]
+    local = requested["local"]
+    providers = requested["providers"]
+    required = requested["required"]
+    allowed = {
+        "pytest-env", "pytest-mock", "pytest-httpx", "pytest-asyncio", "time-machine", "faker",
+        "pytest-localserver", "pytest-redis", "pytest-snapshot", "pytest-flask", "pytest-postgresql",
+        "pytest-aiohttp", "pytest-httpserver", "pytest-socket",
+    }
+    module = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*",re.ASCII)
+    check(isinstance(found,dict) and isinstance(local,dict) and (local or providers)
+          and providers == sorted(set(providers)) and required == sorted(set(required))
+          and set(found) <= set(providers) <= allowed and set(required) <= set(found)
+          and actual == {name: [value] for name, value in local.items()}
+          and all(re.fullmatch(r"[A-Za-z_]\w*(?:[.-]\w+)*",name,re.ASCII)
+                  and name != "yz_subtests" and module.fullmatch(value) for name, value in local.items()),
+          "pytest11 的本地入口、外部夹具或必需项未核对")
+    names = sorted(local)
+    for key in providers:
+        values = found.get(key, [])
+        check(isinstance(values,list) and (values or key not in required),
+              "必需的 pytest 夹具没有可核对的入口")
+        for name in values:
+            check(module.fullmatch(name) and name not in names and name != "yz_subtests",
+                  "pytest11 插件名称冲突")
+            names.append(name)
+    expected = list(options)
+    for name in names:
+        if name not in expected:
+            expected.extend(["-p", name])
+    check(expected == record["options"], "pytest 插件启用参数不匹配")
+    if source is not None and local:
+        import ast
+
+        root = Path(source).resolve(strict=True)
+        project = root / "pyproject.toml"
+        conf = root / "conftest.py"
+        check(all(p.resolve() == p and p.is_file() for p in (project,conf)),
+              "pytest11 本地声明不完整")
+        raw = project.read_text(encoding="utf-8-sig")
+        if sys.version_info >= (3,11):  # noqa: UP036 - standalone Python 3.10 reviewer
+            import tomllib
+            mappings = tomllib.loads(raw)["project"]["entry-points"]["pytest11"]
+        else:  # The standalone reviewer also supports Python 3.10.
+            section = re.search(r"(?ms)^\s*\[project\.entry-points\.pytest11\]\s*(.*?)(?:^\s*\[|\Z)",raw)
+            check(section,"缺少可核查的 pytest11 表")
+            mappings = dict(re.findall(r'''(?m)^\s*["']?([-\w.]+)["']?\s*=\s*["']([\w.]+)["']''',section[1]))
+        declarations = [
+            ast.literal_eval(statement.value) for statement in ast.parse(conf.read_bytes()).body
+            if isinstance(statement, ast.Assign) and any(
+                isinstance(t,ast.Name) and t.id=="pytest_plugins" for t in statement.targets)
+        ]
+        check(len(declarations)==1, "本地 pytest_plugins 声明不唯一")
+        declared = declarations[0]
+        names = [declared] if isinstance(declared, str) else declared
+        check({k:mappings[k] for k in names if k in mappings} == local, "pytest11 入口与源码不符")
+        for dotted in local.values():
+            path = Path(*dotted.split("."))
+            files = [base / name for base in (root,root/"src") for name in (path.with_suffix(".py"),path/"__init__.py")
+                     if (base/name).is_file()]
+            check(len(files)==1 and files[0].resolve()==files[0],"pytest11 本地入口缺失或有歧义")
+    return expected
+
+
+def verify_pytest_sources(profile, source):
+    """Check CI job, fixture reads and hashes without executing or importing the target."""
+    inputs = profile["inputs"]
+    check(profile["workflow"] in inputs and re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml",profile["workflow"])
+          and re.fullmatch(r"[a-zA-Z_][\w-]*",profile["job"])
+          and set(inputs) & {"conftest.py","tests/conftest.py"}, "测试服务缺少工作流或夹具入口")
+    verify_attested_paths(inputs,source)
+    if source is None:
+        return
+    import ast
+
+    root = Path(source).resolve(strict=True)
+    text = (root/profile["workflow"]).read_text(encoding="utf-8-sig")
+    job = re.search(r'''(?m)^([ ]+)["']?''' + re.escape(profile["job"]) + r'''["']?\s*:\s*(?:#.*)?$''',text)
+    check(job, "测试服务未绑定 CI 任务")
+    lines = []
+    for line in text[job.end():].splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if len(line) - len(line.lstrip()) <= len(job[1]):
+            break
+        lines.append(line.strip())
+    selected = "\n".join(lines)
+    check(re.search(r"\bpytest\b",selected),"CI 任务缺少 pytest 执行声明")
+    observed = set(re.findall(
+        r'''(?i)\bCREATE\s+EXTENSION\s+(?:IF\s+NOT\s+EXISTS\s+)?["\\]*([-\w]+)''', selected
+    ))
+    if "postgres" in profile["services"]:
+        check(sorted(v.lower() for v in observed)==profile["extensions"],"CI 的扩展声明与计划不符")
+    for kind, item in profile["services"].items():
+        if item["alias"] is None:
+            check(re.search(r"\bapt(?:-get)?\s+install\s+(?:(?:-y|--yes)\s+)?redis-server\b",selected),
+                  "Redis 版本回退缺少安装依据")
+        else:
+            check(re.search(r'''(?:^|[\s,{])["']?'''+re.escape(item["alias"])+r'''["']?\s*:''',selected)
+                  and re.search(re.escape(kind+":"+item["version"])+r'''(?=$|[\s,"'}])''',selected),
+                  "临时服务版本或别名与 CI 不符")
+        row=item["fixture"]
+        if item["declared"]:
+            check(re.search(r"\b"+re.escape(row["key"])+r'''["']?\s*[:=]''',selected),
+                  "测试服务地址缺少 CI 声明")
+        tree=ast.parse((root/row["file"]).read_bytes())
+        reads=[]
+        for fn in tree.body:
+            if not isinstance(fn,(ast.FunctionDef,ast.AsyncFunctionDef)) or not any(
+                ast.unparse(d.func if isinstance(d,ast.Call) else d)=="pytest.fixture"
+                for d in fn.decorator_list):
+                continue
+            for n in ast.walk(fn):
+                if isinstance(n,ast.Subscript) and isinstance(n.ctx,ast.Load) and ast.unparse(n.value)=="os.environ":
+                    reads.append(n.slice)
+                if isinstance(n,ast.Call) and n.args and ast.unparse(n.func) in ("os.environ.get","os.getenv"):
+                    reads.append(n.args[0])
+        check(any(isinstance(n,ast.Constant) and n.value==row["key"] and n.lineno==row["line"] for n in reads),
+              "服务地址与测试夹具实际读取位置不符")
+
+
+def verify_pytest_network(project, profile, step, env, source):
+    data = step["record"]
+    check(type(step["exit_code"]) is int and step["exit_code"] == 0
+          and set(data)=={"profile","version","scope","network","network_id","snapshot","services","registry","worker"}
+          and type(data["version"]) is int and data["version"] == 1
+          and data["scope"] == "native-only" and data["network"] == "internal"
+          and data["snapshot"] == project["source_sha256"]
+          and re.fullmatch("[a-f0-9]{64}",data["network_id"])
+          and digest(data["profile"]) == digest(profile) and type(profile["version"]) is int and profile["version"] == 1
+          and set(profile)=={"version","services","workflow","job","inputs","extensions"}
+          and set(data["services"]) == set(profile["services"]) and data["services"]
+          and set(data["services"]) <= {"postgres","redis"}, "原生测试的专用服务与快照不一致")
+    extensions=profile["extensions"]
+    check(extensions==sorted(set(extensions)) and set(extensions)<={
+          "pg_trgm","unaccent","pgcrypto","hstore","uuid-ossp","citext","btree_gist","btree_gin"}
+          and ("postgres" in data["services"] or not extensions), "未授权的原生测试数据库扩展")
+    worker=data["worker"]
+    check(set(worker)=={"container","image","members","bindings","reached"}
+          and worker["image"]==project["runners"]["pytest"]
+          and worker["reached"]==sorted(data["services"]), "测试工作容器或服务连通证据缺失")
+    members=[worker["container"]]
+    names=[]
+    bridged=[]
+    records=data["registry"]
+    check(isinstance(records,list) and all(row.get("source")=="oci-bridge" and row.get("stack")=="runtime"
+          and row.get("state")=="confirmed" for row in records),"镜像中转来源未确认")
+    verify_materials({"dependencies":records},{})
+    for kind,spec in profile["services"].items():
+        service = data["services"][kind]
+        requested = kind + ":" + spec["version"]
+        binding = spec["fixture"]
+        names.append(binding["key"])
+        members.append(service["container"])
+        pattern = "(?:DATABASE|DB|POSTGRES(?:QL)?)" if kind=="postgres" else "REDIS(?:_CACHE)?"
+        check(set(spec)=={"fixture","alias","version","declared"} and type(spec["declared"]) is bool
+              and set(binding)=={"key","file","line"} and positive_id(binding["line"])
+              and binding["file"] in profile["inputs"] and binding["file"].endswith(".py")
+              and re.fullmatch(r"(?:[A-Z][A-Z0-9_]*_)?TEST_"+pattern+"_(?:URL|URI|DSN)",binding["key"])
+              and re.fullmatch(r"[1-9][0-9]?(?:\.[0-9]+){0,2}(?:-alpine(?:[0-9.]+)?)?",spec["version"])
+              and (re.fullmatch("[a-z][a-z0-9_-]*",spec["alias"]) if spec["alias"] is not None
+                   else kind=="redis" and spec["version"]=="7.4-alpine"),
+              "测试夹具服务、端口语义或变量名不符")
+        probe=service["probe"]
+        check(set(service)=={"name","image","container","requested","provider","probe"} | ({"extensions"} if kind=="postgres" else set())
+              and service["name"]=="native-"+kind and service["requested"]==requested
+              and re.fullmatch("sha256:[a-f0-9]{64}",service["image"])
+              and set(probe)=={"method","attempts","timeouts","duration_ms","state"}
+              and probe["state"]=="ready" and probe["method"]==("database-query" if kind=="postgres" else "ping")
+              and all(type(probe[k]) is int and probe[k]>=0 for k in ("attempts","timeouts","duration_ms"))
+              and probe["attempts"]>probe["timeouts"],"原生测试服务的版本或就绪证据不完整")
+        if service["provider"] not in (requested,"mirror.gcr.io/library/"+requested):
+            matches=[r for r in records if r["requested"]==requested and r["image"]==service["image"]
+                     and r["tag"]==service["provider"]]
+            check(len(matches)==1,"临时测试服务的镜像缺少可核查的中转回执")
+            bridged.append(matches[0])
+        if kind=="postgres":
+            expected={"version":1,"requested":extensions,"observed":extensions,
+                      "probe":"pg_extension" if extensions else "not-requested"}
+            check(digest(service["extensions"])==digest(expected),"PostgreSQL 扩展没有逐项读回")
+    application={item.get("container") for item in env.get("services",[])}
+    check(len(bridged)==len(records) and len(set(members))==len(members)
+          and all(re.fullmatch("[0-9a-f]{64}",item) for item in members)
+          and not set(members) & application and data["network_id"] not in members
+          and worker["members"]==sorted(members) and worker["bindings"]==sorted(names),
+          "原生测试网络混入其他工作容器，或环境变量与夹具不符")
+    verify_pytest_sources(profile,source)
+
+
+def verify_pytest_context(key, project, report, env, source):
+    prep=report.get("preparation", [])
+    plugins=[s for s in prep if s.get("command")==["pytest","plugin-metadata"]]
+    providers=[s for s in prep if s.get("command")==["pytest","providers"]]
+    requested=project.get("pytest_plugins")
+    profile=project.get("pytest_providers")
+    if key != "pytest" or not report:
+        check(not plugins and not providers,"专用测试环境记录归属错误")
+        return
+    check(not project.get("pytest_plugins_unresolved")
+          and len(plugins)==int(bool(requested)) and len(providers)==int(bool(profile)),
+          "原生 pytest 环境或夹具记录缺失、重复或无依据")
+    if not (requested or profile):
+        return
+    options = project["pytest_options"]
+    check(options in ([],["-p","pytest_asyncio.plugin"],["-o","pythonpath=."],
+                      ["-o","pythonpath=.","-p","pytest_asyncio.plugin"]),
+          "原生 pytest 存在额外的筛选或配置覆盖")
+    if requested:
+        options=verify_pytest_plugins(requested,plugins[0],options,source)
+        if requested["local"]:
+            install = ["python","-P","-m","pip","install","--disable-pip-version-check",
+                       "--no-build-isolation","--no-index","--no-deps","--target","/tmp/installed","."]
+            installs = [item for item in prep if item.get("command") == install]
+            check("wheel" in project["runners"] and len(installs)==1
+                  and type(installs[0]["exit_code"]) is int and installs[0]["exit_code"]==0
+                  and prep.index(installs[0])<prep.index(plugins[0]),"pytest11 本地入口没有在查询前离线安装")
+    if profile:
+        check(profile.get("services") and not project.get("local_suites",{}).get("pytest")
+              and type(report["deselected"]) is int and report["deselected"]>=0
+              and (not report["complete"] or not report["deselected"]),
+              "服务未还原或筛除测试时不能认定完整")
+        verify_pytest_network(project,profile,providers[0],env,source)
+    check(report["format"]=="junit" and report["workdir"]=="."
+          and re.fullmatch(r"sha256:[a-f0-9]{64}",report["image"])
+          and report["image"]==project["runners"]["pytest"]
+          and report["command"]==["python","-P","-m","pytest","-q",*options,"-rX",
+                                   "-p","yz_subtests","--junitxml=/tmp/result.xml"],
+          "pytest 执行入口、过滤参数或镜像不符")
+
+
 def pest_receipt(profile, source):
     info = profile["pest"]
     ci = info["ci"]
@@ -10686,6 +10925,7 @@ def verify_native_context(tasks,p,source):
             verify_embedded((p.get("automation") or {}).get("environment",{}),report,source)
         elif key in project.get("go_modules", {}):
             check("embedded" not in report, "独立模块不能冒用根服务的构建回执")
+        verify_pytest_context(key, project, report, (p.get("automation") or {}).get("environment",{}), source)
         if key.startswith("phpunit-"):
             verify_php_receipt(project,key,report,source)
         contract=report.get("delivery")
