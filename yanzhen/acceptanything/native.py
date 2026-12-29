@@ -391,6 +391,10 @@ def build_issue(raw, code, resources):
         return "隔离构建依赖外部域名解析，未能取得资源"
     if code in (137, 143):
         return "构建进程被信号终止，检查容器资源和日志"
+    if re.search(rb"(?m)^(?:Error: )?spawn(?:Sync)? git ENOENT\s*$",raw):
+        return "构建进程未能启动 Git，请核对工具和工作目录"
+    if re.search(rb"(?im)^fatal: not a git repository\b", raw):
+        return "构建请求 Git 仓库元数据，当前快照未提供历史"
     if code == 127:
         missing = re.search(
             rb"(?im)^(?:/bin/)?(?:sh|bash): (?:(?:line )?[0-9]+: )?[a-z0-9_.-]+: (?:command )?not found\s*$",
@@ -489,6 +493,10 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
                 if yarn:
                     from .classic_yarn import material
                     material(manifest.parent,manifest.read_bytes())
+        if runner.startswith("npm-build"):
+            from . import npm_build_tools
+
+            extra_files.update(npm_build_tools.receipt(project, task, source, subdir, image))
         delivery = web_delivery.native(source,subdir,project) if runner.startswith("npm-build") else None
         distributed = runner.startswith("npm-build") and member_build(source, subdir)
         parallel_bundle=runner.startswith("npm-build") and needs_build_volume(source,subdir)
@@ -753,6 +761,8 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
                     check=False,
                 ).stdout
                 lines = raw.decode(errors="replace")
+                if name == "npm-build":
+                    extra_files.update(npm_build_tools.notices(raw))
                 diagnostics = re.findall(
                     r"^([\w./-]+\(\d+,\d+\)): error (TS\d+):", lines, re.MULTILINE
                 )

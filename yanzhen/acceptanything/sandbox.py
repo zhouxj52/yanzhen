@@ -1169,6 +1169,8 @@ class Sandbox:
                     )
                     self.project["runners"][runner] = None
                 node_images[rel]=self.project["runners"][runner]
+        from . import npm_build_tools
+        npm_build_tools.prepare(self)
         from .environments import django_root, serve_django, php_entry
 
         django = django_root(self.root)
@@ -1402,7 +1404,8 @@ class Sandbox:
                 or runner in self.project.get("nested_tests", {})
                 or runner in self.project.get("node_suites", {})
             ):
-                runners[runner] = image
+                if self.project.get("npm_build_tools", {}).get(runner, {}).get("state") != "ready":
+                    runners[runner] = image
         if rel == "." and "node" in runners:
             runners["node"] = image
         scripts = pkg.get("scripts", {})
