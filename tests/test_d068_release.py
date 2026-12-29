@@ -388,3 +388,59 @@ def test_unrelated_listener_retries_survive_swap(active, monkeypatch):
             )
     with pytest.raises(ValueError):
         REVIEW["replaced_application"]({"retired_deployments": saved})
+
+
+def test_whole_recovery_review_distinguishes_assets_and_identity(active, monkeypatch):
+    from yanzhen.verifyagent.schema import digest
+
+    row, _ = simulate(active, monkeypatch, None)
+    assert row["state"] == "verified"
+    env = active.info
+    env.pop("onboarding", None)
+    row.update(
+        call=1,
+        binding=digest([row["observed"], row["options"]]),
+        instruction="准备并核对发布资源",
+    )
+    row["input_digest"] = digest(
+        {
+            "instruction": row["instruction"],
+            "observed": row["observed"],
+            "options": {"1": row["options"][0]},
+        }
+    )
+    leaf = {
+        "task": "restore_environment",
+        "status": "completed",
+        "request_sent": True,
+        "input_digest": row["input_digest"],
+    }
+    data = {
+        "model": {
+            "calls": [
+                {
+                    "task": "restore_environment",
+                    "status": "completed",
+                    "runtime": {"framework": "openjiuwen"},
+                    "input_digest": row["input_digest"],
+                    "underlying_call": leaf,
+                }
+            ]
+        },
+        "design_review": [
+            {"metadata": leaf, "unvalidated_model_candidate": row["selection"]}
+        ],
+    }
+    plan = {
+        "automation": {"environment": env, "deployment_protocol": 2, "preparation": {}},
+        "project": {"source_sha256": env["snapshot"]},
+    }
+    verify = REVIEW["verify_recovery"]
+    verify(data, plan)
+    for key in ("binding", "result", "trial"):
+        bad = deepcopy(plan)
+        changed = bad["automation"]["environment"]
+        changed["onboarding"] = {"state": "verified"}
+        changed["recovery"][0].pop(key)
+        with pytest.raises((KeyError, ValueError)):
+            verify(data, bad)

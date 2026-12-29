@@ -6469,6 +6469,7 @@ def verify_release_assets(env,row,opt):
     ok=row["state"]=="verified"
     before=env
     if ok:
+        check(isinstance(trial,dict),"前端资源切换缺少部署回执")
         before=replaced_application(env)
         check(before is not None,"缺少原实例")
     base=[x for x in before["services"] if x["name"]=="application"]
@@ -7874,10 +7875,14 @@ def verify_recovery(s, p):
                         "恢复响应与配置不符",
                     )
                 if row["state"] == "verified":
-                    check(
-                        row["result"] == env["onboarding"]["state"] == "verified",
-                        "缺少身份验证",
-                    )
+                    # A switched asset build has a deployment trial, not a signup receipt.
+                    kind = numbered(row["options"], i)["kind"]
+                    if kind == "release_assets":
+                        check("binding" in row and "trial" in row, "前端切换缺少恢复记录")
+                    else:
+                        check(kind == "wizard" and row.get("result") == "verified"
+                              and (env.get("onboarding") or {}).get("state") == "verified",
+                              "缺少身份验证或恢复工具不匹配")
     result = s.get("command_result")
     if not cmd or "contract" not in cmd:
         check(result is None, "未获授权的命令行结果")
