@@ -281,3 +281,64 @@ def test_prepare_isolated_workers_and_preserve_failure(tmp_path, monkeypatch, fa
         ]
         assert row["status"] == "ready" and row["references"] == 1
         assert (tmp_path / "flask-static" / DEST / "bundle.js").read_bytes() == b"pass"
+
+
+@pytest.mark.parametrize("kind", ["standard", "local", "alias", "unbound", "dynamic"])
+def test_flask_constructor_must_belong_to_flask(tmp_path, kind):
+    sb = sample(tmp_path)
+    app = FLASK.replace("'sample', static_folder='files'", "__name__")
+    (sb.root / "sample/static").mkdir()
+    if kind == "alias":
+        app = app.replace("import Flask", "import Flask as Site").replace(
+            "app = Flask", "app = Site"
+        )
+    if kind == "local":
+        app = app.replace(
+            "def factory", "class Site(Flask): pass\ndef factory"
+        ).replace("app = Flask", "app = Site")
+    if kind == "unbound":
+        app = app.replace("app = Flask", "app = OtherFlask")
+    if kind == "dynamic":
+        app = app.replace("Flask(__name__)", "Flask(__name__, root_path=other)")
+    (sb.root / "sample/site.py").write_text(app)
+    if kind in ("unbound", "dynamic"):
+        with pytest.raises(ValueError):
+            fa.declared(sb.root)
+    else:
+        assert fa.declared(sb.root)["destination"] == "sample/static/assets"
+
+
+@pytest.mark.parametrize("fault", ["", "extra", "missing", "digest", "link", "image"])
+def test_cached_build_must_match_before_reuse(tmp_path, monkeypatch, fault):
+    sb = sample(tmp_path)
+    schema = fa.declared(sb.root)
+    row = {
+        "declaration": schema,
+        "node": IMAGE,
+        "python": PYTHON,
+        "prefix": "/compiled/",
+    }
+    target = tmp_path / "flask-static"
+    expected = fa.mount(sb.root, target, schema, row, compiled())
+    sb.info["flask_assets"] = row
+    monkeypatch.setattr(
+        fa, "workspace", lambda *a, **kw: pytest.fail("second build attempted")
+    )
+    file = target / DEST / "bundle.js"
+    if fault == "extra":
+        (file.parent / "extra.js").write_bytes(b"extra")
+    if fault == "missing":
+        file.unlink()
+    if fault == "digest":
+        file.write_bytes(b"fail")
+    if fault == "link":
+        (file.parent / "alias").symlink_to(file)
+    if fault == "image":
+        sb.node_images["."] = PYTHON
+    if fault:
+        assert not fa.prepare(sb)
+        assert sb.info["flask_assets"]["status"] == "blocked"
+        assert sb.info["flask_assets_history"][-1]["status"] == "ready"
+    else:
+        assert fa.prepare(sb) == expected
+        assert sb.info["flask_assets"]["rechecks"] == 1

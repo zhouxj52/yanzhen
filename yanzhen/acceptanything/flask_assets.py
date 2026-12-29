@@ -341,6 +341,57 @@ def pipeline(root, config_name):
     return option, tree
 
 
+def flask_classes(root, app):
+    """A constructor name suffix alone is not evidence of a Flask application."""
+    recognized = set()
+    sources = []
+    for imp in app.body:
+        if isinstance(imp, ast.Import):
+            recognized.update(
+                (a.asname or a.name) + ".Flask" for a in imp.names if a.name == "flask"
+            )
+            continue
+        if not isinstance(imp, ast.ImportFrom) or not imp.module or imp.level:
+            continue
+        if imp.module == "flask":
+            recognized.update(
+                a.asname or a.name for a in imp.names if a.name == "Flask"
+            )
+            continue
+        library = root.joinpath(*imp.module.split(".")).with_suffix(".py")
+        if not inside(root, library) or not library.is_file():
+            continue
+        raw = library.read_bytes()
+        if b"Flask" not in raw:
+            continue
+        module = ast.parse(raw)
+        parents = {
+            a.asname or a.name
+            for stmt in module.body
+            if isinstance(stmt, ast.ImportFrom) and stmt.module == "flask"
+            for a in stmt.names
+            if a.name == "Flask"
+        }
+        children = {
+            stmt.name
+            for stmt in module.body
+            if isinstance(stmt, ast.ClassDef)
+            and any(ast.unparse(x) in parents for x in stmt.bases)
+        }
+        if any(a.name in children for a in imp.names):
+            sources.append(library)
+            recognized.update(
+                a.asname or a.name for a in imp.names if a.name in children
+            )
+    recognized.update(
+        stmt.name
+        for stmt in app.body
+        if isinstance(stmt, ast.ClassDef)
+        and any(ast.unparse(x) in recognized for x in stmt.bases)
+    )
+    return recognized, sources
+
+
 def endpoint(root, tree, manifest):
     """The URL exporter must import the factory declaring this Flask static root."""
     options = []
@@ -355,6 +406,7 @@ def endpoint(root, tree, manifest):
         ):
             continue
         app = ast.parse(file.read_bytes())
+        classes, libraries = flask_classes(root, app)
         settings = [
             n.value
             for n in ast.walk(app)
@@ -386,24 +438,30 @@ def endpoint(root, tree, manifest):
                 for node in ast.walk(fn):
                     if (
                         not isinstance(node, ast.Call)
-                        or not ast.unparse(node.func).endswith("Flask")
-                        or not node.args
+                        or ast.unparse(node.func) not in classes
+                        or len(node.args) != 1
+                        or any(arg.arg in (None, "root_path") for arg in node.keywords)
                     ):
                         continue
-                    module = ast.literal_eval(node.args[0])
-                    (static,) = [
+                    if (
+                        isinstance(node.args[0], ast.Name)
+                        and node.args[0].id == "__name__"
+                    ):
+                        base = file.parent
+                    else:
+                        module = ast.literal_eval(node.args[0])
+                        require(
+                            re.fullmatch(r"\w+(?:\.\w+)*", module), "静态目录未绑定"
+                        )
+                        base = root.joinpath(*module.split("."))
+                    items = [
                         ast.literal_eval(arg.value)
                         for arg in node.keywords
                         if arg.arg == "static_folder"
                     ]
-                    require(
-                        re.fullmatch(r"\w+(?:\.\w+)*", module)
-                        and re.fullmatch(FILE, static),
-                        "静态目录未绑定",
-                    )
-                    dest = (
-                        root.joinpath(*module.split(".")) / static / Path(value).parent
-                    )
+                    (static,) = items or ["static"]
+                    require(re.fullmatch(FILE, static), "静态目录未绑定")
+                    dest = base / static / Path(value).parent
                     require(
                         inside(root, dest)
                         and dest.parent.is_dir()
@@ -411,7 +469,9 @@ def endpoint(root, tree, manifest):
                         and not dest.is_symlink(),
                         "静态目标不可写入或已有内容",
                     )
-                    options.append((file, dest.relative_to(root).as_posix()))
+                    options.append(
+                        ([file, *libraries], dest.relative_to(root).as_posix())
+                    )
     (item,) = options
     return item
 
@@ -442,7 +502,7 @@ def declared(root):
         *files,
         root / build["generator"],
         root / build["emitter"],
-        app,
+        *app,
     ]
     return dict(
         protocol="flask-webpack/v1",
@@ -693,10 +753,48 @@ def mount(root, output, schema, row, raw):
         stage.chmod(0o755)
         stage.rename(output)
     row.update(files=files, references=len(linked), status="ready", phase="delivered")
+    return mount_args(output)
+
+
+def mount_args(output):
+    require(
+        output.is_dir()
+        and not output.is_symlink()
+        and "," not in str(output.resolve()),
+        "交付目录不可用",
+    )
     return [
         "--mount",
         f"type=bind,source={output.resolve()},target=/run/yz-static,readonly",
     ]
+
+
+def verify_previous(output, root, previous):
+    expected = {item["path"]: item for item in previous["files"]}
+    actual = set()
+    for file in output.rglob("*"):
+        rel = file.relative_to(output).as_posix()
+        require(
+            not file.is_symlink() and inside(output, file) and inside(root, root / rel),
+            "静态快照包含链接",
+        )
+        if file.is_dir():
+            require(
+                any(path.startswith(rel + "/") for path in expected),
+                "静态缓存出现未绑定的目录",
+            )
+            continue
+        require(
+            file.is_file() and rel in expected and not (root / rel).exists(),
+            "静态文件来源未验证",
+        )
+        require(
+            file.stat().st_size == expected[rel]["size"]
+            and digest(file.read_bytes()) == expected[rel]["sha256"],
+            "静态文件内容已变化",
+        )
+        actual.add(rel)
+    require(actual and actual == set(expected), "静态文件不完整")
 
 
 ERRORS = (
@@ -722,6 +820,7 @@ def prepare(sb):
         schema = declared(root)
     except ERRORS:
         return []
+    previous = sb.info.get("flask_assets")
     row = sb.info["flask_assets"] = {
         "status": "blocked",
         "phase": "bindings",
@@ -741,12 +840,30 @@ def prepare(sb):
             "缺少已验证的 Python 或 npm 镜像",
         )
         row.update(node=node, python=py)
+        target = base / "flask-static"
+        if target.exists() or target.is_symlink():
+            row["phase"] = "recheck"
+            args = mount_args(target)
+            require(
+                previous
+                and previous["status"] == "ready"
+                and previous["declaration"] == schema
+                and previous["node"] == node
+                and previous["python"] == py,
+                "静态文件与当次构建不一致",
+            )
+            verify_previous(target, root, previous)
+            previous["rechecks"] = previous.get("rechecks", 0) + 1
+            sb.info["flask_assets"] = previous
+            return args
         generated_inputs = prepare_json(root, schema, row)
         raw = compile_assets(root, schema, generated_inputs, row)
         row["phase"] = "manifest"
         require(schema == declared(root), "生成期间构建声明已变化")
-        return mount(root, base / "flask-static", schema, row, raw)
+        return mount(root, target, schema, row, raw)
     except ERRORS as exc:
+        if previous:
+            sb.info.setdefault("flask_assets_history", []).append(previous)
         row["reason"] = (
             str(exc)
             if type(exc) is ValueError
