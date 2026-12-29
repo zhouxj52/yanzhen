@@ -1066,6 +1066,12 @@ function draftTraces(s) {
   const steps = pilot.steps || [];
   const byCall = new Map(steps.map(r => [r.call, r]));
   for (const r of steps) {
+    for (const gap of r.deferred || []) {
+      const id=r.batch?.[gap.goal-1], target=byId.get(id);
+      if (!target) continue;
+      target.stop=gap.required;
+      append(id,"共同前提未满足",gap.observation,{call:r.call,goal:id,gap},false,false);
+    }
     if (r.stop_detail?.required) {
       // A batch can span unrelated drafts. Only a single, explicit owner
       // can inherit the stop reason. The full batch stays in the pilot log.
@@ -1219,11 +1225,13 @@ function explorationPanel(s) {
   const drafts=new Map((s.automation?.discovery?.blueprints || []).map(b=>[b.id,b.flow.title]));
   const reasonLabel={missing_basis:"缺少依据",missing_identity:"身份未准备",missing_data:"缺少业务数据",missing_entry:"未找到可执行入口",environment:"环境异常",external:"依赖外部服务",no_progress:"无新进展",observed:"已记录业务观察"};
   const stops=steps.filter(r=>r.stop_detail);
+  const deferrals=new Map(steps.flatMap(r=>(r.deferred||[]).map(d=>[r.batch[d.goal-1],d])));
   const missed=[...planned].filter(id=>!goals.has(id)).map(id=>{
     const rows=steps.filter(r=>r.goal===id), blocked=rows.find(r=>r.status==="blocked");
     return {目标:drafts.get(id)||s.automation?.discovery?.obligations?.find(x=>x.id===id)?.text||id,
       进展:blocked?.reason||(rows.some(r=>r.status==="executed")?"仅观察或准备":"未执行"),
-      停止原因:stops.find(r=>stoppedGoal(r)===id)?.stop_detail?.observation,
+      停止原因:stops.find(r=>stoppedGoal(r)===id)?.stop_detail?.observation||deferrals.get(id)?.observation,
+      ...(deferrals.has(id)?{原因分类:reasonLabel[deferrals.get(id).state],继续条件:deferrals.get(id).required,模型决策:deferrals.get(id).call}:{}),
       所在批次状态:groups.find(g=>g.goals?.includes(id))?.stop};
   });
   const tableProbes=steps.filter(r=>r.table_probe);
@@ -1240,6 +1248,9 @@ function explorationPanel(s) {
       批次:i+1,秒数:Math.floor(g.window_closed.elapsed_ms/1000),已完成操作:g.operations,
       尚无业务尝试:g.without_business.length,原因:"已完成当前操作，剩余目标未核验"
     }]:[])):"")+
+    (deferrals.size?details("模型暂缓的目标 · "+deferrals.size,Array.from(deferrals,([id,d])=>({
+      目标:drafts.get(id)||id,原因分类:reasonLabel[d.state],依据:d.observation,继续条件:d.required,模型决策:d.call
+    }))):"")+
     stops.map(r=>{
       const d=r.stop_detail, id=stoppedGoal(r);
       const owner=drafts.get(id) || (r.closure?.scope==="batch" ? "本批剩余目标" :

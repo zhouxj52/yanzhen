@@ -18,7 +18,7 @@ from playwright.async_api import Error as BrowserError
 from pydantic import Field, StrictInt
 
 from .. import store
-from . import planning_context
+from . import agenda, planning_context
 from ..verifyagent.executor import ToolExecutor
 from ..verifyagent.planning import ModelClient
 from ..verifyagent.pointers import count_rows
@@ -49,6 +49,10 @@ class PilotDecision(PilotMove):
     evidence: str = Field(min_length=2,max_length=250)
     alternatives: list[StrictInt] = Field(strict=True)
     next_requirement: str = Field(max_length=240)
+
+
+class AgendaDecision(PilotDecision):
+    defer: list[agenda.Pause] = Field(strict=True)
 
 
 def stopped(move, row):
@@ -124,6 +128,7 @@ def mandate(discovery, target, *, detailed=False):
         **({"observation_version": 1} if detailed and (
             discovery.get("reference_data") or discovery.get("test_identities")
             or discovery.get("blueprints")) else {}),
+        **({"agenda_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"turn_window_s": 900} if detailed and discovery.get("blueprints") else {}),
         **({"field_recheck": 1} if detailed and discovery.get("reference_data") else {}),
         **({"role_recheck": 1} if detailed and
@@ -515,7 +520,7 @@ class Explorer:
         # Old sealed policies must never silently acquire new tools.
         self.reader = None
         self.created_records, self.trail = {}, None
-        for version in ("turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
+        for version in ("agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
             if version not in policy:
                 current.pop(version, None)
         if "record_version" not in policy:
@@ -708,6 +713,10 @@ class Explorer:
             opts = [o for o in opts if o["kind"] != "open" or o["path"] not in paths]
             opts.extend(bound)
         excluded = {path, *(o["path"] for o in opts if o["kind"] == "open")}
+        if self.policy.get("agenda_version")==1:
+            for observed in agenda.observed_pages(self.discovery,self.actor,excluded,self.tool.policy,self.tool.redact):
+                opts.append(observed)
+                excluded.add(observed["path"])
         # Limit discovered root paths to the approved application mount.
         opts.extend(
             x
@@ -1040,6 +1049,7 @@ class Explorer:
         observed_restricted = set()
         start = len(j["steps"])
         scoped_stop = self.policy.get("stop_scope") == 1
+        agenda_active = self.policy.get("agenda_version")==1
         parked = {}
         # Retain one route back to a form the model saw and left. A link must
         # still be offered by a fresh snapshot. We never synthesize a URL.
@@ -1360,6 +1370,10 @@ class Explorer:
                         "说明剩余不同目标的共同限制或已经取得的证据。不要把个别目标的阻碍当作全局条件，"
                         "也不要为逐项报停而重复调用。非零 choice 必须绑定 available.goal 内的目标。"
                     )
+                if agenda_active:
+                    prompt["instruction"] += agenda.GUIDE
+                    prompt["evidence"]["prior_trials"]=j.get("prior_trials", [])
+                    prompt["evidence"]["seen_pages"]=agenda.seen_pages(j["steps"])
                 j.setdefault("instructions",prompt["instruction"])
             row = {
                 "actor": self.actor,
@@ -1389,7 +1403,7 @@ class Explorer:
             started = time.monotonic()
             try:
                 answer = await self.model.complete(
-                    "autonomous_business", prompt, PilotDecision if detailed else PilotMove
+                    "autonomous_business", prompt, AgendaDecision if agenda_active else PilotDecision if detailed else PilotMove
                 )
                 require(
                     safe(answer.purpose)
@@ -1407,6 +1421,11 @@ class Explorer:
                                 "尚有目标缺少业务尝试，不能以已观察结束整批")
                 if detailed:
                     reason=stopped(answer,row)
+                    if agenda_active:
+                        deferred = agenda.pauses(answer, active_goals, row["call"], self.tool.redact)
+                        if deferred:
+                            parked.update(deferred)
+                            row["deferred"]=list(deferred.values())
                     if reason:row["stop_detail"]=reason
                 if not answer.choice:
                     row.update(status="stop")
@@ -1810,6 +1829,8 @@ async def run(job, save):
         "steps": [],
         "receipts": [],
     }
+    if policy.get("agenda_version")==1:
+        j["prior_trials"]=agenda.prior_trials(state)
     if policy.get("observation_version")==1:
         from .observations import scoped
         j["scoped"]=scoped(state)

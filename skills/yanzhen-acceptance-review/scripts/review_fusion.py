@@ -3354,6 +3354,94 @@ def review_view_denial(row,j):
     check(numbered(row["batch"],row["move"]["goal"])==row["goal"], "页面线索目标不符")
 
 
+def reviewed_prior_trials(s,p):
+    rows=[]
+    auto=p["automation"]
+    for case in auto["discovery"].get("cases",[]):
+        if case.get("kind")!="linked-views":continue
+        cid=case["id"]
+        expected=p.get("scenarios",{}).get(cid,{}).get("actions",[])
+        actual=[r for r in s.get("actions",[]) if r["contract_id"]==cid]
+        if (case.get("view_draft") and expected and s.get("executed",{}).get(cid)=="pass"
+                and all(x.get("ok") is True for x in actual) and [x["action"] for x in actual]==expected
+                and [x["id"] for x in expected]==case["steps"] and all(x["actor"]=="anonymous"
+                and x["kind"] in ("navigate","reload") for x in expected)):
+            rows.append(dict(kind="linked_views",goal=case["view_draft"],case=cid,actor="anonymous",
+                             actions=len(expected),checks=len(case["assertions"]),result="sample_only"))
+    lookup=auto.get("lookup") or {}
+    result=s.get("lookup_result") or {}
+    if (lookup.get("protocol")==2 and lookup.get("contract") and result.get("verdict")=="pass"
+            and result.get("parent")==digest(p) and result.get("contract")==digest(lookup["contract"])):
+        selected=numbered(lookup["options"],lookup["selection"]["choice"])
+        rows.append(dict(kind="lookup",actor=selected["actor"],entry=selected.get("entry","/"),
+                         phases=lookup["contract"]["phases"],result="sample_only"))
+    return rows
+
+
+def witnessed_path(path):
+    if not isinstance(path,str) or "//" in path or len(path)>159:return False
+    if surface_safe(path):return True
+    if not re.fullmatch(r"/(?:.+/)?(?:new|add|create)/?",path):return False
+    root=path.rstrip("/").rsplit("/",1)[0]
+    return not root or surface_safe(root)
+
+
+def review_seen_pages(prior):
+    pages={}
+    for step in prior:
+        actor=step["actor"]
+        before=step["before"]
+        here=before.get("path","")
+        if (here!="/" and not witnessed_path(here)) or before.get("browser_error") or "view_id" in before:continue
+        item=pages.setdefault((actor,here),dict(actor=actor,path=here,visits=0,redirects=[]))
+        item["visits"]+=1
+        item["forms"]=(before.get("scene") or {}).get("forms",0)
+        item["offered"]=sorted({c["kind"] for c in step["choices"]}.intersection(
+            {"create","enter","fill","search","create_api","read_api","revisit"}))
+        after=step.get("after") or {}
+        dest=after.get("path")
+        if (step["status"]=="executed" and step["action"]["kind"]=="open" and actor==after.get("actor")
+                and witnessed_path(dest) and step["action"]["path"]!=dest and dest not in item["redirects"]):
+            item["redirects"].append(dest)
+    return list(pages.values())
+
+
+def review_deferred(step,active,discovery,enabled):
+    move=step.get("move",{})
+    for opt in step["choices"]:
+        if opt.get("source")!="observed_page":
+            continue
+        visit=opt["visit"]
+        prior=numbered(discovery["interaction"]["steps"],visit)
+        path=prior["path"]
+        check(enabled and type(visit) is int and witnessed_path(path) and prior["actor"]==step["actor"]
+              and prior.get("mode")!="collection" and prior.get("status")==200 and not prior.get("denied")
+              and opt==dict(kind="open",source="observed_page",visit=visit,label=path,path=path),
+              "重访页面未由同一身份成功读取")
+    if not enabled or not move:
+        check("deferred" not in step and "defer" not in move,"未知的目标暂缓来源")
+        return {}
+    check(isinstance(move.get("defer"),list),"未声明暂缓范围")
+    if "deferred" not in step:
+        check(not move["defer"] or (step["status"]=="blocked" and not step.get("action")),
+              "模型暂缓依据缺少对应记录")
+        return {}
+    expected={}
+    for block in move["defer"]:
+        check(set(block)=={"goals","state","observation","required"} and type(block["goals"]) is list and block["goals"]
+              and block["state"] in {"missing_basis","missing_identity","missing_data","missing_entry",
+                                      "environment","external","no_progress"}
+              and all(type(block[k]) is str and 2<=len(block[k])<=n and block[k].strip()
+                      for k,n in (("observation",240),("required",220))),"暂缓必须给出障碍和解决条件")
+        for i in block["goals"]:
+            check(type(i) is int and i in active and i!=move["goal"] and i not in expected,
+                  "暂缓目标无效、与本次操作冲突或已被暂停")
+            expected[i]=dict(goal=i,call=step["call"],state=block["state"],observation=block["observation"],required=block["required"])
+    check(expected and digest(step["deferred"])==digest(list(expected.values()))
+          and (move["state"]!="observed" or move["goal"]>0),"暂缓记录不对应模型或冒充已观察")
+    return expected
+
+
 def review_turn_window(policy, batch):
     present = "turn_window_s" in policy
     if present:
@@ -3377,6 +3465,13 @@ def verify_pilot_inputs(policy, discovery, j):
     check(policy.get("scene_version")==1 and policy.get("decision_version")==2
           and policy.get("request_scope")=="batch", "未知的页面观测或批次授权版本")
     scoped = "stop_scope" in policy
+    agenda = "agenda_version" in policy
+    if agenda:
+        check(type(policy["agenda_version"]) is int and policy["agenda_version"]==1 and scoped
+              and discovery.get("draft_version")==2 and policy.get("drafts") and "prior_trials" in j
+              and policy.get("observation_version")==1, "未知的分组规划版本")
+    else:
+        check("prior_trials" not in j, "未批准的分项历史")
     if scoped:
         check(type(policy["stop_scope"]) is int and policy["stop_scope"] == 1
               and policy.get("context_version") == 1, "未知的探索停止范围")
@@ -3454,6 +3549,7 @@ def verify_pilot_inputs(policy, discovery, j):
                 if r["status"] == "executed" and r["action"]["kind"] in (
                         "create", "create_api", "search", "enter", "read_api"):
                     attempted[str(n)] = attempted.get(str(n), 0) + 1
+                parked.update(review_deferred(r,available,discovery,agenda))
                 if r["status"] == "stop":
                     move = r["move"]
                     check(move["choice"] == 0 and not set(r).intersection(
@@ -3469,6 +3565,7 @@ def verify_pilot_inputs(policy, discovery, j):
                     closed = not n or len(parked) == len(batch)
             else:
                 check("closure" not in r and "parked" not in r["progress"], "旧版批次没有局部停止授权")
+                review_deferred(r, available, discovery, False)
             for view in [r.get("before") or {},r.get("after") or {}]:
                 if "view_id" in view:
                     check(policy.get("local_views")==1 and positive_id(view["view_id"])
@@ -3491,6 +3588,10 @@ def verify_pilot_inputs(policy, discovery, j):
             check("earlier_obstacles" in r and not set(r["context"])-{"evidence","recent_client_resets"},
                   "决策上下文存在未声明字段或缺失")
             evidence=r["context"]["evidence"]
+            if agenda:
+                check(digest(evidence["prior_trials"])==digest(j["prior_trials"]) and
+                      digest(evidence["seen_pages"])==digest(review_seen_pages(steps[:cursor])),
+                      "模型获得的历史入口或已验分项不符")
             if "observation_version" in policy:
                 check("scoped" in evidence and "record_history" in evidence and
                       digest(evidence["scoped"])==digest(j["scoped"]) and
@@ -3501,7 +3602,7 @@ def verify_pilot_inputs(policy, discovery, j):
             check((evidence.get("previous_views")==previous_views if has_history else "previous_views" not in evidence)
                   and evidence.get("prior_business")== (j.get("handoff") or None)
                   and evidence.get("test_identities") == policy.get("test_identities")
-                  and not set(evidence)-{"writes","contrasts","readbacks","prior_business","previous_views","test_identities","scoped","record_history"},
+                  and not set(evidence)-({"prior_trials","seen_pages"} if agenda else set())-{"writes","contrasts","readbacks","prior_business","previous_views","test_identities","scoped","record_history"},
                   "模型继承的业务操作与已复核记录不符")
             check(evidence["writes"]==[x["action"]["slot"] for x in steps[:cursor]
                   if x["status"]=="executed" and x["action"]["kind"] in ("create","create_api")],
@@ -4152,6 +4253,8 @@ def verify_pilot(s, p):
     )
     d = p["automation"]["discovery"]
     sample_menu = review_sample_menu(p["automation"], policy)
+    if "agenda_version" in policy:
+        check(digest(j["prior_trials"])==digest(reviewed_prior_trials(s,p)), "先前抽样与真实分项记录不符")
     if "observation_version" in policy:
         check(type(policy["observation_version"]) is int and policy["observation_version"]==1
               and policy.get("decision_version")==2 and policy.get("scene_version")==1
@@ -4388,7 +4491,7 @@ def verify_pilot(s, p):
                 "目录翻页记录不一致",
             )
             cursors[actor] = a["offset"]
-        if kind == "open" and a.get("source") == "inventory":
+        if kind == "open" and a.get("source") in ("inventory","observed_page"):
             check(
                 policy.get("directory_version") == 1 and 200 <= r["http"] < 400,
                 "路由入口缺少读取回执",

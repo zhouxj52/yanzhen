@@ -109,7 +109,7 @@ class ModelClient:
             "For execution, once all required actions are done, stop with finished=true. Final probes are collected by the verifier. "
             "Produce concise public explanations, not private chain-of-thought. Schema: " + json.dumps(schema.model_json_schema(), ensure_ascii=False)
         )
-        if schema.__name__ in {"PilotMove","PilotDecision"}:
+        if schema.__name__ in {"PilotMove","PilotDecision","AgendaDecision"}:
             instructions = ("你正在操控隔离环境。依据当前观察和已执行记录选择下一步操作。"
                             "仅返回符合以下结构的单个 JSON 对象。purpose 说明本次具体动作和要观察的变化，"
                             "或说明停止所依据的具体证据或阻碍，不复述指令。候选仅用给定正整数编号。"
