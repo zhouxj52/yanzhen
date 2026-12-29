@@ -9,12 +9,12 @@ import re
 import secrets
 
 import httpx
-from pydantic import Field
+from pydantic import Field, create_model
 
-from ..verifyagent.response_json import response_json
 from .. import store
 from ..verifyagent.collection_scope import pagination
 from ..verifyagent.planning import ModelClient
+from ..verifyagent.response_json import response_json
 from ..verifyagent.schema import Strict, digest, now
 from ..verifyagent.security import TargetPolicy
 from ..verifyagent.sessions import BrowserSession
@@ -33,6 +33,24 @@ class ChildDecision(Strict):
     counterexample: str = Field(min_length=2, max_length=240)
 
 
+def decision_schema(size):
+    """Bound each answer to the current, filtered menu without changing planner routing."""
+    require(type(size) is int and size > 0, "缺少本轮关联选项")
+    return create_model(
+        "ChildDecision",
+        __base__=ChildDecision,
+        choice=(
+            int,
+            Field(
+                ge=0,
+                le=size,
+                strict=True,
+                description="本轮 choices[].option 整数编号，0 表示停止",
+            ),
+        ),
+    )
+
+
 def lease(job):
     surfaces.validate_lease(job)
     plan = job.state["plan"]
@@ -41,7 +59,9 @@ def lease(job):
         and job.sandbox.info["environment"] == "isolated"
         and job.sandbox.origin.startswith("http://127.0.0.1:")
         and not job.target.namespace_header
+        and job.state["approval"]["approved"] is True
         and job.state.get("request", {}).get("authorized") is True
+        and not job.state["request"].get("url")
         and job.bundle
         and job.bundle.frozen,
         "子对象验证未绑定到本次独立环境",
@@ -208,11 +228,18 @@ def fresh_markers(s):
     return first, second
 
 
+def read_receipt(ref):
+    require(re.fullmatch(r"[a-zA-Z0-9_-]+[.]json", ref), "模型回执标识无效")
+    record = store.ARTIFACTS / "verifyagent" / "model-calls" / ref
+    return json.loads(record.read_text())
+
+
 async def navigate(job, ledger, model, save):
     state = job.state
     plan = state["plan"]
     options = plan["children"]["options"]
     available = []
+    used_calls = set()
     for op in options:
         root = grammar.child_origin(state, op)
         if root:
@@ -221,23 +248,61 @@ async def navigate(job, ledger, model, save):
             ledger["unbound"].append({"case": op["case"], "path": op["create"]})
     while available:
         lease(job)
-        prompt = grammar.child_prompt(available, ledger)
+        prompt = grammar.child_prompt(available, ledger, state=state)
+        choices = prompt["choices"]
+        require(
+            len(choices) == len(available)
+            and all(
+                type(row.get("option")) is int
+                and row["option"] == index
+                and row["goal"] == opt["case"]
+                and row["path"] == opt["create"]
+                and row["peer_available"] is origin["peer_available"]
+                for index, (row, (opt, origin)) in enumerate(
+                    zip(choices, available, strict=True), 1
+                )
+            ),
+            "本轮关联选项与已核对的父记录不符",
+        )
+        schema = decision_schema(len(available))
         turn = {
             "call": len(model.calls) + 1,
             "input_digest": digest(prompt),
+            "context_digest": grammar.child_context_binding(state, available, prompt),
             "state": "planning",
         }
         ledger["turns"].append(turn)
         model.max_calls += 1
         save()
         try:
-            answer = (
-                await model.complete("extend_collection", prompt, ChildDecision)
-            ).model_dump()
+            reply = await model.complete("extend_collection", prompt, schema)
+            answer = schema.model_validate(reply.model_dump()).model_dump()
             n = answer["choice"]
+            call = model.calls[-1]
+            ref = call["underlying_call"]["call_record"]
             require(
-                n <= len(available)
-                and (not answer["peer"] or n and available[n - 1][1]["peer_available"])
+                len(model.calls) == turn["call"]
+                and ref not in used_calls
+                and grammar.child_choice_matches(
+                    call, read_receipt(ref), turn["input_digest"], answer
+                ),
+                "模型决策与本轮原始回执不同",
+            )
+            used_calls.add(ref)
+            lease(job)
+            require(
+                digest(prompt)
+                == turn["input_digest"]
+                == digest(grammar.child_prompt(available, ledger, state=state))
+                and turn["context_digest"]
+                == grammar.child_context_binding(state, available, prompt)
+                and type(n) is int
+                and 0 <= n <= len(available)
+                and (
+                    not answer["peer"]
+                    or n > 0
+                    and available[n - 1][1]["peer_available"] is True
+                )
                 and all(
                     safe(answer[k]) and re.search("[一-龥]", answer[k])
                     for k in ("purpose", "expected", "counterexample")
@@ -300,6 +365,7 @@ async def run(job, save):
     )
     ledger = s["child_report"] = {
         "parent": s["digest"],
+        "choice_protocol": grammar.CHILD_CHOICE_PROTOCOL,
         "turns": [],
         "unbound": [],
         "receipts": [],
@@ -317,7 +383,6 @@ async def run(job, save):
         for entry in model.calls:
             ref = (entry.get("underlying_call") or {}).get("call_record")
             if ref:
-                record = store.ARTIFACTS / "verifyagent" / "model-calls" / ref
-                ledger["receipts"].append(json.loads(record.read_text()))
+                ledger["receipts"].append(read_receipt(ref))
         ledger["digest"] = digest(ledger)
         save()

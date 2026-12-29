@@ -11,6 +11,25 @@ import re
 from ..verifyagent.schema import digest
 from .surfaces import surface_origin
 
+
+def child_registration(setup):
+    from .peer import registration
+
+    return registration(setup)
+
+
+def child_share_origin(state, option):
+    from .collaboration_contract import share_origin
+
+    return share_origin(state, option)
+
+
+def child_share_vocabulary():
+    from .collaboration_contract import SHARE_LINKS, SHARE_PERMISSION, SHARE_PERSON
+
+    return SHARE_LINKS, SHARE_PERMISSION, SHARE_PERSON
+
+
 # BEGIN CHILD GRAMMAR
 CHILD_DENY = re.compile(
     r"(?i)auth|credential|secret|password|token|permission|member|identity|invite|signup|"
@@ -380,8 +399,309 @@ def child_origin(s, option):
     }
 
 
-def child_prompt(available, ledger):
-    return {
+# Version only the planner input. The original write contract is unchanged.
+CHILD_CHOICE_PROTOCOL = 2
+
+
+def child_peer_context(s, option, base):
+    """Reconstruct a prior two-account observation, never a permission verdict."""
+    from datetime import datetime
+
+    p = s["plan"]
+    cid = option["case"]
+    a = p["automation"]
+    peer = a["peer_comparison"]
+    proof = s["peer_result"]
+    child_condition(
+        base["peer_available"] is True
+        and "{parent}" not in option["list"]
+        and s["request"]["authorized"] is True
+        and not s["request"].get("url")
+        and s["approval"]["approved"] is True
+        and proof["parent"] == s["approval"]["digest"] == s["digest"] == digest(p)
+        and a["environment"]["snapshot"] == p["project"]["source_sha256"]
+        and set(p["target"]["identities"]) == {"member"}
+        and type(peer["version"]) is int
+        and peer["version"] == 1
+        and peer["basis"] == proof["basis"] == "assumption"
+        and proof["method"] == "self_registration"
+        and proof["state"] == "recorded"
+        and proof["scope"] == "returned_lists"
+        and peer["state"] == "planned"
+        and type(peer["cases"]) is list
+        and peer["cases"].count(cid) == 1
+        and digest(child_origin(s, option)) == digest(base)
+    )
+    owner = a["environment"]["onboarding"]
+    other = proof["onboarding"]
+    for account in (owner, other):
+        member, anonymous = account["comparison"]
+        child_condition(
+            account["actor"] == "member"
+            and account["state"] == "verified"
+            and account.get("method", "form") == "form"
+            and not account.get("first_run")
+            and re.fullmatch("[a-f0-9]{64}", account["synthetic_subject"])
+            and member["actor"] == "member"
+            and anonymous["actor"] == "anonymous"
+            and type(member["signals"]) is list
+            and "account" in member["signals"]
+            and anonymous["signals"] == []
+            and re.fullmatch("[a-f0-9]{64}", member["view_sha256"])
+            and all(step["completed"] is True for step in account["steps"])
+            and digest(child_registration(account)) == digest(peer["registration"])
+        )
+    child_condition(
+        owner["synthetic_subject"] != other["synthetic_subject"]
+        and owner["comparison"][0]["view_sha256"]
+        != other["comparison"][0]["view_sha256"]
+        and isinstance(owner["comparison_path"], str)
+        and owner["comparison_path"].startswith("/")
+        and owner["comparison_path"] == other["comparison_path"]
+        and owner["api_session"] == other["api_session"] in ("temporary", "cookies")
+    )
+    (row,) = [r for r in proof["samples"] if r["case"] == cid]
+    (case,) = [c for c in a["discovery"]["cases"] if c["id"] == cid]
+    (contract,) = [c for c in p["contracts"] if c["id"] == cid]
+    (batch,) = [r for r in peer["rounds"] if cid in r.get("selected", [])]
+    child_condition(
+        batch["state"] == "recorded"
+        and "error" not in batch
+        and type(batch["selected"]) is list
+        and batch["selected"].count(cid) == 1
+    )
+    (decision,) = [x for x in batch["decision"]["comparisons"] if x["case"] == cid]
+    events = [e for e in s["actions"] if e["contract_id"] == cid]
+    actions = p["scenarios"][cid]["actions"]
+    child_condition(type(case["resource"]) is int and case["resource"] > 0)
+    doc = a["discovery"]["collections"]["candidates"][case["resource"] - 1]
+    child_condition(
+        doc["path"] == option["parent"]
+        and doc["created"] == events[1]["observed_value"]["status"] == 201
+        and actions[1]["method"] == doc.get("write", "POST")
+        and case["kind"] == "collection-flow"
+        and case["actors"] == ["member"]
+        and all(doc[k] == option[k] for k in ("version", "source", "declaration"))
+        and row["digest"] == digest({k: v for k, v in row.items() if k != "digest"})
+        and row["binding"] == digest([contract, actions, decision, doc])
+        and row["evidence"] == base["evidence"]
+        and row["identity"] == digest(base["parent"])
+        and row["method"] == "GET"
+        and row["state"] in ("not_in_peer_responses", "also_in_peer_responses")
+        and decision["first"] in ("member", "peer")
+        and decision["expectation"] in ("visible", "separate", "observe")
+        and decision["hypothesis"] != decision["counterexample"]
+        and all(
+            re.search("[一-龥]", decision[k]) for k in ("hypothesis", "counterexample")
+        )
+    )
+    if decision["expectation"] == "observe":
+        child_condition("consistent_with_hypothesis" not in row)
+    else:
+        child_condition(
+            row["consistent_with_hypothesis"]
+            is (
+                (decision["expectation"] == "visible")
+                == (row["state"] == "also_in_peer_responses")
+            )
+        )
+    pair = ["member", "peer"] if decision["first"] == "member" else ["peer", "member"]
+    order = [
+        (phase, actor)
+        for phase, actors in (("before", pair), ("after", pair), ("again", pair[::-1]))
+        for actor in actors
+    ]
+    endpoint = "/" + actions[0]["url"]
+    stamps = []
+    for (phase, actor), event in zip(order, row["events"], strict=True):
+        sample = event["sample"]
+        child_condition(
+            (event["phase"], event["actor"]) == (phase, actor)
+            and event["method"] == "GET"
+            and event["path"] == endpoint
+            and event["transport"] == "fresh"
+            and "error" not in event
+            and type(event["status"]) is int
+            and event["status"] == 200
+            and re.fullmatch("[a-f0-9]{64}", event["body_sha256"])
+        )
+        stamps.append(datetime.fromisoformat(event["time"]))
+        hit = phase != "before" and (
+            actor == "member" or row["state"] == "also_in_peer_responses"
+        )
+        size = sample["length"]
+        scope = sample["coverage"]
+        pg = sample["pagination"]
+        child_condition(
+            all(type(sample[k]) is int for k in ("length", "controls", "hits"))
+            and size >= sample["hits"] == int(hit)
+            and sample["controls"] == 0
+            and sample["identities"] == ([row["identity"]] if hit else [])
+            and set(scope) == {"shape", "totals", "http_totals", "partial"}
+            and type(scope["totals"]) is list
+            and type(scope["http_totals"]) is list
+            and scope["partial"] is False
+            and scope["shape"] in ([], ["data"], ["results"], ["data", "results"])
+            and doc["pointer"] == "/body" + "".join("/" + k for k in scope["shape"])
+            and ("results" not in scope["shape"] or scope["totals"])
+            and all(
+                type(v) is int and v == size
+                for v in scope["totals"] + scope["http_totals"]
+            )
+            and (
+                pg == {}
+                or (
+                    set(pg) == {"x-pagination-result-count", "x-pagination-total-pages"}
+                    and scope["http_totals"]
+                    and pg["x-pagination-result-count"] == str(size)
+                    and pg["x-pagination-total-pages"]
+                    in ({"1"} if size else {"0", "1"})
+                )
+            )
+        )
+    child_condition(
+        stamps == sorted(stamps)
+        and stamps[0] >= datetime.fromisoformat(s["approval"]["confirmed_at"])
+        and stamps[1]
+        <= datetime.fromisoformat(events[0]["timestamp"])
+        <= datetime.fromisoformat(events[1]["timestamp"])
+        <= datetime.fromisoformat(events[-1]["timestamp"])
+        <= stamps[2]
+    )
+    return row["state"]
+
+
+def child_context(s, option, base):
+    """Optional hints only. Missing proof must not suppress a valid owner operation."""
+    if not s or not base.get("peer_available"):
+        return {}
+    try:
+        prior = child_peer_context(s, option, base)
+    except (
+        ValueError,
+        KeyError,
+        IndexError,
+        TypeError,
+        AttributeError,
+        StopIteration,
+        OverflowError,
+    ):
+        return {}
+    context = {
+        "peer_context": {
+            "identity": "两个独立注册的临时账号，已核对不同身份与页面",
+            "parent_in_peer_lists": "两次均未出现"
+            if prior == "not_in_peer_responses"
+            else "两次均出现",
+            "scope": "第二账号只能复读自己的子对象列表",
+        }
+    }
+    if prior != "not_in_peer_responses":
+        return context
+    try:
+        policy = s["plan"]["collaboration"]
+        child_condition(
+            type(policy["version"]) is int
+            and policy["version"] == 1
+            and policy["scope"] == "new_record_new_reader"
+        )
+        (link,) = [x for x in policy["options"] if x["case"] == option["case"]]
+        child_condition(
+            all(
+                link[k] == option[k]
+                for k in ("parent", "source", "version", "declaration")
+            )
+        )
+        # Reuse the collaborator's vocabulary. Only a read-only relationship
+        # on this exact parent can be mentioned, never a permission payload.
+        links, permissions, persons = child_share_vocabulary()
+        prefix = option["parent"].rpartition("/")[0]
+        access = link["read"]
+        level = access["value"]
+        description = re.fullmatch(
+            r"(?i)add(?:s)? (?:an? |the )?(?:user|member|collaborator) to (?:an? |the )?"
+            r"([a-z][a-z0-9_-]*)[.!]?",
+            link["summary"],
+        )
+        child_condition(
+            description
+            and description[1].lower().replace("-", "_") + "_id" == option["foreign"]
+            and link["detail"] == option["parent"] + "/{parent}"
+            and link["members"] in {link["detail"] + "/" + k for k in links}
+            and re.fullmatch(
+                re.escape(option["parent"].removeprefix(prefix))
+                + r"/\{[a-zA-Z][a-zA-Z0-9_]*\}/"
+                + re.escape(link["members"].rsplit("/", 1)[-1]),
+                link["document"],
+            )
+            and link["self"] in {prefix + k for k in persons}
+            and link["method"] in ("PUT", "POST")
+            and link["permission"] in ("permission", "access", "role", "access_level")
+            and re.fullmatch("[a-f0-9]{64}", access["enumeration"])
+            and re.sub("[-_]", "", access["label"].lower()) in permissions
+            and (
+                type(level) is int
+                and level >= 0
+                or type(level) is str
+                and level == access["label"]
+            )
+        )
+        parent = child_share_origin(s, link)
+        child_condition(
+            parent and all(parent[k] == base[k] for k in ("case", "parent", "receipt"))
+        )
+        # No identifiers, account data, permission values or mutation parameters.
+        context["shared_followup"] = {
+            "candidate": link["summary"],
+            "scope": "同一父记录的只读共享候选，另行决定，本轮不执行共享",
+            "condition": "本轮选择第二账号对照且两次均未见子记录，后续共享若成功才可选择复查其本人列表",
+        }
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError, StopIteration):
+        pass
+    return context
+
+
+def child_choice_matches(call, receipt, input_digest, answer):
+    """The selected operation must match a completed single-turn planner receipt."""
+    leaf = call.get("underlying_call") or {}
+    return (
+        call.get("task") == leaf.get("task") == "extend_collection"
+        and call.get("runtime", {}).get("framework") == "openjiuwen"
+        and call.get("status") == leaf.get("status") == "completed"
+        and call.get("outcome", "completed")
+        == leaf.get("outcome", "completed")
+        == "completed"
+        and leaf.get("turn_status", "completed") == "completed"
+        and leaf.get("request_sent") is True
+        and call.get("input_digest") == leaf.get("input_digest") == input_digest
+        and bool(leaf.get("call_record"))
+        and digest(leaf) == digest(receipt.get("metadata"))
+        and digest(receipt.get("unvalidated_model_candidate")) == digest(answer)
+        and ("answer_digest" not in leaf or leaf["answer_digest"] == digest(answer))
+    )
+
+
+def child_context_binding(s, available, prompt):
+    """Keep provenance out of the model input, including when it declines an offer."""
+    proof = s.get("peer_result") or {}
+    peer = (
+        proof.get("onboarding")
+        if any("peer_context" in v for v in prompt["choices"])
+        else None
+    )
+    return digest(
+        [
+            s["digest"],
+            peer,
+            [[opt["case"], opt["create"], origin] for opt, origin in available],
+            digest(prompt),
+        ]
+    )
+
+
+def child_prompt(available, ledger, *, state=None, version=CHILD_CHOICE_PROTOCOL):
+    child_condition(type(version) is int and version in (1, CHILD_CHOICE_PROTOCOL))
+    prompt = {
         "instruction": CHILD_GUIDE,
         "choices": [
             {
@@ -417,12 +737,35 @@ def child_prompt(available, ledger):
             if "selected" in t
         ],
     }
+    if version == 1:
+        return prompt  # Historical input used n and had no optional context.
+    child_condition(bool(available))
+    choices = [
+        {
+            "option": item["n"],
+            **{k: v for k, v in item.items() if k != "n"},
+            **child_context(state, opt, origin),
+        }
+        for item, (opt, origin) in zip(prompt["choices"], available, strict=True)
+    ]
+    bounds = (
+        "唯一可选编号为 1" if len(choices) == 1 else f"可选编号从 1 到 {len(choices)}"
+    )
+    rule = (
+        f"choice 只填本轮 choices 中的 option 整数，{bounds}。0 表示停止，此时 peer 必须为 false。"
+        "每轮重新编号，不要使用 goal 中的数字、资源编号或上一轮编号。"
+        "peer 为 false 时只核对创建者。只有本项 peer_available 为 true 时才可选择 peer 为 true。"
+        "根据实际观察决定是否继续，候选不代表必须执行。"
+    )
+    return {**prompt, "instruction": rule + CHILD_GUIDE, "choices": choices}
 
 
 def child_request(opt, origin, turn, phase):
     key, actor, op = phase
     if actor == "peer":
-        child_condition(origin["peer_available"] and op == "list" and "{parent}" not in opt[op])
+        child_condition(
+            origin["peer_available"] and op == "list" and "{parent}" not in opt[op]
+        )
     path = opt[op].replace("{parent}", str(origin["parent"]))
     if op == "detail":
         inserted = next(x for x in turn["events"] if x["phase"] == "insert")

@@ -13602,6 +13602,27 @@ def verify_surface(s,p):
           "跨端观察次数或模型次数不符")
 
 
+def child_registration(setup):
+    # Mirror peer.registration's bootstrap.DANGEROUS guard for optional hints.
+    unsafe = re.compile(
+        r"(?i)(?:payments?|checkout|billing|delete|reset|recovery|invite|newsletter|subscribe|oauth|openid|saml|forgot|forgotten|join.team|connect.account|send.code|charge|delete|transfer|支付|找回|重置|发送|邀请|订阅|删除)"
+    )
+    permit = peer_permit(setup)
+    child_condition(
+        not any(unsafe.search(f["definition"]) for f in permit["forms"])
+        and not any(unsafe.search(k) for k in permit["posts"])
+    )
+    return permit
+
+
+def child_share_origin(state, option):
+    return share_origin(state, option)
+
+
+def child_share_vocabulary():
+    return SHARE_LINKS, SHARE_PERMISSION, SHARE_PERSON
+
+
 # BEGIN CHILD GRAMMAR
 CHILD_DENY = re.compile(
     r"(?i)auth|credential|secret|password|token|permission|member|identity|invite|signup|"
@@ -13971,8 +13992,309 @@ def child_origin(s, option):
     }
 
 
-def child_prompt(available, ledger):
-    return {
+# Version only the planner input. The original write contract is unchanged.
+CHILD_CHOICE_PROTOCOL = 2
+
+
+def child_peer_context(s, option, base):
+    """Reconstruct a prior two-account observation, never a permission verdict."""
+    from datetime import datetime
+
+    p = s["plan"]
+    cid = option["case"]
+    a = p["automation"]
+    peer = a["peer_comparison"]
+    proof = s["peer_result"]
+    child_condition(
+        base["peer_available"] is True
+        and "{parent}" not in option["list"]
+        and s["request"]["authorized"] is True
+        and not s["request"].get("url")
+        and s["approval"]["approved"] is True
+        and proof["parent"] == s["approval"]["digest"] == s["digest"] == digest(p)
+        and a["environment"]["snapshot"] == p["project"]["source_sha256"]
+        and set(p["target"]["identities"]) == {"member"}
+        and type(peer["version"]) is int
+        and peer["version"] == 1
+        and peer["basis"] == proof["basis"] == "assumption"
+        and proof["method"] == "self_registration"
+        and proof["state"] == "recorded"
+        and proof["scope"] == "returned_lists"
+        and peer["state"] == "planned"
+        and type(peer["cases"]) is list
+        and peer["cases"].count(cid) == 1
+        and digest(child_origin(s, option)) == digest(base)
+    )
+    owner = a["environment"]["onboarding"]
+    other = proof["onboarding"]
+    for account in (owner, other):
+        member, anonymous = account["comparison"]
+        child_condition(
+            account["actor"] == "member"
+            and account["state"] == "verified"
+            and account.get("method", "form") == "form"
+            and not account.get("first_run")
+            and re.fullmatch("[a-f0-9]{64}", account["synthetic_subject"])
+            and member["actor"] == "member"
+            and anonymous["actor"] == "anonymous"
+            and type(member["signals"]) is list
+            and "account" in member["signals"]
+            and anonymous["signals"] == []
+            and re.fullmatch("[a-f0-9]{64}", member["view_sha256"])
+            and all(step["completed"] is True for step in account["steps"])
+            and digest(child_registration(account)) == digest(peer["registration"])
+        )
+    child_condition(
+        owner["synthetic_subject"] != other["synthetic_subject"]
+        and owner["comparison"][0]["view_sha256"]
+        != other["comparison"][0]["view_sha256"]
+        and isinstance(owner["comparison_path"], str)
+        and owner["comparison_path"].startswith("/")
+        and owner["comparison_path"] == other["comparison_path"]
+        and owner["api_session"] == other["api_session"] in ("temporary", "cookies")
+    )
+    (row,) = [r for r in proof["samples"] if r["case"] == cid]
+    (case,) = [c for c in a["discovery"]["cases"] if c["id"] == cid]
+    (contract,) = [c for c in p["contracts"] if c["id"] == cid]
+    (batch,) = [r for r in peer["rounds"] if cid in r.get("selected", [])]
+    child_condition(
+        batch["state"] == "recorded"
+        and "error" not in batch
+        and type(batch["selected"]) is list
+        and batch["selected"].count(cid) == 1
+    )
+    (decision,) = [x for x in batch["decision"]["comparisons"] if x["case"] == cid]
+    events = [e for e in s["actions"] if e["contract_id"] == cid]
+    actions = p["scenarios"][cid]["actions"]
+    child_condition(type(case["resource"]) is int and case["resource"] > 0)
+    doc = a["discovery"]["collections"]["candidates"][case["resource"] - 1]
+    child_condition(
+        doc["path"] == option["parent"]
+        and doc["created"] == events[1]["observed_value"]["status"] == 201
+        and actions[1]["method"] == doc.get("write", "POST")
+        and case["kind"] == "collection-flow"
+        and case["actors"] == ["member"]
+        and all(doc[k] == option[k] for k in ("version", "source", "declaration"))
+        and row["digest"] == digest({k: v for k, v in row.items() if k != "digest"})
+        and row["binding"] == digest([contract, actions, decision, doc])
+        and row["evidence"] == base["evidence"]
+        and row["identity"] == digest(base["parent"])
+        and row["method"] == "GET"
+        and row["state"] in ("not_in_peer_responses", "also_in_peer_responses")
+        and decision["first"] in ("member", "peer")
+        and decision["expectation"] in ("visible", "separate", "observe")
+        and decision["hypothesis"] != decision["counterexample"]
+        and all(
+            re.search("[一-龥]", decision[k]) for k in ("hypothesis", "counterexample")
+        )
+    )
+    if decision["expectation"] == "observe":
+        child_condition("consistent_with_hypothesis" not in row)
+    else:
+        child_condition(
+            row["consistent_with_hypothesis"]
+            is (
+                (decision["expectation"] == "visible")
+                == (row["state"] == "also_in_peer_responses")
+            )
+        )
+    pair = ["member", "peer"] if decision["first"] == "member" else ["peer", "member"]
+    order = [
+        (phase, actor)
+        for phase, actors in (("before", pair), ("after", pair), ("again", pair[::-1]))
+        for actor in actors
+    ]
+    endpoint = "/" + actions[0]["url"]
+    stamps = []
+    for (phase, actor), event in zip(order, row["events"], strict=True):
+        sample = event["sample"]
+        child_condition(
+            (event["phase"], event["actor"]) == (phase, actor)
+            and event["method"] == "GET"
+            and event["path"] == endpoint
+            and event["transport"] == "fresh"
+            and "error" not in event
+            and type(event["status"]) is int
+            and event["status"] == 200
+            and re.fullmatch("[a-f0-9]{64}", event["body_sha256"])
+        )
+        stamps.append(datetime.fromisoformat(event["time"]))
+        hit = phase != "before" and (
+            actor == "member" or row["state"] == "also_in_peer_responses"
+        )
+        size = sample["length"]
+        scope = sample["coverage"]
+        pg = sample["pagination"]
+        child_condition(
+            all(type(sample[k]) is int for k in ("length", "controls", "hits"))
+            and size >= sample["hits"] == int(hit)
+            and sample["controls"] == 0
+            and sample["identities"] == ([row["identity"]] if hit else [])
+            and set(scope) == {"shape", "totals", "http_totals", "partial"}
+            and type(scope["totals"]) is list
+            and type(scope["http_totals"]) is list
+            and scope["partial"] is False
+            and scope["shape"] in ([], ["data"], ["results"], ["data", "results"])
+            and doc["pointer"] == "/body" + "".join("/" + k for k in scope["shape"])
+            and ("results" not in scope["shape"] or scope["totals"])
+            and all(
+                type(v) is int and v == size
+                for v in scope["totals"] + scope["http_totals"]
+            )
+            and (
+                pg == {}
+                or (
+                    set(pg) == {"x-pagination-result-count", "x-pagination-total-pages"}
+                    and scope["http_totals"]
+                    and pg["x-pagination-result-count"] == str(size)
+                    and pg["x-pagination-total-pages"]
+                    in ({"1"} if size else {"0", "1"})
+                )
+            )
+        )
+    child_condition(
+        stamps == sorted(stamps)
+        and stamps[0] >= datetime.fromisoformat(s["approval"]["confirmed_at"])
+        and stamps[1]
+        <= datetime.fromisoformat(events[0]["timestamp"])
+        <= datetime.fromisoformat(events[1]["timestamp"])
+        <= datetime.fromisoformat(events[-1]["timestamp"])
+        <= stamps[2]
+    )
+    return row["state"]
+
+
+def child_context(s, option, base):
+    """Optional hints only. Missing proof must not suppress a valid owner operation."""
+    if not s or not base.get("peer_available"):
+        return {}
+    try:
+        prior = child_peer_context(s, option, base)
+    except (
+        ValueError,
+        KeyError,
+        IndexError,
+        TypeError,
+        AttributeError,
+        StopIteration,
+        OverflowError,
+    ):
+        return {}
+    context = {
+        "peer_context": {
+            "identity": "两个独立注册的临时账号，已核对不同身份与页面",
+            "parent_in_peer_lists": "两次均未出现"
+            if prior == "not_in_peer_responses"
+            else "两次均出现",
+            "scope": "第二账号只能复读自己的子对象列表",
+        }
+    }
+    if prior != "not_in_peer_responses":
+        return context
+    try:
+        policy = s["plan"]["collaboration"]
+        child_condition(
+            type(policy["version"]) is int
+            and policy["version"] == 1
+            and policy["scope"] == "new_record_new_reader"
+        )
+        (link,) = [x for x in policy["options"] if x["case"] == option["case"]]
+        child_condition(
+            all(
+                link[k] == option[k]
+                for k in ("parent", "source", "version", "declaration")
+            )
+        )
+        # Reuse the collaborator's vocabulary. Only a read-only relationship
+        # on this exact parent can be mentioned, never a permission payload.
+        links, permissions, persons = child_share_vocabulary()
+        prefix = option["parent"].rpartition("/")[0]
+        access = link["read"]
+        level = access["value"]
+        description = re.fullmatch(
+            r"(?i)add(?:s)? (?:an? |the )?(?:user|member|collaborator) to (?:an? |the )?"
+            r"([a-z][a-z0-9_-]*)[.!]?",
+            link["summary"],
+        )
+        child_condition(
+            description
+            and description[1].lower().replace("-", "_") + "_id" == option["foreign"]
+            and link["detail"] == option["parent"] + "/{parent}"
+            and link["members"] in {link["detail"] + "/" + k for k in links}
+            and re.fullmatch(
+                re.escape(option["parent"].removeprefix(prefix))
+                + r"/\{[a-zA-Z][a-zA-Z0-9_]*\}/"
+                + re.escape(link["members"].rsplit("/", 1)[-1]),
+                link["document"],
+            )
+            and link["self"] in {prefix + k for k in persons}
+            and link["method"] in ("PUT", "POST")
+            and link["permission"] in ("permission", "access", "role", "access_level")
+            and re.fullmatch("[a-f0-9]{64}", access["enumeration"])
+            and re.sub("[-_]", "", access["label"].lower()) in permissions
+            and (
+                type(level) is int
+                and level >= 0
+                or type(level) is str
+                and level == access["label"]
+            )
+        )
+        parent = child_share_origin(s, link)
+        child_condition(
+            parent and all(parent[k] == base[k] for k in ("case", "parent", "receipt"))
+        )
+        # No identifiers, account data, permission values or mutation parameters.
+        context["shared_followup"] = {
+            "candidate": link["summary"],
+            "scope": "同一父记录的只读共享候选，另行决定，本轮不执行共享",
+            "condition": "本轮选择第二账号对照且两次均未见子记录，后续共享若成功才可选择复查其本人列表",
+        }
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError, StopIteration):
+        pass
+    return context
+
+
+def child_choice_matches(call, receipt, input_digest, answer):
+    """The selected operation must match a completed single-turn planner receipt."""
+    leaf = call.get("underlying_call") or {}
+    return (
+        call.get("task") == leaf.get("task") == "extend_collection"
+        and call.get("runtime", {}).get("framework") == "openjiuwen"
+        and call.get("status") == leaf.get("status") == "completed"
+        and call.get("outcome", "completed")
+        == leaf.get("outcome", "completed")
+        == "completed"
+        and leaf.get("turn_status", "completed") == "completed"
+        and leaf.get("request_sent") is True
+        and call.get("input_digest") == leaf.get("input_digest") == input_digest
+        and bool(leaf.get("call_record"))
+        and digest(leaf) == digest(receipt.get("metadata"))
+        and digest(receipt.get("unvalidated_model_candidate")) == digest(answer)
+        and ("answer_digest" not in leaf or leaf["answer_digest"] == digest(answer))
+    )
+
+
+def child_context_binding(s, available, prompt):
+    """Keep provenance out of the model input, including when it declines an offer."""
+    proof = s.get("peer_result") or {}
+    peer = (
+        proof.get("onboarding")
+        if any("peer_context" in v for v in prompt["choices"])
+        else None
+    )
+    return digest(
+        [
+            s["digest"],
+            peer,
+            [[opt["case"], opt["create"], origin] for opt, origin in available],
+            digest(prompt),
+        ]
+    )
+
+
+def child_prompt(available, ledger, *, state=None, version=CHILD_CHOICE_PROTOCOL):
+    child_condition(type(version) is int and version in (1, CHILD_CHOICE_PROTOCOL))
+    prompt = {
         "instruction": CHILD_GUIDE,
         "choices": [
             {
@@ -14008,12 +14330,35 @@ def child_prompt(available, ledger):
             if "selected" in t
         ],
     }
+    if version == 1:
+        return prompt  # Historical input used n and had no optional context.
+    child_condition(bool(available))
+    choices = [
+        {
+            "option": item["n"],
+            **{k: v for k, v in item.items() if k != "n"},
+            **child_context(state, opt, origin),
+        }
+        for item, (opt, origin) in zip(prompt["choices"], available, strict=True)
+    ]
+    bounds = (
+        "唯一可选编号为 1" if len(choices) == 1 else f"可选编号从 1 到 {len(choices)}"
+    )
+    rule = (
+        f"choice 只填本轮 choices 中的 option 整数，{bounds}。0 表示停止，此时 peer 必须为 false。"
+        "每轮重新编号，不要使用 goal 中的数字、资源编号或上一轮编号。"
+        "peer 为 false 时只核对创建者。只有本项 peer_available 为 true 时才可选择 peer 为 true。"
+        "根据实际观察决定是否继续，候选不代表必须执行。"
+    )
+    return {**prompt, "instruction": rule + CHILD_GUIDE, "choices": choices}
 
 
 def child_request(opt, origin, turn, phase):
     key, actor, op = phase
     if actor == "peer":
-        child_condition(origin["peer_available"] and op == "list" and "{parent}" not in opt[op])
+        child_condition(
+            origin["peer_available"] and op == "list" and "{parent}" not in opt[op]
+        )
     path = opt[op].replace("{parent}", str(origin["parent"]))
     if op == "detail":
         inserted = next(x for x in turn["events"] if x["phase"] == "insert")
@@ -15476,75 +15821,216 @@ def verify_share(s,p):
     check(len(calls)==index and (not pending or stopped or "error" in j),"协作候选或模型调用未对齐")
 
 
-def verify_children(s,p):
-    journal=s.get("child_report")
-    policy=p.get("children")
+def verify_children(s, p):
+    journal = s.get("child_report")
+    policy = p.get("children")
     if not policy:
-        check(journal is None,"没有冻结方案却执行了子操作")
+        check(journal is None, "没有冻结方案却执行了子操作")
         return
-    check(policy["version"]==1 and policy["scope"]=="isolated_new_children" and policy["options"]
-          and p.get("surface") and s["request"]["authorized"] is True and not s["request"].get("url"),
-          "子对象验证缺少自动隔离授权")
+    check(
+        type(policy["version"]) is int
+        and policy["version"] == 1
+        and policy["scope"] == "isolated_new_children"
+        and policy["options"]
+        and p.get("surface")
+        and s["request"]["authorized"] is True
+        and not s["request"].get("url"),
+        "子对象验证缺少自动隔离授权",
+    )
     if not journal:
-        check(any(x.get("source")=="children" for x in s.get("gaps",[])), "缺少子对象执行回执")
+        check(
+            any(x.get("source") == "children" for x in s.get("gaps", [])),
+            "缺少子对象执行回执",
+        )
         return
-    check(journal["parent"]==digest(p)==s["digest"] and journal["basis"]=="observation"
-          and digest({k:v for k,v in journal.items() if k!="digest"})==journal["digest"],"子流程记录已改变")
-    calls=journal["usage"]["calls"]
-    receipts=journal["receipts"]
-    check([c["underlying_call"] for c in calls if (c.get("underlying_call") or {}).get("call_record")]==
-          [r["metadata"] for r in receipts] and len(calls)==len(journal["turns"]),"子操作模型调用数量或凭证不一致")
-    seen=set()
-    pending=[]
-    unbound=[]
+    check(
+        journal["parent"] == digest(p) == s["digest"]
+        and journal["basis"] == "observation"
+        and digest({k: v for k, v in journal.items() if k != "digest"})
+        == journal["digest"],
+        "子流程记录已改变",
+    )
+    # Unmarked artifacts use the exact historical n-based input. A bad
+    # digest is never a reason to try the other protocol.
+    version = journal.get("choice_protocol", 1)
+    check(
+        type(version) is int and version in (1, CHILD_CHOICE_PROTOCOL),
+        "不支持的关联选项协议",
+    )
+    if version == CHILD_CHOICE_PROTOCOL:
+        check(
+            s["approval"]["approved"] is True
+            and s["approval"]["digest"] == s["digest"]
+            and set(journal)
+            <= {
+                "choice_protocol",
+                "parent",
+                "turns",
+                "receipts",
+                "basis",
+                "unbound",
+                "error",
+                "usage",
+                "digest",
+            },
+            "关联选项没有绑定已批准的方案或包含额外操作",
+        )
+    calls = journal["usage"]["calls"]
+    receipts = journal["receipts"]
+    linked = [
+        c["underlying_call"]
+        for c in calls
+        if (c.get("underlying_call") or {}).get("call_record")
+    ]
+    check(
+        digest(linked) == digest([r["metadata"] for r in receipts])
+        and len(calls) == len(journal["turns"])
+        and (version == 1 or len({x["call_record"] for x in linked}) == len(linked)),
+        "子操作模型调用数量或凭证不一致",
+    )
+    seen = set()
+    pending = []
+    unbound = []
     for opt in policy["options"]:
-        case=next(x for x in p["automation"]["discovery"]["cases"] if x["id"]==opt["case"])
-        doc=p["automation"]["discovery"]["collections"]["candidates"][case["resource"]-1]
-        base=opt["parent"]
-        trail=re.fullmatch(re.escape(base)+r"/\{parent\}/([a-zA-Z][a-zA-Z0-9_-]*)",opt["create"])
-        check(trail and (opt["case"],opt["create"]) not in seen and opt["method"] in ("PUT","POST")
-              and opt["source"]==doc["source"] and opt["version"]==doc["version"]
-              and opt["declaration"]==doc["declaration"] and sample_hash(opt["declaration"])
-              and doc["path"]==base and not CHILD_DENY.search(trail[1])
-              and opt["field"] in ("title","name","subject","label")
-              and re.fullmatch(r"[a-z][\w]*_id",opt["foreign"])
-              and opt["list"] in (opt["create"],base.rpartition("/")[0]+"/"+trail[1])
-              and opt["detail"]==opt["list"]+"/{child}","非声明的创建、列表或详情")
-        seen.add((opt["case"],opt["create"]))
-        origin=child_origin(s,opt)
-        if not origin:unbound.append(dict(case=opt["case"],path=opt["create"]))
-        else:pending.append((opt,origin))
-    check(unbound==journal["unbound"],"未建立对象的用例被遗漏")
-    live={"turns":[]}
-    used=set(re.findall("qa-[a-f0-9]{16}",json.dumps(p)))
-    stopped=False
-    for n,r in enumerate(journal["turns"],1):
-        check(not stopped and pending,"没有剩余选项却重复执行")
-        request=child_prompt(pending,live)
-        call=calls[n-1]
-        leaf=call.get("underlying_call") or {}
-        check(r["call"]==n and call["task"]=="extend_collection"
-              and r["input_digest"]==digest(request)==call["input_digest"]
-              and (not leaf or digest(request)==leaf["input_digest"]),
-              "模型未绑定到先前的关联结果")
-        if "decision" not in r:
-            check("error" in r and not {"events","selected","marker","origin"}&r.keys(),"失败的选择仍派发了操作")
-            stopped=True
+        case = next(
+            x for x in p["automation"]["discovery"]["cases"] if x["id"] == opt["case"]
+        )
+        doc = p["automation"]["discovery"]["collections"]["candidates"][
+            case["resource"] - 1
+        ]
+        base = opt["parent"]
+        trail = re.fullmatch(
+            re.escape(base) + r"/\{parent\}/([a-zA-Z][a-zA-Z0-9_-]*)", opt["create"]
+        )
+        check(
+            trail
+            and (opt["case"], opt["create"]) not in seen
+            and opt["method"] in ("PUT", "POST")
+            and opt["source"] == doc["source"]
+            and opt["version"] == doc["version"]
+            and opt["declaration"] == doc["declaration"]
+            and sample_hash(opt["declaration"])
+            and doc["path"] == base
+            and not CHILD_DENY.search(trail[1])
+            and opt["field"] in ("title", "name", "subject", "label")
+            and re.fullmatch(r"[a-z][\w]*_id", opt["foreign"])
+            and opt["list"] in (opt["create"], base.rpartition("/")[0] + "/" + trail[1])
+            and opt["detail"] == opt["list"] + "/{child}",
+            "非声明的创建、列表或详情",
+        )
+        seen.add((opt["case"], opt["create"]))
+        origin = child_origin(s, opt)
+        if not origin:
+            unbound.append(dict(case=opt["case"], path=opt["create"]))
         else:
-            move=r["decision"]
-            model_choice(calls,receipts,"extend_collection",n,move)
-            k=move["choice"]
-            check(type(k) is int and 0<=k<=len(pending) and type(move["peer"]) is bool
-                  and all(re.search("[一-龥]",move[name]) for name in ("purpose","expected","counterexample"))
-                  and move["expected"]!=move["counterexample"],"模型选择没有业务观察与反例")
-            if not k:
-                check(not move["peer"] and not {"events","selected","marker","origin","error"}&r.keys(),"停止后仍派发了操作")
-                stopped=True
+            pending.append((opt, origin))
+    check(unbound == journal["unbound"], "未建立对象的用例被遗漏")
+    live = {"turns": []}
+    used = set(re.findall("qa-[a-f0-9]{16}", json.dumps(p)))
+    stopped = False
+    for n, r in enumerate(journal["turns"], 1):
+        check(not stopped and pending, "没有剩余选项却重复执行")
+        request = child_prompt(pending, live, state=s, version=version)
+        if version == CHILD_CHOICE_PROTOCOL:
+            required = {"call", "state", "input_digest", "context_digest"}
+            if "decision" in r:
+                required.add("decision")
+                if r["decision"].get("choice"):
+                    required.update(
+                        {"events", "selected", "marker", "control", "origin"}
+                    )
+            if "error" in r:
+                required.add("error")
+            check(
+                set(r) == required
+                and r["context_digest"] == child_context_binding(s, pending, request),
+                "关联选项或第二身份的依据与本轮不符",
+            )
+        else:
+            check("context_digest" not in r, "旧版关联决策不能携带新版上下文")
+        call = calls[n - 1]
+        leaf = call.get("underlying_call") or {}
+        check(
+            type(r["call"]) is int
+            and r["call"] == n
+            and call["task"] == "extend_collection"
+            and r["input_digest"] == digest(request) == call["input_digest"]
+            and (not leaf or digest(request) == leaf["input_digest"]),
+            "模型未绑定到先前的关联结果",
+        )
+        if "decision" not in r:
+            check(
+                "error" in r
+                and not {"events", "selected", "marker", "control", "origin"}
+                & r.keys(),
+                "失败的选择仍派发了操作",
+            )
+            stopped = True
+        else:
+            move = r["decision"]
+            model_choice(calls, receipts, "extend_collection", n, move)
+            if version == CHILD_CHOICE_PROTOCOL:
+                check(
+                    any(
+                        child_choice_matches(call, receipt, r["input_digest"], move)
+                        for receipt in receipts
+                    ),
+                    "子操作选择与本轮原始回执不符",
+                )
             else:
-                option,base=pending.pop(k-1)
-                check(not move["peer"] or base["peer_available"],"同级账号缺少冻结对照")
-                review_child_events(s,option,base,r,used)
-        check(r["state"]==child_state(r),"子操作的结论与列表、详情和身份对照不一致")
+                check(
+                    any(
+                        digest(receipt["metadata"]) == digest(leaf)
+                        and digest(receipt.get("unvalidated_model_candidate"))
+                        == digest(move)
+                        for receipt in receipts
+                    ),
+                    "子操作选择与模型原始类型不符",
+                )
+            k = move["choice"]
+            check(
+                type(k) is int
+                and 0 <= k <= len(pending)
+                and type(move["peer"]) is bool
+                and set(move)
+                == {"choice", "peer", "purpose", "expected", "counterexample"}
+                and all(
+                    type(move[name]) is str
+                    and 2 <= len(move[name]) <= 240
+                    and re.search("[一-龥]", move[name])
+                    for name in ("purpose", "expected", "counterexample")
+                )
+                and move["expected"] != move["counterexample"],
+                "模型选择没有业务观察与反例",
+            )
+            if not k:
+                check(
+                    not move["peer"]
+                    and not {
+                        "events",
+                        "selected",
+                        "marker",
+                        "control",
+                        "origin",
+                        "error",
+                    }
+                    & r.keys(),
+                    "停止后仍派发了操作",
+                )
+                stopped = True
+            else:
+                option, base = pending.pop(k - 1)
+                check(
+                    not move["peer"] or base["peer_available"] is True,
+                    "同级账号缺少冻结对照",
+                )
+                check(
+                    digest(r["origin"]) == digest(base)
+                    and digest(r["selected"]) == digest(option),
+                    "对象或来源与本轮选择不符",
+                )
+                review_child_events(s, option, base, r, used)
+        check(r["state"] == child_state(r), "子操作的结论与列表、详情和身份对照不一致")
         live["turns"].append(r)
     check(not pending or stopped or "error" in journal, "未说明剩余候选")
 
