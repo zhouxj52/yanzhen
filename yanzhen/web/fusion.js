@@ -1044,7 +1044,7 @@ function recoveryPanel(s) {
              esc([opt.runtime==="next-dev"?"Next.js 开发站点":"TypeScript 服务", "端口 "+opt.port,
                t.state==="ready"?"服务与网关已核实":"未确认启动"].join(" · "))+
              '</p><p class="muted">仅用于隔离试运行，未核对生产部署。</p>':"")+
-          (opt?.kind==="fixture_member"?'<p>来自 '+esc(opt.source+' · 第 '+opt.line+' 行')+'。仅准备测试身份，不计入真实邮箱验证。</p>'+(t.landings?.length?details("同一入口的身份对照",t.landings.map(v=>({身份:v.actor,入口:v.path,响应:v.status,要求邮箱验证:v.gate?"是":"否"}))):""):"")+details("失败现场、候选配置与回执",t)+'</details>';
+          (opt?.kind==="fixture_member"?'<p>来自 '+esc(opt.source+' · 第 '+opt.line+' 行')+'。仅准备测试身份，不计入真实邮箱验证。</p>'+(t.landings?.length?details("同一入口的身份对照",t.landings.map(v=>({身份:v.actor,入口:v.start||"/",实际到达:v.path,响应:v.status,要求邮箱验证:v.gate?"是":"否"}))):""):"")+details("失败现场、候选配置与回执",t)+'</details>';
       }).join("")+'</div>');
   }
   if (cmd) {

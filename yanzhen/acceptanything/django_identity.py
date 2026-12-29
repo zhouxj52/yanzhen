@@ -18,6 +18,7 @@ import httpx
 
 from ..verifyagent.schema import digest, now
 from . import django_samples
+from .entrances import sample_routes
 from .formats import require
 
 FIELDS = re.compile(
@@ -168,8 +169,79 @@ def options(sb):
     return candidates(sb.root, django_root(sb.root))
 
 
-def landing(sb, actor, jar):
-    """Inspect the same root twice, never transmit headers or redirect queries."""
+# BEGIN IDENTITY ENTRANCES
+def identity_entries(env):
+    """Probe the public root, then a witnessed sample's entry and first-level read views."""
+    state = env.get("state") or {}
+    routes = state.get("paths") or []
+    paths = {"/": {"kind": "root"}}
+    if not isinstance(routes, list) or not all(isinstance(r, str) for r in routes):
+        return paths
+    direct = set(state.get("sample_entries") or [])
+    for row in sample_routes(env, {"routes": routes}):
+        p = row["path"]
+        if not any(
+            p == s
+            or p.startswith(s.rstrip("/") + "/")
+            and re.fullmatch(r"[a-z][a-z0-9_-]*/?", p[len(s.rstrip("/")) + 1 :])
+            for s in direct
+            if isinstance(s, str)
+        ):
+            continue
+        if re.search(
+            r"(?i)admin|auth|token|mail|redirect|logout|login|verification|secret|reset|invite|"
+            r"permission|settings?|user|member|account|key|config|export|import|download|"
+            r"(?:^|/)(?:verify|remove|delete|submit|install|join|register|setup|start|stop|close)(?:/|$)",
+            p,
+        ):
+            continue
+        paths[p] = {"kind": "sample", "binding": row}
+    for i, r in enumerate(routes):
+        if not re.fullmatch(
+            r"/?(?:dashboard|overview|home|catalog|calendar|workspace|library|feed|index|board)/?",
+            r,
+        ):
+            continue
+        p = "/" + r.lstrip("/")
+        if sum(x.strip("/") == p.strip("/") for x in routes) == 1:
+            paths.setdefault(p, {"kind": "declared", "route": i})
+    return dict(
+        sorted(
+            paths.items(),
+            key=lambda pair: (pair[0].strip("/").count("/"), len(pair[0]), pair[0]),
+        )
+    )
+
+
+def fixture_differential(views, actor, start):
+    if len(views) != 4 or [r["actor"] for r in views] != [
+        actor,
+        "fixture_member",
+        "fixture_member",
+        actor,
+    ]:
+        return False
+    if any(
+        r.get("start", "/") != start
+        or r["status"] != 200
+        or r["login"]
+        or r["gate"] != (r["actor"] == actor)
+        or r["prompt"] != r["gate"]
+        for r in views
+    ):
+        return False
+    return (
+        views[1]["path"] == views[2]["path"]
+        and views[0]["path"] == views[3]["path"]
+        and (start == "/" or views[1]["path"] == start)
+    )
+
+
+# END IDENTITY ENTRANCES
+
+
+def landing(sb, actor, jar, start="/"):
+    """Use a bound entry and the same cookie holder, without retaining its values."""
     from .sandbox import MANAGED_ORIGINS
 
     require(
@@ -177,7 +249,8 @@ def landing(sb, actor, jar):
         and re.fullmatch(r"http://127\.0\.0\.1:\d+", sb.origin),
         "不在临时实例",
     )
-    current = sb.origin + "/"
+    require(start in identity_entries(sb.info), "入口不在本次只读目录")
+    current = sb.origin + start
     seen = set()
     with httpx.Client(
         trust_env=False,
@@ -197,6 +270,7 @@ def landing(sb, actor, jar):
                 )
                 return {
                     "actor": actor,
+                    "start": start,
                     "status": res.status_code,
                     "prompt": any(
                         PROMPT.search(h.get_text(" ", strip=True)[:200])
@@ -220,12 +294,17 @@ def landing(sb, actor, jar):
                 and not dest.password
                 and not dest.fragment
                 and not dest.query
+                and (
+                    not GATE.search(dest.path)
+                    or GATE.search(dest.path.rstrip("/") + "/").end()
+                    == len(dest.path.rstrip("/") + "/")
+                )
                 and re.fullmatch(
                     r"/(?:[A-Za-z][a-zA-Z0-9_-]{0,22}/)*[a-zA-Z][a-zA-Z0-9_-]{0,22}/?",
                     dest.path,
                 )
                 and not re.search(
-                    r"(?i)logout|token|secret|key|reset|delete|invitation|callback|order|action|webhook|install|active|activate|cancel|join|account[-_]?change",
+                    r"(?i)logout|token|secret|key|reset|delete|invitation|callback|order|action|webhook|install|active|activate|cancel|join|account[-_]?change|register|invite|approve|revoke|publish|unsubscribe|subscribe|remove|send|dispatch|submit|erase|switch|enable|disable",
                     dest.path,
                 ),
                 "跳转不属于只读入口",
@@ -238,30 +317,41 @@ def observe(sb):
     state = sb.info.get("state") or {}
     if state.get("framework") != "django" or ROLE in sb.sessions:
         return None
-    for actor in ("user", "owner"):
-        principal = state.get("principals", {}).get(actor)
-        if (
-            not principal
-            or actor not in sb.sessions
-            or principal["staff"]
-            or principal["superuser"]
-        ):
-            continue
-        view = landing(sb, actor, sb.sessions[actor])
-        if (
-            view["gate"]
-            and view["prompt"]
-            and view["status"] == 200
-            and not view["login"]
-        ):
-            return {
-                "snapshot": sb.info["snapshot"],
-                "control": view,
-                "subject": principal["subject"],
-                "source_readonly": True,
-                "environment": "isolated",
-                "external_delivery": False,
-            }
+    attempts = sb.info["identity_probes"] = []
+    for start, source in identity_entries(sb.info).items():
+        for actor in ("user", "owner"):
+            principal = state.get("principals", {}).get(actor)
+            if (
+                not principal
+                or actor not in sb.sessions
+                or principal["staff"]
+                or principal["superuser"]
+            ):
+                continue
+            try:
+                view = landing(sb, actor, sb.sessions[actor], start)
+            except (ValueError, httpx.HTTPError, OSError, KeyError, TypeError) as exc:
+                attempts.append(
+                    {"actor": actor, "start": start, "error": type(exc).__name__}
+                )
+                continue
+            attempts.append(view)
+            if (
+                view["gate"]
+                and view["prompt"]
+                and view["status"] == 200
+                and not view["login"]
+            ):
+                return {
+                    "snapshot": sb.info["snapshot"],
+                    "control": view,
+                    "entry": source,
+                    "subject": principal["subject"],
+                    "source_readonly": True,
+                    "environment": "isolated",
+                    "external_delivery": False,
+                }
+    return None
 
 
 # Only pinned argument types reach the interpreter. The target supplies Django's
@@ -453,6 +543,7 @@ async def prepare(sb, model, thread, save):
         save()
         return
     if not obs:
+        save()
         return
     history = sb.info["recovery"]
     opt = await choose(model, history, obs, opts, save)
@@ -470,15 +561,14 @@ async def prepare(sb, model, thread, save):
         row["landings"] = []
         for role in (original, ROLE, ROLE, original):
             response = await thread(
-                landing, sb, role, jar if role == ROLE else sb.sessions[original]
+                landing,
+                sb,
+                role,
+                jar if role == ROLE else sb.sessions[original],
+                obs["control"]["start"],
             )
             row["landings"].append(response)
-        if all(
-            r["status"] == 200
-            and r["gate"] == r["prompt"] == (r["actor"] == original)
-            and not r["login"]
-            for r in row["landings"]
-        ):
+        if fixture_differential(row["landings"], original, obs["control"]["start"]):
             from types import SimpleNamespace
 
             from .prerequisites import identities

@@ -6546,6 +6546,77 @@ def fixture_source(root,opt):
         check(actual==value if key!="model" else re.fullmatch(r"(?:\w+\.)*"+value,actual),"测试身份字段与声明不一致")
 
 
+# BEGIN IDENTITY ENTRANCES
+def identity_entries(env):
+    """Probe the public root, then a witnessed sample's entry and first-level read views."""
+    state = env.get("state") or {}
+    routes = state.get("paths") or []
+    paths = {"/": {"kind": "root"}}
+    if not isinstance(routes, list) or not all(isinstance(r, str) for r in routes):
+        return paths
+    direct = set(state.get("sample_entries") or [])
+    for row in sample_routes(env, {"routes": routes}):
+        p = row["path"]
+        if not any(
+            p == s
+            or p.startswith(s.rstrip("/") + "/")
+            and re.fullmatch(r"[a-z][a-z0-9_-]*/?", p[len(s.rstrip("/")) + 1 :])
+            for s in direct
+            if isinstance(s, str)
+        ):
+            continue
+        if re.search(
+            r"(?i)admin|auth|token|mail|redirect|logout|login|verification|secret|reset|invite|"
+            r"permission|settings?|user|member|account|key|config|export|import|download|"
+            r"(?:^|/)(?:verify|remove|delete|submit|install|join|register|setup|start|stop|close)(?:/|$)",
+            p,
+        ):
+            continue
+        paths[p] = {"kind": "sample", "binding": row}
+    for i, r in enumerate(routes):
+        if not re.fullmatch(
+            r"/?(?:dashboard|overview|home|catalog|calendar|workspace|library|feed|index|board)/?",
+            r,
+        ):
+            continue
+        p = "/" + r.lstrip("/")
+        if sum(x.strip("/") == p.strip("/") for x in routes) == 1:
+            paths.setdefault(p, {"kind": "declared", "route": i})
+    return dict(
+        sorted(
+            paths.items(),
+            key=lambda pair: (pair[0].strip("/").count("/"), len(pair[0]), pair[0]),
+        )
+    )
+
+
+def fixture_differential(views, actor, start):
+    if len(views) != 4 or [r["actor"] for r in views] != [
+        actor,
+        "fixture_member",
+        "fixture_member",
+        actor,
+    ]:
+        return False
+    if any(
+        r.get("start", "/") != start
+        or r["status"] != 200
+        or r["login"]
+        or r["gate"] != (r["actor"] == actor)
+        or r["prompt"] != r["gate"]
+        for r in views
+    ):
+        return False
+    return (
+        views[1]["path"] == views[2]["path"]
+        and views[0]["path"] == views[3]["path"]
+        and (start == "/" or views[1]["path"] == start)
+    )
+
+
+# END IDENTITY ENTRANCES
+
+
 def verify_fixture(env,row,opt):
     fixture_source(None,opt)
     state=env["state"]
@@ -6553,9 +6624,18 @@ def verify_fixture(env,row,opt):
     before=obs["control"]
     actor=before["actor"]
     control=state["principals"][actor]
+    version2="entry" in obs or "start" in before or "identity_probes" in env
+    start=before.get("start","/")
+    extra={"start"} if version2 else set()
+    if version2:
+        entries=identity_entries(env)
+        check(start in entries and digest(obs["entry"])==digest(entries[start]) and before["start"]==start
+              and env["identity_probes"] and digest(env["identity_probes"][-1])==digest(before),
+              "身份观察未绑定已核实的业务入口")
     def valid(view):
         path=view["path"]
-        check(set(view)=={"status","gate","actor","hops","body_sha256","path","login","prompt"} and type(view["prompt"]) is bool
+        check(set(view)=={"status","gate","actor","hops","body_sha256","path","login","prompt"}|extra
+              and view.get("start","/")==start and type(view["prompt"]) is bool
               and (path=="/" or re.fullmatch(r"/(?:[a-zA-Z][a-zA-Z0-9_-]{0,22}/)*[a-zA-Z][a-zA-Z0-9_-]{0,22}/?",path))
               and 100<=view["status"]<=599 and type(view["login"]) is bool
               and positive_id(view["hops"]) and view["hops"]<=10
@@ -6563,6 +6643,19 @@ def verify_fixture(env,row,opt):
               view["gate"] is bool(re.search(r"(?i)(?:^|/)(?:(?:e?mail|account)[-_]?)?(?:verify|verification|confirm[-_]?email|verify[-_]?email|email[-_]?verification)(?:/|$)",path)),
               "前置身份观察缺失或无法复算")
     valid(before)
+    if version2:
+        probes=env["identity_probes"]
+        sequence=[(p,who) for p in entries for who in ("user","owner")
+                  if who in state["principals"] and who in state["roles"] and
+                  not state["principals"][who]["staff"] and not state["principals"][who]["superuser"]]
+        check([(x["start"],x["actor"]) for x in probes]==sequence[:len(probes)],"身份探针与已授权入口不符")
+        for prev in probes[:-1]:
+            if "error" in prev:
+                check(set(prev)=={"error","actor","start"} and re.fullmatch(r"[A-Za-z_]\w{0,99}",prev["error"]),
+                      "失败的身份探针不能保留响应正文")
+            else:
+                check(not(prev["gate"] and prev["prompt"] and prev["status"]==200 and not prev["login"]),
+                      "已核实的邮箱入口被跳过")
     check(state["framework"]=="django" and actor in ("user","owner") and control["subject"]==obs["subject"]
           and control["staff"] is control["superuser"] is False and before["gate"] is before["prompt"] is True and not before["login"]
           and before["status"]==200 and obs["external_delivery"] is False and obs["source_readonly"] is True
@@ -6585,6 +6678,8 @@ def verify_fixture(env,row,opt):
     order=[actor,"fixture_member","fixture_member",actor]
     check([r["actor"] for r in tests]==order[:len(tests)],"测试身份对照顺序不符")
     passed=len(tests)==4 and all(r["status"]==200 and not r["login"] and r["gate"]==r["prompt"]==(r["actor"]==actor) for r in tests)
+    if version2:
+        passed=fixture_differential(tests,actor,start)
     if row["state"]=="unconfirmed":
         check(not passed or bool(row.get("error")),"临时用户的差异未解释")
         return

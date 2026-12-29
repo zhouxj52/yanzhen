@@ -3,6 +3,7 @@
 import asyncio
 import runpy
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -101,6 +102,21 @@ async def trial(tmp_path, monkeypatch, mode):
     async def home(request):
         original = request.cookies.get("test") == "secret-cookie-original"
         reads.append(original)
+        if mode == "nested_sample" and request.path == "/":
+            return web.Response(
+                text="<h2>All workspaces</h2>", content_type="text/html"
+            )
+        if mode == "nested_sample" and request.path == "/desk/":
+            raise web.HTTPFound("https://example.invalid/ignored")
+        if mode == "nested_sample" and original:
+            raise web.HTTPFound("/account/verify")
+        if mode in {"nested", "misdirect", "token_suffix"}:
+            if request.path == "/":
+                return web.Response(text="<h2>Home</h2>", content_type="text/html")
+            if mode == "token_suffix":
+                raise web.HTTPFound("/account/verify/claim")
+            if mode == "misdirect" and not original:
+                raise web.HTTPFound("/fallback")
         if mode == "no_redirect":
             return web.Response(text="No verification")
         if mode == "outside":
@@ -123,6 +139,15 @@ async def trial(tmp_path, monkeypatch, mode):
 
     app = web.Application()
     app.router.add_get("/", home)
+    app.router.add_get("/dashboard/", home)
+    app.router.add_get("/desk/", home)
+    app.router.add_get("/desk/items/", home)
+    app.router.add_get("/account/verify/claim", gate)
+
+    async def fallback(request):
+        return web.Response(text="Home", content_type="text/html")
+
+    app.router.add_get("/fallback", fallback)
     app.router.add_get("/account/verify", gate)
     app.router.add_get("/login", gate)
     runner = web.AppRunner(app)
@@ -163,6 +188,18 @@ async def trial(tmp_path, monkeypatch, mode):
         "account_creation": {"user": "create_user"},
     }
 
+    if mode in {"nested", "misdirect", "token_suffix"}:
+        state["paths"] = ["admin/", "dashboard/", "account/verify/", "logout/"]
+    if mode == "nested_sample":
+        seeded_sample = runpy.run_path("tests/test_sample_routes.py")["subject"]
+        seeded = seeded_sample("<slug:collection>/", "<slug:collection>/items/")[
+            "environment"
+        ]
+        state.update(seeded["state"])
+        sb.info["snapshot"] = seeded["snapshot"]
+        state["principals"] = identities(sb)
+        sb.info["recovery"] = seeded["recovery"]
+
     def provision(sb, selection, actor):
         assert actor == "user" and selection == opt
         if mode == "exception":
@@ -195,9 +232,11 @@ async def trial(tmp_path, monkeypatch, mode):
         p = {"target": {"identities": {k: {} for k in sb.sessions}}}
         history = sb.info["recovery"]
         REVIEW["verify_fixture_binding"](p, sb.info, history)
-        if history and history[0]["selection"]["choice"] and mode != "same":
-            REVIEW["verify_recovery_trial"](sb.info, history[0], opt)
-        if mode == "ready":
+        if history and history[-1]["selection"]["choice"] and mode != "same":
+            REVIEW["verify_recovery_trial"](sb.info, history[-1], opt)
+        if mode in {"nested", "nested_sample"}:
+            assert history[-1]["state"] == "fixture_ready"
+        elif mode == "ready":
             assert (
                 reads == [True, True, False, False, True]
                 and state["fixture_control"]["mail_delivery"] is False
@@ -297,3 +336,76 @@ def test_identity_provenance_and_aba_checks(tmp_path, monkeypatch):
         with pytest.raises(ValueError):
             REVIEW["verify_fixture_binding"](plan, e, e["recovery"])
             REVIEW["verify_recovery_trial"](e, row, row["options"][0])
+
+
+@pytest.mark.parametrize(
+    "mode,entry", [("nested", "/dashboard/"), ("nested_sample", "/desk/items/")]
+)
+def test_anonymous_home_does_not_hide_identity_gate(tmp_path, monkeypatch, mode, entry):
+    _, env, calls = asyncio.run(trial(tmp_path, monkeypatch, mode))
+    steps = env["identity_probes"]
+    assert steps[0]["start"] == "/" and not steps[0]["gate"]
+    assert steps[-1]["start"] == entry and steps[-1]["gate"]
+    if mode == "nested_sample":
+        assert steps[1] == {"actor": "user", "start": "/desk/", "error": "ValueError"}
+    assert len(calls) == 1
+    assert flow.identity_entries(env) == REVIEW["identity_entries"](env)
+    for key in ("order", "binding", "landing", "result", "cookie", "probe"):
+        e = deepcopy(env)
+        row = e["recovery"][-1]
+        if key == "order":
+            e["identity_probes"].pop(0)
+        elif key == "binding":
+            row["observed"]["entry"]["kind"] = "root"
+        elif key == "landing":
+            row["landings"][2]["start"] = "/"
+        elif key == "result":
+            row["landings"][1]["path"] = "/"
+        elif key == "cookie":
+            row["landings"][2]["cookie"] = "private"
+        else:
+            e["state"]["paths"] = []
+        with pytest.raises((ValueError, KeyError)):
+            REVIEW["verify_fixture"](e, row, row["options"][0])
+
+
+@pytest.mark.parametrize(
+    "mode,requested", [("misdirect", True), ("token_suffix", False)]
+)
+def test_redirect_cannot_approve_a_different_page(
+    tmp_path, monkeypatch, mode, requested
+):
+    _, env, calls = asyncio.run(trial(tmp_path, monkeypatch, mode))
+    assert bool(calls) == requested
+    assert "fixture_member" not in env["state"]["roles"]
+    if requested:
+        assert env["recovery"][-1]["state"] == "unconfirmed"
+
+
+def test_unobserved_entry_cannot_be_visited():
+    import inspect
+
+    assert (
+        inspect.getsource(flow.identity_entries).strip()
+        in Path("skills/yanzhen-acceptance-review/scripts/review_fusion.py").read_text()
+    )
+    entries = flow.identity_entries(
+        {
+            "state": {
+                "paths": [
+                    "/dashboard/",
+                    "dashboard",
+                    "/mail",
+                    "/admin/",
+                    "/items/",
+                    "/workspace/",
+                    "/delete/",
+                    "/verify/",
+                    "/verify/item",
+                    "/account/",
+                    "//host/",
+                ]
+            }
+        }
+    )
+    assert list(entries) == ["/", "/workspace/"]
