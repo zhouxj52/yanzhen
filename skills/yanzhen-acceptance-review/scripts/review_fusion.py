@@ -16259,14 +16259,289 @@ def verify_node_phases(report):
     )
 
 
+def verify_go_ledger(report, index):
+    """Reconstruct independent counters from run references, package events and cgroup snapshots."""
+    required = {
+        "output_sha256",
+        "command",
+        "image",
+        "exit_code",
+        "event_index",
+        "event_contract",
+        "events_consistent",
+        "packages",
+        "package_errors",
+        "resources",
+        "accounting",
+        "event_count",
+        "complete",
+        "metrics",
+        "tests",
+        "parents",
+    }
+    check(
+        required <= report.keys()
+        and re.fullmatch("[0-9a-f]{64}", report["output_sha256"])
+        and report.get("accounting_sha256") == digest({k: report[k] for k in required}),
+        "Go 自测原件摘要与事件记录不符",
+    )
+    log = report["event_index"]
+    check(
+        set(log) == {"observed_packages", "started", "stream_valid", "timed_out", "timeout"}
+        and type(log["stream_valid"]) is bool
+        and type(log["timed_out"]) is bool
+        and isinstance(log["started"], list)
+        and isinstance(log["observed_packages"], list),
+        "Go 事件索引无效",
+    )
+    timeout = log["timeout"]
+    if log["timed_out"]:
+        check(
+            isinstance(timeout,dict)
+            and set(timeout) == {"idle_s","elapsed_s","completed_tests","terminal_events","compile_units"}
+            and all(type(n) is int and n >= 0 for n in timeout.values())
+            and timeout["idle_s"] > 0 and timeout["elapsed_s"] >= timeout["idle_s"]
+            and timeout["completed_tests"] <= len(index)
+            and timeout["completed_tests"] <= timeout["terminal_events"] <= len(index) + len(report["packages"]),
+            "Go 超时与已接收的进度不符",
+        )
+    else:
+        check(timeout is None, "Go 报告不能重复声明终止原因")
+    pkgs = report["packages"]
+    seen = set(log["observed_packages"])
+    check(
+        sorted(seen) == log["observed_packages"]
+        and all(isinstance(p, str) and 0 < len(p) <= 160 for p in seen)
+        and set(pkgs) <= seen
+        and set(pkgs.values()) <= {"pass", "skip", "fail"}
+        and all(
+            t["suite"] in seen
+            and t["status"] in ("passed", "failed", "skipped", "error")
+            and (
+                t.get("raw_status") is None
+                or (t.get("raw_status") == "failed" and t["status"] == "error")
+            )
+            for t in index.values()
+        ),
+        "Go 测试与包记录不符",
+    )
+    for item in report["package_errors"]:
+        check(
+            set(item) == {"suite", "status", "raw_status", "detail", "output_sha256"}
+            and item["detail"]
+            in {
+                "DNS 或网络不可用",
+                "缺少工具或依赖",
+                "缺少测试环境变量",
+                "资源不足",
+                "包级执行失败，缺少对应的失败用例",
+            }
+            and (
+                item["output_sha256"] is None
+                or re.fullmatch("[0-9a-f]{64}", item["output_sha256"])
+            ),
+            "Go 包级异常缺少原始依据",
+        )
+    last = 0
+    linked = set()
+    missing = set()
+    for item in log["started"]:
+        check(
+            isinstance(item, list)
+            and len(item) == 2
+            and type(item[0]) is int
+            and item[0] > last,
+            "Go 启动事件序号无效",
+        )
+        last, target = item
+        if isinstance(target, str):
+            check(target in index and target not in linked, "Go 启动引用错误或重复")
+            linked.add(target)
+        else:
+            check(
+                isinstance(target, dict)
+                and set(target) == {"suite", "name", "identity_sha256", "output_sha256"}
+                and target["suite"] in seen
+                and isinstance(target["name"], str)
+                and 0 < len(target["name"]) <= 220
+                and re.fullmatch("[a-f0-9]{64}", target["identity_sha256"])
+                and target["identity_sha256"] not in missing
+                and (
+                    target["output_sha256"] is None
+                    or re.fullmatch("[a-f0-9]{64}", target["output_sha256"])
+                ),
+                "Go 未结束的测试标识无效",
+            )
+            missing.add(target["identity_sha256"])
+    resources = report["resources"]
+    verify_resource_events(report)
+    kills = resources.get("oom_kill_delta")
+    counters = dict(
+        test_terminals=len(index),
+        test_starts=len(log["started"]),
+        missing_test_terminals=len(missing),
+        package_terminals=len(pkgs),
+        missing_package_terminals=len(seen - set(pkgs)),
+        package_errors=len(report["package_errors"]),
+        oom_kill_delta=kills,
+    )
+    consistent = bool(log["stream_valid"] and not missing and seen == set(pkgs))
+    failed = sum(t["status"] == "failed" for t in report["tests"])
+    raw_failures = {
+        t["suite"]
+        for t in index.values()
+        if t.get("raw_status", t["status"]) == "failed"
+    }
+    if log["stream_valid"]:
+        check(all(pkgs.get(pkg) == "fail" for pkg in raw_failures)
+              and not any(pkgs.get(t["suite"])=="skip" and t["status"]!="skipped" for t in index.values()),
+              "Go 包与测试终态冲突")
+    expected = bool(
+        consistent
+        and report["tests"]
+        and pkgs
+        and not kills
+        and not log["timed_out"]
+        and report["exit_code"] == int(bool(failed))
+        and all(t["status"] in ("passed", "failed") for t in report["tests"])
+        and {k for k, v in pkgs.items() if v == "fail"} == raw_failures
+    )
+    check(
+        (
+            report["exit_code"] is None
+            if log["timed_out"]
+            else type(report["exit_code"]) is int
+        )
+        and type(report["event_count"]) is int
+        and report["complete"] is expected
+        and report["events_consistent"] is consistent
+        and digest(report["accounting"]) == digest(counters)
+        and digest(report["metrics"]) == digest({"tests.failed": failed}),
+        "Go 测试、包、终止事件或完成判定不符",
+    )
+    return counters
+
+
+def reviewed_go_counts(tasks, plan):
+    counts = Counter()
+    contract = plan.get("go_event_contract")
+    project = plan.get("project") or {}
+    check(
+        "go_event_contract" not in plan or contract == "terminal-v2", "未知 Go 事件版本"
+    )
+    for task in tasks:
+        report = task.get("report") or {}
+        if not report:
+            continue
+        runner = task["id"].removeprefix("native-")
+        go_task = runner == "go-test" or runner in project.get("go_modules", {})
+        if contract and go_task:
+            check(
+                report.get("event_contract") == contract
+                and report.get("format") == "go-test-json"
+                and task["state"] == "completed"
+                and task.get("report_ref") == "native.json"
+                and report["command"]
+                == ["go", "test", "-p=1", "-json", "-mod=readonly", "./..."]
+                and report["image"] == project["runners"][runner],
+                "Go 报告不符合冻结方案",
+            )
+        if report.get("event_contract") != "terminal-v2":
+            continue
+        check(go_task and contract == "terminal-v2", "Go 事件未绑定到冻结方案")
+        row = verify_go_events(report)
+        delta = row.pop("oom_kill_delta")
+        counts.update(row)
+        counts["suites"] += 1
+        if delta is None:
+            counts["resources_unavailable"] += 1
+        else:
+            counts["observed_oom_kills"] += delta
+    return dict(counts)
+
+
+def verify_go_gaps(s, record, view):
+    """Each interrupted scope must survive the workflow, record and visible result."""
+    expected = Counter()
+    for task in record["tasks"]:
+        r = task.get("report") or {}
+        if r.get("event_contract") != "terminal-v2":
+            continue
+        key = task["id"].removeprefix("native-")
+        counts = r["accounting"]
+        declared = {name for name in (
+            "oom_kill_delta", "package_errors", "missing_test_terminals", "missing_package_terminals"
+        ) if counts[name]}
+        if r["event_index"]["timed_out"]:
+            declared.add("timeout")
+        if not r["event_index"]["stream_valid"]:
+            declared.add("invalid_stream")
+        failed = r["package_errors"] or any(
+            t.get("raw_status", t["status"]) == "failed" for t in r["tests"]
+        )
+        if r["exit_code"] not in (None, int(bool(failed))):
+            declared.add("exit_mismatch")
+        expected.update((key, name) for name in declared)
+    observed = [g for g in s["gaps"] if "go_issue" in g]
+    check(
+        Counter((g["source"], g["go_issue"]) for g in observed) == expected
+        and observed == [g for g in record["recipe_completion"]["gaps"] if "go_issue" in g],
+        "Go 执行缺口与包、用例和资源事件不符",
+    )
+    for gap in observed:
+        resource = gap["go_issue"] == "oom_kill_delta"
+        reason = dict(
+            code="environment_not_ready" if resource else "coverage_gap",
+            source=gap["source"], message=gap["reason"],
+        )
+        check(
+            gap["kind"] == ("environment" if resource else "execution")
+            and gap["reason"]
+            and reason in view["coverage"]["gaps"]
+            and reason in view["gate"]["reasons"],
+            "Go 执行异常未出现在验收结论中",
+        )
+
+
+def reviewed_go_scopes(tasks):
+    """Report only known historical facts. Pre-v2 gaps must never be reconstructed as zero."""
+    results = []
+    for task in tasks:
+        r = task.get("report") or {}
+        if r.get("format") != "go-test-json" or "event_contract" not in r:
+            continue
+        counts = r.get("accounting") or {}
+        results.append(
+            dict(
+                id=task["id"],
+                contract=r["event_contract"],
+                complete=r["complete"],
+                recorded_tests=len(r["tests"]),
+                test_outcomes=dict(Counter(v["status"] for v in r["tests"])),
+                package_errors=len(r["package_errors"])
+                if "package_errors" in r
+                else None,
+                events_consistent=r.get("events_consistent"),
+                exit_code=r.get("exit_code"),
+                missing_test_terminals=counts.get("missing_test_terminals"),
+                missing_package_terminals=counts.get("missing_package_terminals"),
+                oom_kill_delta=counts.get("oom_kill_delta"),
+            )
+        )
+    return {"go_review": results} if results else {}
+
+
 def verify_go_events(report):
+    if report.get("event_contract") != "terminal-v2" and report.get("format") == "go-test-json":
+        check(not {"resources", "accounting", "event_index", "accounting_sha256"} & report.keys(),
+              "旧版 Go 报告不能附带新版计数")
     if "event_contract" not in report:
         return
     events = report["tests"] + report["parents"]
     index = {item["id"]: item for item in events}
     check(
         report["format"] == "go-test-json"
-        and report["event_contract"] == "terminal-v1"
+        and report["event_contract"] in ("terminal-v1", "terminal-v2")
         and report["event_count"] == len(index) == len(events)
         and set(index) == {"go-" + str(i + 1) for i in range(len(events))},
         "Go 记录数量或编号不符",
@@ -16326,6 +16601,8 @@ def verify_go_events(report):
             and report["exit_code"] == int(bool(failures)),
             "Go 报告存在未闭合事件",
         )
+    if report["event_contract"] == "terminal-v2":
+        return verify_go_ledger(report, index)
 
 
 def verify_native_only(s, p, f):
@@ -16440,9 +16717,12 @@ def verify_resource_events(report):
         check(set(r) == {"source", "state"}, "缺少资源证据时禁止推断")
         return
     a, b = r["before"], r["after"]
+    go = report.get("format") == "go-test-json" and report.get("event_contract") == "terminal-v2"
     check(
-        a.keys() == b.keys()
+        (not go or set(r) == {"source","state","before","after","oom_kill_delta"})
+        and a.keys() == b.keys()
         and "oom_kill" in a
+        and (not go or set(a) <= {"oom_kill","oom","max","oom_group_kill"})
         and all(
             type(a[k]) is int and type(b[k]) is int and 0 <= a[k] <= b[k] for k in a
         )
@@ -16451,9 +16731,9 @@ def verify_resource_events(report):
         and (
             not r["oom_kill_delta"]
             or not report["complete"]
-            and all(t["status"] == "error" for t in report["tests"])
+            and (go or all(t["status"] == "error" for t in report["tests"]))
         ),
-        "资源事件与构建结果不一致",
+        "资源事件与执行结果不一致",
     )
 
 
@@ -16804,11 +17084,15 @@ def verify_projection(s, f):
                     refs,
                 )
             )
+    expected_execution = dict(
+        state=record["status"], task_counts=dict(states), test_counts=dict(tests)
+    )
+    go_counts = reviewed_go_counts(tasks, s["plan"])
+    if go_counts:
+        verify_go_gaps(s, record, view)
+        expected_execution["go_counts"] = go_counts
     check(
-        view["execution"]
-        == dict(
-            state=record["status"], task_counts=dict(states), test_counts=dict(tests)
-        )
+        digest(view["execution"]) == digest(expected_execution)
         and [
             (
                 o["task_id"],
@@ -17370,6 +17654,7 @@ def review(path, source=None):
             decision="inconclusive",
             verified=False,
             native_review=summary,
+            **reviewed_go_scopes(s["native"]),
             scoped_observations=scoped_observations,
             **auxiliary,
         )
@@ -17535,6 +17820,7 @@ def review(path, source=None):
         trial_archives=trials,
         decision=expected,
         checks=verdicts,
+        **reviewed_go_scopes(s["native"]),
         **extra,
     )
 

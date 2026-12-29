@@ -264,6 +264,19 @@ def decide(state, directory, bundle, run, coverage):
         r["disposition"] == "required" for r in obligations
     )
     tasks = list(state.get("native", []))
+    # The agreed Go protocol belongs to the plan. Do not accept a downgraded
+    # report or silently drop its accounting at the policy boundary.
+    for task in tasks:
+        report = task.get("report")
+        key = task["id"].removeprefix("native-")
+        if plan.get("go_event_contract") and report and (
+            key == "go-test" or key in plan["project"].get("go_modules", {})
+        ):
+            require(
+                report.get("format") == "go-test-json"
+                and report.get("event_contract") == plan["go_event_contract"] == "terminal-v2",
+                "Go 自测报告与冻结的事件版本不符",
+            )
     if run and bundle and coverage:
         tasks.extend(business(bundle, run, coverage))
     rules = gates.evaluate(plan["rules"], tasks) if tasks and plan["rules"] else []

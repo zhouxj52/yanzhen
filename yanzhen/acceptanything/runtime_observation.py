@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+
 from ..verifyagent.source_runner import docker
 
 
@@ -24,9 +25,9 @@ class SuiteInterrupted(ValueError):
         )
 
 
-def memory_events(container):
+def memory_events(container, *, runner=None):
     try:
-        out = docker(
+        out = (runner or docker)(
             "exec",
             container,
             "cat",
@@ -35,13 +36,16 @@ def memory_events(container):
             check=False,
             timeout=10,
         )
-        if out.returncode:
+        if out is None or out.returncode:
             return None
-        data = {
-            k: int(v)
-            for k, v in (row.split() for row in out.stdout.decode("ascii").splitlines())
-            if k in ("oom", "oom_kill", "max", "oom_group_kill") and v.isdigit()
-        }
+        data = {}
+        for row in out.stdout.decode("ascii").splitlines():
+            key, number = row.split()
+            if key not in ("oom", "oom_kill", "max", "oom_group_kill"):
+                continue
+            if key in data or not number.isdigit():
+                return None
+            data[key] = int(number)
         if "oom_kill" in data:
             return data
     except (ValueError, subprocess.TimeoutExpired, UnicodeError, OSError):

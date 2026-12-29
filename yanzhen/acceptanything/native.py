@@ -619,7 +619,13 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
                 common = ("exec", "-e", "GOMEMLIMIT=1400MiB", *common[1:])
                 command = ["go", "test", "-p=1", "-json", "-mod=readonly", "./..."]
                 from .native_progress import go_execute
-                result = go_execute(container, common, command, image)
+                try:
+                    result = go_execute(container, common, command, image)
+                except ValueError as exc:
+                    cause = exc.__cause__
+                    if not isinstance(cause, subprocess.TimeoutExpired) or not hasattr(cause, "go_report"):
+                        raise
+                    result = cause.go_report
                 if embedded:
                     result["embedded"] = embedded
                 if module is not None:
@@ -1232,13 +1238,22 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
     return report
 
 
-def go_report(raw, code, command, image):
+def _go_event(fields):
+    event = dict(fields)
+    if len(event) != len(fields):
+        raise ValueError("Go 事件包含重复字段")
+    return event
+
+
+def go_report(raw, code, command, image, *, resources=None, timeout=None):
     """Only terminal leaves count. Retain parent output when it may be an independent failure."""
     tests = []
     closed = {}
     observed = set()
+    public_names = {}
+    package_starts = set()
     opened = set()
-    started = set()
+    started = {}
     active_parent = {}
     diagnostic = set()
     packages = {}
@@ -1251,10 +1266,11 @@ def go_report(raw, code, command, image):
     valid = True
     redact = Redactor()
     output_hash=hashlib.sha256()
-    for line in (raw.splitlines(keepends=True) if isinstance(raw,bytes) else raw):
+    lines = raw.splitlines(keepends=True) if isinstance(raw, bytes) else raw
+    for number, line in enumerate(lines, 1):
         output_hash.update(line)
         try:
-            row = json.loads(line)
+            row = json.loads(line, object_pairs_hook=_go_event)
             action = row["Action"]
             pkg = row["Package"]
             name = row.get("Test")
@@ -1278,11 +1294,37 @@ def go_report(raw, code, command, image):
             ):
                 valid = False
                 continue
+            # Invalid identities cannot form a trace or be written as UTF-8.
+            pkg.encode()
+            if name:
+                name.encode()
+            row.get("Output", "").encode()
+            if action == "start":
+                if name is not None or pkg in package_starts or pkg in packages:
+                    valid = False
+                package_starts.add(pkg)
+            if action in ("run", "pause", "cont") and not name:
+                valid = False
+                continue
+            if pkg not in public_names:
+                display = redact(pkg)
+                if display != pkg or len(display) > 160:
+                    display = display[:138] + "…" + hashlib.sha256(pkg.encode()).hexdigest()[:20]
+                public_names[pkg] = display
             observed.add(pkg)
             key = (pkg, name)
+            if action in ("pause","cont") and key not in opened:
+                valid = False
+            # Terminal-only importers can group package and test summaries in
+            # either order. Actual streamed runs cannot close after their package.
+            if name and pkg in packages and (
+                pkg in package_starts or key in started or action == "run"
+            ):
+                valid = False
             if action == "run" and name:
                 if key in opened or key in closed:
                     valid = False
+                    continue
                 # Slash-delimited inputs may themselves contain slashes. A
                 # completed sibling cannot be a parent of a subsequently run case.
                 parent = name
@@ -1292,8 +1334,8 @@ def go_report(raw, code, command, image):
                         active_parent[key] = (pkg, parent)
                         break
                 opened.add(key)
-                started.add(key)
-        except (ValueError, KeyError, TypeError):
+                started[key] = number
+        except (ValueError, KeyError, TypeError, RecursionError):
             valid = False
             continue
         if action == "output" and isinstance(row.get("Output"), str):
@@ -1363,7 +1405,7 @@ def go_report(raw, code, command, image):
                 dict(
                     id="go-" + str(len(tests) + 1),
                     name=redact(row["Test"])[:220],
-                    suite=redact(pkg)[:160],
+                    suite=public_names[pkg],
                     status={"pass": "passed", "fail": "failed", "skip": "skipped"}[
                         action
                     ],
@@ -1405,6 +1447,9 @@ def go_report(raw, code, command, image):
     parents = []
     index = {t["id"]: i for i, t in enumerate(tests)}
     for key, nested in children.items():
+        # A child may have finished before its parent was interrupted.
+        if key not in closed:
+            continue
         t = closed[key]
         raw_status = t.get("raw_status", t["status"])
         bad = any(row.get("raw_status", row["status"]) == "failed" for row in nested)
@@ -1419,10 +1464,20 @@ def go_report(raw, code, command, image):
             parents.append(dict(**t, children=[item["id"] for item in nested]))
     omitted = {row["id"] for row in parents}
     tests = [row for row in tests if row["id"] not in omitted]
+    failed_packages = {key for key, state in packages.items() if state == "fail"}
+    skipped_packages = {key for key, state in packages.items() if state == "skip"}
+    # A package ending with "skip" normally contains no runnable tests.
+    # A passing/failed test in that package contradicts its terminal event.
+    if not package_failures <= failed_packages or any(
+        pkg in skipped_packages and entry["status"] != "skipped"
+        for (pkg, _), entry in closed.items()
+    ):
+        valid = False
+    stream_valid = valid
     valid = valid and not opened and observed == set(packages)
     package_errors = [
         dict(
-            suite=redact(pkg)[:160],
+            suite=public_names[pkg],
             status="error",
             raw_status="failed",
             detail=causes.get((pkg, None), "包级执行失败，缺少对应的失败用例"),
@@ -1438,25 +1493,43 @@ def go_report(raw, code, command, image):
         tests
         and packages
         and valid
-        and code == int(bool(failed))
+        and type(code) is int and code == int(bool(failed))
         and {k for k, v in packages.items() if v == "fail"} == package_failures
         and not any(t["status"] in {"skipped", "error"} for t in tests)
     )
-    return dict(
+    report = dict(
         format="go-test-json",
-        event_contract="terminal-v1",
         event_count=len(closed),
         events_consistent=valid,
         package_errors=package_errors,
         parents=parents,
         tests=tests,
-        packages=packages,
+        packages={public_names[k]: v for k, v in packages.items()},
         complete=complete,
         metrics={"tests.failed": failed},
         exit_code=code,
         command=command,
         image=image,
         output_sha256=output_hash.hexdigest(),
+    )
+    from .go_accounting import receipt
+    from .runtime_observation import compare
+
+    starts = []
+    for key, number in started.items():
+        if key in closed:
+            starts.append([number, closed[key]["id"]])
+        else:
+            pkg, name = key
+            starts.append([number, dict(
+                suite=public_names[pkg], name=redact(name)[:220],
+                identity_sha256=hashlib.sha256(json.dumps([pkg, name]).encode()).hexdigest(),
+                output_sha256=fingerprints[key].hexdigest() if key in fingerprints else None,
+            )])
+    return receipt(
+        report, started=starts, observed=public_names.values(), valid=stream_valid,
+        resources=resources if resources is not None else compare(None, None),
+        timeout=timeout,
     )
 
 

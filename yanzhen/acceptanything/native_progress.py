@@ -184,7 +184,19 @@ def go_compile_units(container):
 def go_execute(container, common, command, image, *, idle=600, interval=15):
     """Renew on a new compilation high-water mark or terminal records only. Preserve stdout, exit status and all skipped cases."""
     import tempfile
+
     from .native import go_report
+    from .runtime_observation import compare, memory_events
+
+    # The Go command can outlive a killed test child and return 1 instead of 137.
+    before = memory_events(container, runner=docker)
+
+    def collect(stream, code, *, timeout=None):
+        resources = compare(before, memory_events(container, runner=docker))
+        stream.seek(0)
+        return go_report(
+            stream, code, command, image, resources=resources, timeout=timeout
+        )
 
     with (
         tempfile.NamedTemporaryFile() as log,
@@ -206,7 +218,13 @@ def go_execute(container, common, command, image, *, idle=600, interval=15):
                 except subprocess.TimeoutExpired:
                     units = go_compile_units(container)
                     advanced = go_milestones(stream, seen)
-                    publish("go_events", finished=len(seen), compilation=units)
+                    tests = sum(name is not None for _, name in seen)
+                    publish(
+                        "go_events",
+                        finished=tests,
+                        packages=len(seen) - tests,
+                        compilation=units,
+                    )
                     if advanced or units > compiled:
                         compiled = max(compiled, units)
                         previous = time.monotonic()
@@ -235,12 +253,26 @@ def go_execute(container, common, command, image, *, idle=600, interval=15):
                             "terminal_events": len(seen),
                             "compile_units": compiled,
                         }
+                        # Close only the local observer first. Preserve received records
+                        # without claiming a return code for the guest or retrying it.
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait()
+                        error.go_report = collect(
+                            stream,
+                            None,
+                            timeout={
+                                "idle_s": idle,
+                                "elapsed_s": error.elapsed,
+                                "completed_tests": error.completed_tests,
+                                **error.partial,
+                            },
+                        )
                         raise ValueError(
                             "Go 自测长时间没有新增编译产物或完成记录"
                         ) from error
                     continue
-                stream.seek(0)
-                return go_report(stream, proc.returncode, command, image)
+                return collect(stream, proc.returncode)
         finally:
             if proc.poll() is None:
                 proc.kill()

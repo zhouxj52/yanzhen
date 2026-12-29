@@ -405,6 +405,56 @@ function nativeSymptom(t) {
   const frame = t.diagnostic?.location;
   return [t.detail,frame && (frame.path + ":" + frame.line)].filter(Boolean).join(" · ");
 }
+function goIssues(r) {
+  if (r?.format !== "go-test-json") return [];
+  const errors = r.package_errors || [], counts = r.accounting || {}, tags = [];
+  if (errors.length) tags.push(errors.length + " 个包异常");
+  if (counts.missing_test_terminals) tags.push(counts.missing_test_terminals + " 条测试未结束");
+  if (counts.missing_package_terminals) tags.push(counts.missing_package_terminals + " 个包未结束");
+  if (r.event_index?.timed_out) tags.push("执行超时");
+  if (r.resources?.oom_kill_delta > 0) tags.push("容器内存耗尽终止 " + r.resources.oom_kill_delta + " 次");
+  if (r.event_index?.stream_valid === false || (!r.event_index && r.events_consistent === false))
+    tags.push("终态记录不完整或有冲突");
+  if (r.exit_code != null && r.exit_code !== Number(
+    errors.length > 0 || r.tests?.some(t => (t.raw_status || t.status) === "failed")
+  )) tags.push("退出码与结果不符");
+  return tags;
+}
+function goEvidence(r) {
+  if (r?.format !== "go-test-json") return "";
+  const resources = r.resources, index = r.event_index, tags = goIssues(r);
+  const missing = Object.create(null);
+  for (const pkg of index?.observed_packages || []) {
+    if (!Object.hasOwn(r.packages, pkg)) missing[pkg] = true;
+  }
+  const pending = (index?.started || []).filter(([,ref]) => ref && typeof ref === "object");
+  const anomalies = (r.package_errors || []).map(e =>
+    '<div class="rows">' + row("异常包", e.suite) + row("原因", e.detail) +
+    (e.output_sha256 ? row("包输出摘要", e.output_sha256) : "") + "</div>"
+  ).join("");
+  const pendingRows = pending.map(([n, e]) =>
+    '<div class="rows">' + row("未取得测试终态", e.name) + row("所属包", e.suite) +
+    row("启动事件", "第 " + n + " 行") +
+    (e.output_sha256 ? row("输出摘要", e.output_sha256) : "") + "</div>"
+  ).join("");
+  const measurement = resources?.state === "observed"
+    ? row("容器内存耗尽终止", resources.oom_kill_delta + " 次") +
+      row("oom_kill 计数", resources.before.oom_kill + " → " + resources.after.oom_kill) +
+      (resources.oom_kill_delta ? row("归因范围", "仅观察到容器内的终止事件，具体进程待核实") : "")
+    : row("内存终止记录", "未取得可比的容器计数");
+  return '<div class="rows">' +
+    (tags.length ? row("未完成原因",tags.join(" · ")) : "") +
+    row("包终态", Object.keys(r.packages || {}).length) +
+    (r.accounting ? row("测试终态", r.accounting.test_terminals + " 条，含父测试汇总") :
+      r.events_consistent === false ? row("缺失终态数","旧版未单独记录") : "") +
+    row("用例跳过", (r.tests || []).filter(t=>t.status==="skipped").length) + measurement +
+    (r.output_sha256 ? row("Go 输出摘要",r.output_sha256) : "") +
+    "</div>" + anomalies +
+    Object.keys(missing).map(pkg=>'<div class="rows">'+row("未取得包终态",pkg)+"</div>").join("") +
+    (pendingRows ? "<details><summary>未取得终态的测试 · " + pending.length + "</summary>" +
+      pendingRows + "</details>" : "");
+}
+
 function nativeReport(s) {
   if (!s.native.length) return "";
   return card(
@@ -413,6 +463,7 @@ function nativeReport(s) {
       .map((n, i) => {
         const r = n.report,
           tests = r?.tests || [],
+          issues = goIssues(r),
           local = r?.preparation?.find(t=>t.command?.join(" ")==="local service")?.record,
           failed = tests.filter((t) => t.status === "failed").length,
           passed = tests.filter((t) => t.status === "passed").length,
@@ -426,8 +477,8 @@ function nativeReport(s) {
                 (r?.workdir || s.plan.project.workdirs[n.id.slice(7)])
             : n.id.slice(7),
           r
-            ? tests.length +
-                " 项" +
+            ? (issues.length ? issues.join(" · ") + " · " : "") +
+                tests.length + " 项" +
                 (local?.state==="ready" ? (local.after?.online===true?" · 合成测试流已上线":" · 独立服务已就绪"):"") +
                 (r.complete ? "" : " · " + passed + " 通过") +
                 (skipped ? " · " + skipped + " 跳过" : "") +
@@ -439,8 +490,7 @@ function nativeReport(s) {
                 (r.excluded?.length
                   ? " · " + r.excluded.length + " 项外部依赖未运行"
                   : "") +
-                " · 退出码 " +
-                r.exit_code +
+                (r.exit_code == null ? " · 退出码未知" : " · 退出码 " + r.exit_code) +
                 (r.format === "build"
                   ? " · 隔离构建"
                   : r.format === "go-test-json"
@@ -457,7 +507,8 @@ function nativeReport(s) {
                   : "")
             : n.tool_diagnostic ? missingTool(n.tool_diagnostic) : n.service_trial ? "独立测试环境未就绪" : "未取得完整报告",
           !r?.complete
-            ? label(failed ? "失败且有缺口" : skipped ? "有跳过" : "未完成", failed ? "fail" : "blocked")
+            ? issues.length ? label("未完成","blocked")
+              : label(failed ? "失败且有缺口" : skipped ? "有跳过" : "未完成", failed ? "fail" : "blocked")
             : failed
               ? label(failed + " 失败", "fail")
               : label(passed + " 通过", "pass"),
@@ -1888,6 +1939,7 @@ function gateBreakdown(s) {
   const missing=reasons.some(r=>r.code==="missing_rule");
   const rows=tasks.flatMap(t=>t.report?.tests||[]);
   const count=state=>rows.filter(r=>r.status===state).length;
+  const go = tasks.map(t=>t.report).filter(r=>r?.format==="go-test-json");
   const absent=reasons.some(r=>r.code==="no_business_record");
   const summary=pending?"已配置，暂无法判定":missing
     ?(config.length?"原报告未取得规则结论":"未配置")
@@ -1895,6 +1947,10 @@ function gateBreakdown(s) {
   const blockers=reasons.filter(r=>["missing_task","missing_report","incomplete_report","not_executed","rule_undetermined","no_business_record","invalid_evidence","missing_rule"].includes(r.code))
       .map(r=>r.code==="missing_rule" && config.length ? {...r,message:"已有冻结规则，原报告未取得有效判定"} : r);
   return {summary,blockers,absent,errors:count("error"),skips:count("skipped"),failures:count("failed"),
+    packageErrors:go.reduce((n,r)=>n+(r.package_errors?.length||0),0),
+    missingTests:go.reduce((n,r)=>n+(r.accounting?.missing_test_terminals||0),0),
+    missingPackages:go.reduce((n,r)=>n+(r.accounting?.missing_package_terminals||0),0),
+    terminations:go.reduce((n,r)=>n+(r.resources?.oom_kill_delta||0),0),
     excluded:tasks.reduce((n,t)=>n+(t.report?.excluded?.length||0),0)};
 }
 
@@ -1953,6 +2009,10 @@ function aside(s, checks) {
     (s.native.length
       ? row("构建 / 自测失败",breakdown.failures) +
         (breakdown.errors ? row("执行异常",breakdown.errors) : "") +
+        (breakdown.packageErrors ? row("Go 包异常",breakdown.packageErrors) : "") +
+        (breakdown.missingTests ? row("Go 测试缺少终态",breakdown.missingTests) : "") +
+        (breakdown.missingPackages ? row("Go 包缺少终态",breakdown.missingPackages) : "") +
+        (breakdown.terminations ? row("Go 容器内存终止",breakdown.terminations) : "") +
         (breakdown.skips ? row("报告内跳过",breakdown.skips) : "") +
         (breakdown.excluded ? row("已排除",breakdown.excluded) : "")
       : "") +
@@ -2019,7 +2079,8 @@ function nativeActivity(s) {
   };
   if (a.compilation) details.push("编译产物 "+a.compilation);
   if (a.migrations) details.push("迁移事件 "+a.migrations);
-  if (a.finished) details.push((a.channel === "go_events" ? "包与测试终态事件 " : "完成事件 ")+a.finished);
+  if (a.finished) details.push((a.channel === "go_events" ? "测试终态 " : "完成事件 ")+a.finished);
+  if (a.packages) details.push("包终态 "+a.packages);
   if (a.advanced) details.push("最近进展 "+span(a.advanced)+"前");
   if (!details.length) details.push("等待执行器返回进度或报告");
   return card("项目自测执行中",'<div class="item"><span class="text"><b>'+
@@ -2300,8 +2361,9 @@ function detail(key) {
               : "") +
             (r.deselected ? row("项目配置未选中", r.deselected) : "") +
             row("范围外跳过", r.excluded?.length || 0) +
-            row("退出码", r.exit_code) +
+            row("退出码", r.exit_code ?? "未知") +
             "</div>" +
+            goEvidence(r) +
             notes +
             (r.unexpected_passes?.length
               ? details("预期失败却通过（XPASS）", r.unexpected_passes)

@@ -1021,6 +1021,10 @@ class Job:
                 "复验规则发生变化，须重新初验",
             )
         plan = dict(
+            **({"go_event_contract": "terminal-v2"} if any(
+                key == "go-test" or key in self.project.get("go_modules", {})
+                for key in (self.project or {}).get("runners", {})
+            ) else {}),
             open_questions=b.discovery.get("open_questions", []) if b else [],
             scenarios=self.scenarios,
             target=self.target.model_dump() if self.target else {},
@@ -1148,6 +1152,12 @@ class Job:
                     report=await self.thread(native.execute,*inputs)
                 item.update(report=report, state="completed", report_ref="native.json")
                 if not report["complete"]:
+                    from .go_accounting import gaps as go_gaps
+
+                    issues = list(go_gaps(report))
+                    for code, kind, message in issues:
+                        category = {"category": "environment"} if kind == "environment" else {}
+                        self.gap(runner, message, kind=kind, go_issue=code, **category)
                     skipped = [t for t in report["tests"] if t["status"] == "skipped"]
                     expected = sum(t.get("expected_failure", False) for t in skipped)
                     errors = [t for t in report["tests"] if t["status"] == "error"]
@@ -1189,6 +1199,7 @@ class Job:
                         )
                     elif (
                         not errors
+                        and not issues
                         and not suite.get("issues")
                         and not suite.get("runtime")
                     ):
@@ -1742,6 +1753,12 @@ class Job:
                 self.bundle and self.bundle.contracts and (name=="design" or self.bundle.frozen))):
             item.update(status="blocked",reason="缺少已绑定的独立验收用例")
         if name == "native" and any(
+            t.get("report", {}).get("event_contract") == "terminal-v2"
+            and t["report"].get("complete") is False
+            for t in s["native"]
+        ):
+            item["status"] = "blocked"
+        elif name == "native" and any(
             t.get("report", {}).get("metrics", {}).get("tests.failed", 0)
             for t in s["native"]
         ):

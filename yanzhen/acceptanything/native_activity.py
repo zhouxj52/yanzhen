@@ -35,7 +35,8 @@ class Activity:
             ):
                 return
             if any(
-                key not in {"finished", "migrations", "compilation"}
+                key not in {"finished", "migrations", "compilation", "packages"}
+                or (key == "packages" and channel != "go_events")
                 or type(value) is not int
                 or not 0 <= value <= 9007199254740991
                 for key, value in units.items()

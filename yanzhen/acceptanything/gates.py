@@ -5,6 +5,7 @@ import json
 import subprocess
 from .formats import require
 from .models import Rule
+from .go_accounting import closed
 
 
 def evaluate(rules, tasks, baseline=None):
@@ -27,6 +28,7 @@ def evaluate(rules, tasks, baseline=None):
                 all(
                     t.get("state") == "completed"
                     and t.get("report", {}).get("complete") is True
+                    and closed(t["report"])
                     for t in selected
                 ),
                 "任务未完整执行",

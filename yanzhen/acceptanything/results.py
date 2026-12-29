@@ -5,6 +5,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import go_accounting
+
 VERSION = "acceptance-result-v1"
 REASONS = {
     "missing_basis": "缺少独立依据", "environment_not_ready": "环境未准备好",
@@ -59,6 +61,7 @@ class Execution(Strict):
     state: Literal["queued", "running", "completed", "error", "cancelled", "interrupted", "incomplete", "unknown"]
     task_counts: dict[str, Count]
     test_counts: dict[str, Count]
+    go_counts: dict[str, Count] = Field(default_factory=dict, exclude_if=lambda value: not value)
 
 
 class Coverage(Strict):
@@ -190,7 +193,7 @@ def gate_blockers(record):
         report = task.get("report")
         if not report or "$payload" in report or not task.get('report_ref'):
             errors.append(reason("missing_report", tid))
-        elif report.get("complete") is not True or any(t.get("status") not in {"passed", "failed"} for t in report.get("tests", [])):
+        elif report.get("complete") is not True or not go_accounting.closed(report) or any(t.get("status") not in {"passed", "failed"} for t in report.get("tests", [])):
             errors.append(reason("incomplete_report", tid))
     for rule in rules:
         if rule.get("status") not in {"passed", "failed"}:
@@ -307,7 +310,8 @@ def project(record, *, verified, coverage=None, review=None):
     policy=next((a for a in record.get('artifacts',[]) if a['name']=='policy.rego'),None)
     return ResultContract.model_validate(dict(
         schema_version=VERSION, run_id=rid,
-        execution={"state": record.get("status", "unknown"), "task_counts": dict(checks), "test_counts": dict(totals)},
+        execution={"state": record.get("status", "unknown"), "task_counts": dict(checks), "test_counts": dict(totals),
+                   "go_counts": go_accounting.aggregate(record.get("tasks", []))},
         coverage={"state": "complete" if not errors and record.get('status')=='completed' else "partial", "scope_kind": (coverage or {}).get("kind", "scoped"), "gaps": gaps, "blocking_reasons": errors,
             'requirement_counts':{'total':len(obligations),'verified':sum(r['coverage']=='verified' for r in obligations),'excluded':sum(r['coverage']=='excluded' for r in obligations),'not_verified':sum(r['coverage']=='not_verified' for r in obligations)}},
         findings={"counts": summary, "classification_verified": bool(verified and summary), "test_errors_are_defects": False},
