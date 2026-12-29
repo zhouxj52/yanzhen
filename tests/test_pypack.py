@@ -564,3 +564,107 @@ def test_multiple_aliases_have_stable_order_across_archive_roundtrip():
         == package.bind_plugins(archived, [], reply)
         == ["-p", "aa", "-p", "zz"]
     )
+
+
+def test_real_pytest_handles_declared_local_alias_without_autoload(tmp_path):
+    """Exercise pytest's actual entry-point loader with an entirely synthetic distribution."""
+    import os
+    import sys
+
+    from defusedxml import ElementTree
+
+    source, installed = tmp_path / "app", tmp_path / "private_site"
+    write(
+        source,
+        "pyproject.toml",
+        '[project]\nname="puzzle"\ndependencies=["pytest"]\n'
+        '[project.entry-points.pytest11]\npuzzle="puzzle.fixture_plugin"\n',
+    )
+    write(source, "puzzle/__init__.py", "")
+    write(
+        source,
+        "puzzle/fixture_plugin.py",
+        "import pytest\n@pytest.fixture\ndef contract_number(): return 412\n",
+    )
+    write(
+        source,
+        "test_contract.py",
+        "def test_contract(contract_number): assert contract_number == 412\n",
+    )
+    write(source, "conftest.py", "pytest_plugins='puzzle'\n")
+    write(
+        installed,
+        "puzzle-1.0.dist-info/METADATA",
+        "Metadata-Version: 2.2\nName: puzzle\nVersion: 1.0\n",
+    )
+    write(
+        installed,
+        "puzzle-1.0.dist-info/entry_points.txt",
+        "[pytest11]\npuzzle=puzzle.fixture_plugin\n",
+    )
+    # Autoloading an unrelated installation would abort pytest.
+    write(
+        installed,
+        "extra-1.0.dist-info/METADATA",
+        "Metadata-Version: 2.2\nName: extra\nVersion: 1.0\n",
+    )
+    write(
+        installed,
+        "extra-1.0.dist-info/entry_points.txt",
+        "[pytest11]\nextra=unrelated_module\n",
+    )
+    write(
+        installed, "unrelated_module.py", "raise RuntimeError('Unexpected autoload')\n"
+    )
+    env = {
+        "PATH": os.defpath,
+        "PYTHONPATH": os.pathsep.join((str(source), str(installed))),
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "HOME": str(tmp_path),
+    }
+    request = package.detect_plugins(source)
+
+    def offline_query(*args, **kw):
+        # Only substitute the private install directory in the worker script.
+        assert args[:3] == ("python", "-I", "-c") and args[3] == package.PLUGIN_QUERY
+        query = args[3].replace("'/tmp/installed'", repr(str(installed)))
+        return subprocess.run(
+            [sys.executable, "-I", "-B", "-c", query, args[4]],
+            cwd=source,
+            env=env,
+            timeout=20,
+            capture_output=True,
+            check=True,
+        )
+
+    prep = []
+    options = package.pytest_options(offline_query, (), request, [], prep)
+    assert options == ["-p", "puzzle"] and prep[0]["record"]["metadata"] == [
+        {},
+        {"puzzle": ["puzzle.fixture_plugin"]},
+    ]
+    for enabled in (False, True):
+        path = tmp_path / ("active.xml" if enabled else "inactive.xml")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-P",
+                "-B",
+                "-m",
+                "pytest",
+                "-p",
+                "no:cacheprovider",
+                "-q",
+                *(options if enabled else []),
+                "--junitxml=" + str(path),
+            ],
+            cwd=source,
+            env=env,
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+        xml = ElementTree.fromstring(path.read_bytes())
+        assert len(xml.findall(".//testcase")) == 1
+        assert len(xml.findall(".//error")) == int(not enabled)
+        assert proc.returncode == int(not enabled)
