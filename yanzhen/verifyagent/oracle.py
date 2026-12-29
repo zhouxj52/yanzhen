@@ -98,9 +98,26 @@ def operation_gaps(contract: GenericContract, trace: list[dict], target=None) ->
     missing = set(contract.constraints.required_actions) - completed_kinds
     if missing:
         assertions.append({"assertion_id": "required_actions", "verdict": "blocked", "reason": "Required actions were not executed", "missing": sorted(missing), "evidence_ids": []})
+    # Two separately approved reads can have the same method and address.
+    # Never credit a failed repeat with the first read. Older protocols keep
+    # their original coverage representation for independent offline review.
+    from .openapi_receipt import TOOL as OPENAPI_DESCRIPTION
+    ordered = any(
+        t["action"].get("kind") == "http_request"
+        and t["action"].get("value") == OPENAPI_DESCRIPTION
+        for t in trace
+    )
+    if ordered:
+        prefix = "c" + contract.id.removeprefix("req-") + "_"
     for index,required in enumerate(contract.constraints.required_operations):
         fields={k:v for k,v in required.model_dump().items() if v is not None}
         def matches(action):
+            if ordered and (
+                index > 1 or action.get("value") != OPENAPI_DESCRIPTION
+                or action.get("id") != prefix + ("read", "repeat")[index]
+                or action.get("depends_on") != ([prefix + "read"] if index else [])
+            ):
+                return False
             for key,value in fields.items():
                 actual=action.get(key)
                 if key=='url' and target is not None:
@@ -112,7 +129,8 @@ def operation_gaps(contract: GenericContract, trace: list[dict], target=None) ->
                         return False
                 if not same(actual,value):return False
             return True
-        if not any(row.get('ok') and matches(row['action']) for row in trace):
+        candidates = trace[index:index + 1] if ordered else trace
+        if not any(row.get('ok') and matches(row['action']) for row in candidates):
             assertions.append({'assertion_id':'required_operation_'+str(index),'verdict':'blocked','reason':'Required business operation was not witnessed','required_operation':fields,'evidence_ids':[]})
     return assertions
 

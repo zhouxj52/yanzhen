@@ -12,6 +12,7 @@ from ..verifyagent.schema import Strict, digest
 from ..verifyagent.security import Redactor
 from .obligations import FORMAL, NORM, SECRET
 from .basis import technical
+from .authored_sections import feature_items, hidden_lines, paragraphs
 from .web_discovery import local_path
 
 
@@ -143,6 +144,29 @@ def reading_priority(path, title, raw):
     return "context"
 
 
+def _passages(path, doc):
+    # A single deployment bullet used to discard all neighbouring product
+    # features. Only recover authored siblings from such mixed lists. Keep
+    # formal requirements and the boundaries of previously readable text.
+    hidden = hidden_lines(doc)
+    for offset, title, raw in paragraphs(doc, hidden):
+        category = reading_priority(path, title, raw)
+        if (
+            category == "background"
+            and _ENGINEERING.search(raw)
+            and not any(n in hidden for n in range(offset, offset + raw.count("\n") + 1))
+        ):
+            items = list(feature_items(offset, title, raw))
+            if items:
+                for n, item in items:
+                    kind = reading_priority(path, title, item)
+                    if re.fullmatch(r"[-*+]\s+\[[^]]+]\([^)]+\)", item):
+                        kind = "reference"
+                    yield n, title, item, kind
+                continue
+        yield offset, title, raw, category
+
+
 def blocks(scope):
     for i in scope.report["obligations"]:
         if i["origin"] == "operator":
@@ -152,7 +176,6 @@ def blocks(scope):
     ignored = scope.report["design_context"] = []
     seen = {}
     for path, doc in scope.docs.items():
-        title = ""
         if not safe(path):
             continue
         if (
@@ -177,19 +200,11 @@ def blocks(scope):
                 start = item["line"]
                 intervals.update(range(start, start + item["text"].count("\n") + 1))
                 yield dict(path=path, **item)
-        cursor = 0
-        offset = 1
-        for match in re.finditer(r"(?m)^[^\n]+(?:\n(?!\s*$)[^\n]+)*", doc):
-            raw = match[0]
-            offset += doc.count("\n", cursor, match.start())
-            cursor = match.start()
-            if raw.startswith("#"):
-                title = raw.splitlines()[0][:120]
+        for offset, title, raw, category in _passages(path, doc):
             if offset in intervals and all(
                 line in intervals for line in range(offset, offset + raw.count("\n") + 1)
             ):
                 continue
-            category = reading_priority(path, title, raw)
             if path.endswith(".feature") and re.search(
                 r"(?i)password|token|secret|credential|密钥|密码", raw
             ):

@@ -850,6 +850,9 @@ async def discover(scope, origin, ui, library=(), *, state=None, target=None):
                 "library",
             )
         return scope.finish()
+    from . import documented_openapi
+
+    documented_openapi.register(scope)
     async with httpx.AsyncClient(
         base_url=origin, trust_env=False, follow_redirects=False, timeout=8
     ) as client:

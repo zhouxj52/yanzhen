@@ -16,6 +16,7 @@ from .repository import path
 from .collection_scope import pagination
 from .pointers import json_pointer, count_rows
 from .response_json import http_payload, response_json
+from .openapi_receipt import TOOL as OPENAPI_DESCRIPTION
 from .bindings import materialize
 from .sessions import cookies, api_headers, browser_cookies, browser_state, scoped_api_auth
 
@@ -79,10 +80,17 @@ class ToolExecutor:
             headers[self.target.namespace_header] = self.namespace
         return headers
 
-    async def request(self, actor: str, method: str, url: str, body=None, *, creation=None):
+    async def request(self, actor: str, method: str, url: str, body=None, *, creation=None, description=False):
         if method not in {"GET", "HEAD"} and not self.allow_mutations:
             raise PolicyError("This write requires explicit action approval")
         bound = getattr(self, "bindings", False) is True
+        if description:
+            from .openapi_receipt import PATH, summarize
+            from .projects import MANAGED_ORIGINS
+            if (not bound or actor != "anonymous" or method != "GET" or body is not None
+                    or creation is not None or self.policy.base_origin not in MANAGED_ORIGINS
+                    or self.policy.path_prefix != "/" or not PATH.fullmatch("/" + url)):
+                raise PolicyError("规范检查只允许隔离环境中的同源匿名读取")
         if creation is not None:
             from .projects import MANAGED_ORIGINS
             if (not bound or self.policy.base_origin not in MANAGED_ORIGINS
@@ -107,12 +115,20 @@ class ToolExecutor:
                     extra.update(api_headers(self.target,actor))
                 if urlsplit(checked).path.startswith("/api/") and (method in ("GET","POST") or creation is not None):
                     extra.update(scoped_api_auth(self.target,actor))
+            if description:
+                # Reconfirm without the first response's cookies, including a
+                # session silently set during a redirect. Never follow redirects.
+                self.clients[actor].cookies.clear()
+                extra["Cache-Control"] = "no-cache"
             async with self.clients[actor].stream(method, checked, json=body, headers=extra) as response:
                 data = bytearray()
                 async for chunk in response.aiter_bytes():
                     data.extend(chunk)
                     if len(data) > 131072:
                         raise PolicyError("HTTP response exceeds 128 KiB")
+                if description:
+                    summary = summarize(data, response.headers.get("content-type", ""), "/" + url, response.status_code, self.current_action)
+                    return dict(status=response.status_code, body=summary, url=checked, method=method, representation=OPENAPI_DESCRIPTION)
                 if response.status_code == 422 and response.headers.get("X-YZ-Invocation-Error") == "1":
                     from .projects import MANAGED_ORIGINS
                     if self.policy.base_origin in MANAGED_ORIGINS and checked == self.policy.base_origin + "/invoke":
@@ -386,6 +402,10 @@ class ToolExecutor:
         from .oracle import same
         if a.kind == "http_request":
             scope = {}
+            if a.value == OPENAPI_DESCRIPTION:
+                if a.retries or a.locator or "{{" in a.url:
+                    raise PolicyError("规范检查不允许重试、替换或额外操作")
+                scope["description"] = True
             if isinstance(a.value,dict) and "collection_write" in a.value:
                 if "creation" in a.value:
                     if not isinstance(a.value["creation"],str) or not re.fullmatch("[0-9a-f]{64}",a.value["creation"]):
@@ -441,6 +461,9 @@ class ToolExecutor:
                     and e.provenance["row_count"]["marker"]==a.json_body.get(e.provenance["row_count"]["field"]) for e in prior)):
                     raise ValueError("写入前未证实测试记录不存在")
             result = await self.request(a.actor, a.method, self.resolve(a.url, a.actor), a.json_body, **scope)
+            if scope.get("description") and result["body"]["state"] == "unsupported":
+                self.evidence("http_response", result, a.id)
+                raise ValueError("规范包含未支持的 YAML 表达或无可核对的 HTTP 操作")
             if self.bindings and a.id != self.response_terminal and not 200 <= result["status"] < 300:
                 self.evidence("http_response", result, a.id)
                 raise ValueError("目录操作未成功，HTTP " + str(result["status"]))

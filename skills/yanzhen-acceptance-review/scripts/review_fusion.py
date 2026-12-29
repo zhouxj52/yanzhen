@@ -1495,6 +1495,195 @@ def verify_blocked_observation(
     )
 
 
+_DESCRIPTION = "openapi-description/1"
+_DESCRIPTION_PATH = re.compile(
+    r"/(?:(?:[Aa][Pp][Ii](?:s|-docs)?|docs?|specs?|schemas?|swagger|openapi|"
+    r"public|v[0-9]{1,3})/)*(?:openapi|swagger|spec|schema)\.(?:json|ya?ml)"
+)
+
+
+def review_description_source(case):
+    refs = case.get("basis", [])
+    check(len(refs) == 1 and isinstance(case.get("description"), dict), "规范原文缺失")
+    ref = refs[0]
+    text = ref["quote"]
+    check(isinstance(text, str) and re.fullmatch(r"req-[1-9][0-9]*", case["id"]),
+          "规范用例编号或原文错误")
+    # Rebuild discovery's sentence boundary escaping. The complete citation
+    # remains in the journal even where the human-readable summary is short.
+    def summary(value):
+        return re.sub(
+            r"[。！？；]|[.!?;](?=\s|$)",
+            lambda m: f"\\u{ord(m[0]):04x}",
+            value.replace("\n", " ").replace("\r", " "),
+        ).strip()[:340]
+    releases = re.findall(
+        r"(?i)\bOpenAPI[ \t]+v?(3\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?)"
+        r"(?![\w.+-]|\.[0-9])", text,
+    )
+    paths = [p.removesuffix(".") for p in re.findall(r"\bGET[ \t]+(/[^\s\x60)\]，。；]+)", text)]
+    check(
+        len(paths) == len(releases) == 1 and _DESCRIPTION_PATH.fullmatch(paths[0])
+        and re.search(r"(?i)\b(?:serves?|returns?|exposes?|provides?|available|accessible|"
+                      r"retrieve[sd]?|fetch(?:es)?|obtain(?:ed)?)\b|获取|返回|提供|访问", text)
+        and not re.search(
+            r"(?i)\b(?:future|preview|examples?|planned|deprecated|unsupported|obsolete|proposed|"
+            r"todo|draft|not|without|never|if|may|might|disabled|redirects?|instead|"
+            r"auth(?:entication|orization)?|authenticated|login|secret|password|token|credentials?|"
+            r"removed|previously|no longer|unavailable|requires?|private)\b|"
+            r"示例|计划|不(?:能|支持|可|提供|再|允许)|草案|待实现|弃用|未实现|认证|登录|密钥|重定向|可能"
+            r"|://|(?m:^\s{4})|<[^>]*>|\b(?:POST|PUT|PATCH|DELETE|HEAD)\s+/", text,
+        )
+        and len(text) <= 1200 and len(releases[0]) <= 32
+        and not ref.get("origin") and re.fullmatch("[a-f0-9]{64}", ref["sha256"])
+        and 0 < ref["line"] <= ref["end"] == ref["line"] + text.count("\n")
+        and case["goal"] == f"匿名读取并复读 GET {paths[0]}，核对 OpenAPI {releases[0]} 版本和基础文档结构"
+        and case["requirement"] == (
+            f"【验收{int(case['id'][4:]):02d}】" + summary(case["goal"]) + "，依据「" + summary(text) + "」。"
+        )
+        and case["description"] == dict(
+            protocol=_DESCRIPTION, path=paths[0], release=releases[0], source=digest(text)
+        ),
+        "规范地址、版本与独立引文不符",
+    )
+    return paths[0], releases[0]
+
+
+def review_description_observation(row, action, path, base):
+    """Check the sealed projection. Full YAML and private example values stay out of exports."""
+    proof = row["body"]
+    status = row["status"]
+    required = {"format", "media", "state", "sha256", "bytes", "binding"}
+    kind = "json" if path.endswith(".json") else "yaml"
+    check(
+        set(row) == {"body", "status", "method", "url", "representation"}
+        and row["representation"] == _DESCRIPTION and row["url"] == base + path
+        and row["method"] == "GET" and type(status) is int and 100 <= status <= 599
+        and isinstance(proof, dict) and required <= set(proof)
+        and proof["format"] == kind and proof["media"] in ("yaml", "json", "plain", "other")
+        and type(proof["bytes"]) is int and 0 <= proof["bytes"] <= 131072
+        and re.fullmatch("[a-f0-9]{64}", proof["sha256"])
+        and proof["binding"] == digest([
+            _DESCRIPTION, action, path, status, {k: v for k,v in proof.items() if k != "binding"}
+        ]),
+        "规范响应、请求或原件摘要不匹配",
+    )
+    if status != 200:
+        states = ("http",)
+    elif proof["media"] not in (kind, "plain"):
+        states = ("media",)
+    else:
+        states = ("invalid", "unsupported", "observed")
+    check(proof["state"] in states, "规范解析状态与 HTTP 结果不符")
+    if proof["state"] == "observed":
+        required.update(("version", "series", "api_version_sha256", "title_sha256", "routes", "operations", "responses"))
+        check(
+            required == set(proof) and proof["bytes"] > 0 and len(proof["version"]) <= 32
+            and re.fullmatch(r"3\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", proof["version"])
+            and proof["series"] == proof["version"].rsplit(".", 1)[0]
+            and all(re.fullmatch("[a-f0-9]{64}", proof[k])
+                    for k in ("api_version_sha256", "title_sha256"))
+            and type(proof["routes"]) is type(proof["operations"]) is type(proof["responses"]) is int
+            and 0 < proof["routes"] <= proof["bytes"]
+            and 0 < proof["operations"] <= 8 * proof["routes"]
+            and proof["operations"] <= proof["responses"] <= proof["bytes"],
+            "规范结构或版本观察不完整",
+        )
+    else:
+        check(set(proof) == required, "未解析规范不能提供版本证据")
+
+
+def verify_descriptions(plan, bundle, report, proof):
+    cases = {
+        row["id"]: row for row in bundle.get("discovery", {}).get("basis", [])
+        if isinstance(row, dict) and row.get("kind") == "openapi-description"
+    }
+    scenarios = plan.get("scenarios") or {}
+    for cid, scenario in scenarios.items():
+        if any(a.get("kind") == "http_request" and a.get("value") == _DESCRIPTION
+               for a in scenario.get("actions", [])):
+            check(cid in cases, "规范动作未绑定独立文档")
+    for row in report["trace"]:
+        if row["action"]["kind"] == "http_request" and row["action"].get("value") == _DESCRIPTION:
+            check(row["contract_id"] in cases, "规范响应脱离独立依据")
+    if not cases:
+        return
+    contracts = {c["id"]: c for c in bundle["contracts"]}
+    base = plan["target"]["base_url"].rstrip("/")
+    check(re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", base), "规范入口越过隔离环境")
+    for cid, row in cases.items():
+        path, release = review_description_source(row)
+        ref = row["basis"][0]
+        if "automation" in plan:
+            sources = plan["automation"]["discovery"]["obligations"]
+            bound = [v for v in sources if v["origin"] in ("semantic", "repository")
+                     and v.get("path") == ref["path"] and v.get("line") == ref["line"]
+                     and v["text"] == ref["quote"]]
+            check(row.get("obligation") == (bound[0]["id"] if bound else None)
+                  and (not bound or row["obligation"] in row["links"]),
+                  "规范原文关联缺失或绑定错误")
+        if cid not in contracts:
+            check(cid not in scenarios, "未规划的规范动作")
+            continue
+        contract = contracts[cid]
+        actions = scenarios[cid]["actions"]
+        ids = row["steps"]
+        check(
+            len(ids) == len(set(ids)) == len(actions) == 2
+            and ids == ["c" + cid.removeprefix("req-") + "_" + name for name in ("read", "repeat")]
+            and row["actors"] == ["anonymous"]
+            and all(a["kind"] == "http_request" and a["method"] == "GET"
+                    and a["actor"] == "anonymous" and a["json_body"] is None
+                    and a.get("retries") == 0 and a.get("locator") is None and a.get("value") == _DESCRIPTION
+                    and a["url"] == path[1:] and a["depends_on"] == ids[:i] and a["id"] == ids[i]
+                    for i,a in enumerate(actions)),
+            "规范必须绑定同一地址的两次独立匿名读取",
+        )
+        version = "/body/" + ("version" if release.count(".") == 2 else "series")
+        probes, rules = contract["probes"], contract["postconditions"]
+        check(
+            len(probes) == len(rules) == 4
+            and len({p["id"] for p in probes}) == 4
+            and all(p["source_type"] == "response" and p["actor"] == "anonymous"
+                    and p["pointer"] == (version if i % 2 else "/status")
+                    and p["phase"] == ("checkpoint" if i < 2 else "after")
+                    and p.get("after_action_id") == (ids[0] if i < 2 else None)
+                    and rule["id"] == p["id"] == rule["left"] and rule.get("right_probe") is None
+                    and rule["op"] == ("eq" if i % 2 else "number_eq")
+                    and rule["expected"] == (release if i % 2 else 200)
+                    and rule["source"]["basis"] == "assumption"
+                    and rule["source"]["quote"] == row["requirement"]
+                    for i, (p, rule) in enumerate(zip(probes, rules))),
+            "规范的响应、版本、状态或依据等级被替换",
+        )
+        rows = [t for t in report["trace"] if t["contract_id"] == cid]
+        check(
+            0 < len(rows) <= 2 and [t["action"] for t in rows] == actions[:len(rows)]
+            and all(t["ok"] for t in rows[:-1]) and (not rows[-1]["ok"] or len(rows) == 2)
+            and len({t["evidence_id"] for t in rows}) == len(rows),
+            "规范执行缺失终态、复用了同一步或顺序错误",
+        )
+        for t in rows:
+            aid = t["action"]["id"]
+            extra = [v for v in proof.values() if v["contract_id"] == cid
+                     and v["action_id"] == aid and v["source_type"] == "http_response"]
+            if not t["ok"] and not extra:
+                error = t.get("error") or {}
+                check(
+                    error.get("type") and error.get("message") and t["observed_value"] is None
+                    and not re.match(r"目录操作未成功，HTTP |规范包含未支持的", error["message"]),
+                    "异常读取缺少失败原件",
+                )
+                continue
+            check(len(extra) == int(not t["ok"]), "规范响应重复或缺失")
+            observed = extra[0]["observed_value"] if extra else t["observed_value"]
+            review_description_observation(observed, aid, path, base)
+            blocked = observed["body"]["state"] == "unsupported" or (
+                aid == ids[0] and not 200 <= observed["status"] < 300
+            )
+            check(t["ok"] is not blocked, "规范异常被替换为有效观测")
+
+
 def verify_web(raw, plan, status):
     m, w = unpack(BytesIO(raw))
     b, r = w["contract.json"], w["report.json"]
@@ -1549,6 +1738,7 @@ def verify_web(raw, plan, status):
             == digest({k: v for k, v in e.items() if k != "content_hash"}),
             "证据被改写",
         )
+    verify_descriptions(plan, b, r, proof)
     seen = {}
     used = set()
     catalog = b.get("discovery", {}).get("catalog")
