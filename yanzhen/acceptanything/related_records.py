@@ -65,7 +65,7 @@ def object_location(row):
     if not (
         row.get("status") == "executed"
         and action.get("kind") == "create"
-        and action.get("source") in {"blank_form", "new_draft"}
+        and action.get("source") in {"blank_form", "new_draft", "structured_form"}
         and (row.get("form_proof") or {}).get("payload_checked") is True
         and marker
         and re.fullmatch(MARK, marker)
@@ -109,7 +109,7 @@ def lineage(steps, records, actor):
         if (
             row["status"] != "executed"
             or action.get("kind") != "open"
-            or action.get("source") in {"inventory", "created_record"}
+            or action.get("source") in {"inventory", "created_record","observed_page"}
             or not CREATE.search(action["path"])
             or row["http"] != 200
         ):

@@ -18,7 +18,7 @@ from playwright.async_api import Error as BrowserError
 from pydantic import Field, StrictInt
 
 from .. import store
-from . import agenda, planning_context
+from . import agenda, planning_context, structured_forms
 from ..verifyagent.executor import ToolExecutor
 from ..verifyagent.planning import ModelClient
 from ..verifyagent.pointers import count_rows
@@ -53,6 +53,10 @@ class PilotDecision(PilotMove):
 
 class AgendaDecision(PilotDecision):
     defer: list[agenda.Pause] = Field(strict=True)
+
+
+class FormDecision(AgendaDecision):
+    selections: list[structured_forms.Selection] = Field(strict=True)
 
 
 def stopped(move, row):
@@ -128,6 +132,7 @@ def mandate(discovery, target, *, detailed=False):
         **({"observation_version": 1} if detailed and (
             discovery.get("reference_data") or discovery.get("test_identities")
             or discovery.get("blueprints")) else {}),
+        **({"structured_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"agenda_version": 1} if detailed and discovery.get("draft_version")==2 and discovery.get("blueprints") else {}),
         **({"turn_window_s": 900} if detailed and discovery.get("blueprints") else {}),
         **({"field_recheck": 1} if detailed and discovery.get("reference_data") else {}),
@@ -520,7 +525,7 @@ class Explorer:
         # Old sealed policies must never silently acquire new tools.
         self.reader = None
         self.created_records, self.trail = {}, None
-        for version in ("agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
+        for version in ("structured_version","agenda_version","turn_window_s", "stop_scope", "context_version", "role_recheck", "notice_version", "field_recheck", "observation_version"):
             if version not in policy:
                 current.pop(version, None)
         if "record_version" not in policy:
@@ -664,6 +669,9 @@ class Explorer:
         entry = self.policy.get("session_entry") or {}
         verified = entry.get("path") if entry.get("actor") == self.actor and self.actor != "anonymous" else None
         for o in candidates(markup, address, verified_entry=verified):
+            if self.policy.get("structured_version")==1 and o["kind"]=="create":
+                # For new plans the static scan cannot authorize a form POST.
+                continue
             if not all(
                 public_label(o.get(key, ""), self.tool.redact)
                 for key in ("label", "path", "field")
@@ -754,6 +762,8 @@ class Explorer:
             if self.policy.get("reference_data"):
                 from . import prepared_forms
                 forms.extend(await prepared_forms.discover(page,self.policy["reference_data"],self.actor,fields=self.policy.get("field_recheck")==1))
+            if self.policy.get("structured_version")==1:
+                forms.extend(await structured_forms.discover(page,current_url,self.actor,self.tool.redact))
             links=await blank_forms.linked_records(page,{k:v for k,v in self.markers.items() if not counts[k]})
             for key, values in links.items():
                 if values:
@@ -944,7 +954,13 @@ class Explorer:
             )
             require(await page.locator(act["edit"]).count() == 1, "控件定位不唯一")
             prepared = act.get("source") == "prepared_form"
-            if prepared:
+            structured = act.get("source") == "structured_form"
+            if structured:
+                require(self.policy.get("structured_version")==1 and kind=="create" and not act["extra"],
+                        "未授权该结构化表单")
+                choices=[structured_forms.Selection.model_validate(x) for x in r["move"]["selections"]]
+                permit, fields = await structured_forms.fill(page,act,self.actor,marker,tool.redact,choices)
+            elif prepared:
                 from . import prepared_forms
                 require(kind == "create" and not act["extra"], "准备操作范围变化")
                 submitted = {} if self.policy.get("field_recheck")==1 else None
@@ -956,7 +972,7 @@ class Explorer:
             if kind == "create":
                 destination=tool.policy.validate(act["path"])
                 from . import blank_forms
-                if prepared:
+                if prepared or structured:
                     tool.form_payload_guard = permit
                 if act.get("source") in {"blank_form", "new_draft"}:
                     from . import related_records
@@ -992,8 +1008,10 @@ class Explorer:
                     require(result is not None, "表单回执缺失")
                     r["http"] = result.status
                     require(200 <= result.status < 400, "表单未受理")
-                    if act.get("source") in {"blank_form", "new_draft", "prepared_form"}:
+                    if act.get("source") in {"blank_form", "new_draft", "prepared_form", "structured_form"}:
                         r["form_proof"]=blank_forms.proof(act,self.actor,marker,result.status)
+                        if structured:
+                            r["structured_fields"]=fields
                         if prepared and submitted:
                             r["submitted_fields"]=submitted
             finally:
@@ -1050,6 +1068,7 @@ class Explorer:
         start = len(j["steps"])
         scoped_stop = self.policy.get("stop_scope") == 1
         agenda_active = self.policy.get("agenda_version")==1
+        form_active = self.policy.get("structured_version")==1
         parked = {}
         # Retain one route back to a form the model saw and left. A link must
         # still be offered by a fresh snapshot. We never synthesize a URL.
@@ -1374,6 +1393,8 @@ class Explorer:
                     prompt["instruction"] += agenda.GUIDE
                     prompt["evidence"]["prior_trials"]=j.get("prior_trials", [])
                     prompt["evidence"]["seen_pages"]=agenda.seen_pages(j["steps"])
+                if form_active:
+                    prompt["instruction"] += structured_forms.GUIDE
                 j.setdefault("instructions",prompt["instruction"])
             row = {
                 "actor": self.actor,
@@ -1403,7 +1424,7 @@ class Explorer:
             started = time.monotonic()
             try:
                 answer = await self.model.complete(
-                    "autonomous_business", prompt, AgendaDecision if agenda_active else PilotDecision if detailed else PilotMove
+                    "autonomous_business", prompt, FormDecision if form_active else AgendaDecision if agenda_active else PilotDecision if detailed else PilotMove
                 )
                 require(
                     safe(answer.purpose)
@@ -1421,6 +1442,8 @@ class Explorer:
                                 "尚有目标缺少业务尝试，不能以已观察结束整批")
                 if detailed:
                     reason=stopped(answer,row)
+                    if form_active:
+                        structured_forms.selected(public[answer.choice-1] if answer.choice else {},answer.selections)
                     if agenda_active:
                         deferred = agenda.pauses(answer, active_goals, row["call"], self.tool.redact)
                         if deferred:

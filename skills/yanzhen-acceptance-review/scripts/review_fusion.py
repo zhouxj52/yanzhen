@@ -3777,7 +3777,7 @@ def review_related_records(policy, step, prior):
     writes = {}
     for r in prior:
         a = r.get("action", {})
-        if (r["status"] == "executed" and a.get("source") in ("blank_form", "new_draft")
+        if (r["status"] == "executed" and a.get("source") in ("blank_form", "new_draft","structured_form")
                 and a["kind"] == "create" and r["form_proof"]["payload_checked"] is True):
             path = r["after"]["path"]
             if (re.fullmatch(r"/[a-zA-Z][\w/-]*/?", path)
@@ -3801,7 +3801,7 @@ def review_related_records(policy, step, prior):
                            and (r.get("action") or {}).get("kind") != "switch"), None)
             check(before and owner == step["actor"] and option["arrived"] == before["call"]
                   and before["status"] == "executed" and before["action"]["kind"] == "open"
-                  and before["action"].get("source") not in ("inventory","created_record")
+                  and before["action"].get("source") not in ("inventory","created_record","observed_page")
                   and before["http"] == 200 and before["before"]["path"].rstrip("/") == record
                   and before["action"]["path"].startswith(record + "/")
                   and re.search("(?i)/(?:create|new|add)(?:[-/][a-z][a-z_-]*)?/?$",before["action"]["path"])
@@ -3932,8 +3932,119 @@ def review_server_table(policy,step,known):
     check(trace["state"]==verdict,"服务器返回的标记缺少独立复读或空白对照")
 
 
+def review_structured_choice(step,opt):
+    # Never trust a submitted shape/digest alone. Resolve semantic field roles and
+    # option ordinals from the reviewed public form, without reusing runner code.
+    check(set(opt)=={"kind","source","method","entry","path","label","actor","inputs","field",
+               "csrf","encoding","slot","shape"} and opt["shape"]==digest({k:v for k,v in opt.items()
+                 if k not in ("shape","slot")}) and type(opt["csrf"]) is bool
+          and opt["kind"]=="create" and opt["method"]=="post"
+          and opt["actor"]==step["actor"]==step["before"]["actor"] and not step["before"].get("identity_prompt")
+          and opt["entry"]==step["before"]["path"] and re.fullmatch("R[1-9][0-9]*",opt["slot"])
+          and opt["encoding"] in ("multipart/form-data","application/x-www-form-urlencoded")
+          and re.fullmatch(r"(?i)(?:save|add|create|new)(?: (?:new )?[a-z]{2,24}){0,2}|(?:保存|新增|新建|创建)[一-龥]{0,10}",opt["label"]),
+          "未绑定的新建表单")
+    forbidden=r"(?i)admin|secret|credential|user|invite|auth|access|payment|billing|grant|role|price|privilege|checkout|password|status|owner|recipient|webhook|mail|publish|import|export|delete|remove|logout|activate|install|configuration|token|dispatch|upload|subscribe|external|refund|redirect|account"
+    route=r"(?i)(?:add|create|new)(?:[-_][a-z][\w-]{0,18})?"
+    bases=[]
+    for path in (opt["entry"],opt["path"]):
+        stem,_,last=path.rstrip("/").rpartition("/")
+        base=stem if re.fullmatch(route,last) else path.rstrip("/")
+        check(path.startswith("/") and "//" not in path and len(path)<=159
+              and not re.search(forbidden,path) and (not base or surface_safe(base)),"未批准的表单路径")
+        bases.append(base)
+    check((opt["entry"]==opt["path"] or bases[0] and bases[0]==bases[1])
+          and not re.search(forbidden,opt["label"])
+          and (re.fullmatch(route,opt["entry"].rstrip("/").split("/")[-1])
+               or re.match(r"(?i)^(?:add|create|new)\b|^新增|^新建|^创建",opt["label"])),
+          "新建意图或写入目标不符")
+    fields=set()
+    primary=[]
+    for item in opt["inputs"]:
+        name=item["field"]
+        typ=item["type"]
+        part=name.rstrip("]").split("[")[-1]
+        common={"field","type","required"}
+        check(name.lower() not in fields and type(item["required"]) is bool and not re.search(forbidden,name)
+              and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,39}(?:\[[a-zA-Z][a-zA-Z0-9_-]{0,31}\])*",name),
+              "表单字段重复或未获允许")
+        fields.add(name.lower())
+        if typ=="select":
+            check(set(item)==common|{"default","count","options_hash","values"}
+                  and re.fullmatch(r"(?i)(?:[a-z]{2,16}[_-])?(?:categor(?:y|ies)|format|type|track|lang(?:uage)?|locale|colour|color|priority|kind|size|difficulty)(?:[_-]?id)?",part)
+                  and re.fullmatch("[0-9a-f]{64}",item["options_hash"])
+                  and type(item["values"]) is list and positive_id(item["count"])
+                  and len(set(item["values"]))==len(item["values"])==item["count"]
+                  and all(re.fullmatch("[0-9a-f]{64}",x) for x in item["values"])
+                  and positive_id(item["default"]) and item["default"]<=item["count"],"候选列表有误")
+        elif typ=="number":
+            check(set(item)==common|{"value"}
+                  and re.fullmatch("(?i)count|slot_count|duration|minutes|length|capacity|quantity|estimate|points|ordinal|position|sort_order|sequence|limit",part)
+                  and re.fullmatch("[1-9][0-9]{0,3}",item["value"]) and int(item["value"])<=1440,"表单数字越界")
+        else:
+            main=bool(re.fullmatch("(?i)name|title|label|summary|subject|caption|heading",part))
+            content=bool(re.fullmatch("(?i)body|text|content|note[s]?|description|abstract|details?|summary|message|caption|short_description",part))
+            check(set(item)==common and ((typ=="marker" and main) or (typ=="detail" and item["required"] and content)
+                  or (typ=="blank" and not item["required"] and (main or content))),"内容字段不合法")
+            if typ=="marker":primary.append(name)
+    check(primary==[opt["field"]],"新建表单必须恰有一个标记")
+
+
+def review_structured_fields(policy,step):
+    enabled="structured_version" in policy
+    if enabled:
+        check(type(policy["structured_version"]) is int and policy["structured_version"]==1
+              and policy.get("form_version")==policy.get("agenda_version")==1,
+              "未知的多字段提交授权")
+    for opt in step["choices"]:
+        if opt.get("source")=="structured_form":
+            check(enabled,"未授权多字段提交")
+            review_structured_choice(step,opt)
+        if enabled and opt["kind"]=="create":
+            check(opt.get("source") in {"blank_form","prepared_form","new_draft","structured_form"},
+                  "静态页面线索不能作为写入依据")
+    move=step.get("move") or {}
+    a=step.get("action") or {}
+    structured=a.get("source")=="structured_form"
+    if not enabled:
+        check("selections" not in move and not structured and "structured_fields" not in step,
+              "未授权的表单字段")
+        return
+    if move:
+        check(type(move.get("selections")) is list,"缺少选项编号")
+    if not structured or "form_proof" not in step:
+        check("structured_fields" not in step and (not move.get("selections")
+              or step["status"]=="blocked" or structured and step["status"]=="dispatched"),
+              "非表单操作出现已提交字段")
+        return
+    check(a in step["choices"] and digest(a)==digest(numbered(step["choices"],move["choice"]))
+          and re.fullmatch("qa-[0-9a-f]{16}",step["marker"]),"多字段操作未获本次授权")
+    chosen={}
+    for pick in move["selections"]:
+        n,k=pick["field"],pick["option"]
+        spec=numbered(a["inputs"],n)
+        check(set(pick)=={"field","option"} and positive_id(n) and n not in chosen and spec["type"]=="select"
+              and positive_id(k) and k<=spec["count"],"多字段选择越界或复用")
+        chosen[n]=k
+    marker=step["marker"]
+    values=[]
+    picks=[]
+    for n,item in enumerate(a["inputs"],1):
+        typ=item["type"]
+        if typ=="select":
+            k=chosen.get(n,item["default"])
+            picks.append(dict(field=n,option=k,via="model" if n in chosen else "default"))
+            values.append(numbered(item["values"],k))
+        else:
+            value={"marker":marker,"detail":"d-"+marker[3:],"number":item.get("value"),"blank":""}[typ]
+            values.append(digest([item["field"],value]))
+    check(digest(step.get("structured_fields"))==digest(dict(actor=step["actor"],shape=a["shape"],
+          marker=digest(marker),values=values,picks=picks)),"实际提交字段和模型选择不一致")
+
+
 def review_form_options(policy, step, known):
     """Check server receipt, selected marker and the public, value-free form record."""
+    review_structured_fields(policy,step)
     enabled = "form_version" in policy
     if enabled:
         check(type(policy["form_version"]) is int and policy["form_version"]==1
@@ -4003,8 +4114,8 @@ def review_form_options(policy, step, known):
     if "submitted_fields" in step:
         check(typ=="prepared_form" and "selection" in act and "form_proof" in step,
               "未提交的表单出现字段证明")
-    if "form_proof" in step or (typ in ("blank_form","new_draft","prepared_form") and step["status"]=="executed"):
-        check(enabled and typ in ("blank_form","new_draft","prepared_form") and act in step["choices"]
+    if "form_proof" in step or (typ in ("blank_form","new_draft","prepared_form","structured_form") and step["status"]=="executed"):
+        check(enabled and typ in ("blank_form","new_draft","prepared_form","structured_form") and act in step["choices"]
               and type(step["http"]) is int and 200<=step["http"]<400
               and step["form_proof"].get("payload_checked") is True
               and step["form_proof"]==dict(status=step["http"],marker_sha256=digest(step["marker"]),
@@ -4073,7 +4184,7 @@ def verify_role_contrasts(policy, discovery, environment, j):
         act = write.get("action") or {}
         refs = write.get("refs")
         if (write["status"] != "executed" or write["actor"] != pair["source"]
-                or act.get("source") not in ("new_draft","blank_form") or act["kind"] != "create"
+                or act.get("source") not in ("new_draft","blank_form","structured_form") or act["kind"] != "create"
                 or not write.get("form_proof",{}).get("payload_checked")
                 or not refs or refs != goals.get(write["goal"]) or not set(refs) <= valid):
             continue

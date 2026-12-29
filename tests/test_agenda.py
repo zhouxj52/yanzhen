@@ -176,19 +176,22 @@ async def real_browser():
 
         async def complete(self, task, data, schema):
             self.calls.append(data)
-            assert schema is pilot.AgendaDecision
+            assert schema is pilot.FormDecision
             if len(self.calls) == 1:
                 index = next(
                     int(i)
                     for i, a in data["choices"].items()
                     if a.get("source") == "observed_page"
                 )
-                return answer(choice=index)
-            return answer(
-                choice=0,
-                defer=[],
-                state="missing_entry",
-                next_requirement="可提交的表单",
+                return schema(**answer(choice=index).model_dump(), selections=[])
+            return schema(
+                **answer(
+                    choice=0,
+                    defer=[],
+                    state="missing_entry",
+                    next_requirement="可提交的表单",
+                ).model_dump(),
+                selections=[],
             )
 
     target = Target(

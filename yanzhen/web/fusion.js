@@ -1266,6 +1266,12 @@ function explorationPanel(s) {
     '</summary><p>'+esc([r.move?.purpose,r.reason,r.http && "HTTP "+r.http,r.action?.source==="inventory" && "路由清单",r.object_receipt?(r.object_receipt.same?"对象与预期字段相符":"未确认同一对象"):r.after?.path].filter(Boolean).join(" · "))+'</p>'+
     (r.record_read?'<p>'+esc(r.record_read.slot+" · "+(readStates[r.record_read.state]||"结果未确认")+" · HTTP "+r.record_read.status+" · "+r.record_read.matches+" 个标记")+'</p>':"")+
     (r.form_proof?.payload_checked?'<p>'+esc("表单字段已核对 · "+r.form_proof.field+" · HTTP "+r.form_proof.status)+'</p>':"")+
+    (r.structured_fields?details("实际提交字段",r.action.inputs.map((i,n)=>{
+      const pick=r.structured_fields.picks.find(p=>p.field===n+1);
+      return {字段:i.field,类型:({marker:"唯一标记",detail:"合成内容",blank:"留空",select:"下拉选择",number:"数字"})[i.type],
+        ...(pick?{选项:pick.option+" / "+i.count,选择依据:pick.via==="model"?"模型选择":"表单预设"}:{}),
+        摘要:r.structured_fields.values[n]};
+    })):"")+
     (r.countercheck?'<p>'+esc("检索对照 · "+r.countercheck.object+" · "+r.countercheck.actor+" · 上次命中 "+(r.countercheck.observed??"—")+" · 待核对"+(r.countercheck.next_query==="absent"?"无匹配条件":"清空后的结果"))+'</p>':"")+
     details("依据、候选操作与前后状态",r)+'</details>').join("")+
     (j.role_contrasts||[]).map(t=>'<details><summary>'+esc(t.edge.slot+" · 身份复查 · "+
