@@ -3164,6 +3164,88 @@ def initial_actor(env):
     return "seed_admin"
 
 
+
+def verify_initial_account(env):
+    """Verify one local, explicitly chosen initial identity. It grants no business verdict."""
+    setup = env.get("onboarding") or {}
+    state = env.get("initial_account")
+    rows = [r for r in env.get("recovery", []) if any(
+        opt.get("kind") == "initial_account" for opt in r.get("options", []))]
+    if not rows and state is None and setup.get("method") != "initial_account":
+        return
+    init = env.get("flask_initialization") or {}
+    landing = env["readiness_history"][-1]["landing"]
+    path = landing["path"]
+    check(state and type(state["version"]) is int and state["version"] == 1 and state["path"] == path and landing["status"] == 200
+          and re.fullmatch(r"/(?:[a-z]{2}(?:-[A-Z]{2})?/)?(?:install(?:ation)?|setup|bootstrap|first[-_]?run|initialize)/?", path)
+          and env["environment"] == "isolated" and env["ready"] == init["response"]
+          and init["state"] == "ready" and init["isolation"] == "fresh" and init["network"] == "internal"
+          and type(init["before"]) is int and init["before"] == 0 and positive_id(init["after"])
+          and setup["state"] == state["state"] and setup["method"] == "initial_account"
+          and len(rows) <= 1, "初始化身份缺少独立服务和空库依据")
+    posts = {key: count for key, count in setup["requests"].items() if key.startswith("POST ")}
+    if not rows:
+        check(state["state"] == "blocked" and not posts and not setup.get("actor") and not setup["steps"]
+              and state["error"] == setup["error"], "初始身份没有选择记录")
+        return
+    (row,) = rows
+    (action,) = row["options"]
+    schema = action["schema"]
+    check(digest(action) == state["action"] == digest(dict(kind="initial_account", protocol=1,
+          method="POST", identity="seed_admin", path=path, attempts=1, external=False, schema=schema))
+          and row["binding"] == digest([row["observed"], row["options"]])
+          and re.fullmatch("[a-f0-9]{64}", state["before"])
+          and row["observed"] == dict(snapshot=env["snapshot"], view_sha256=state["before"],
+                application=init["container"], plan=init["plan"], database="fresh", status=200),
+          "初始账户批准内容与本轮服务不符")
+    names = {
+        "csrf": {"csrf_token","_csrf","_token","csrfmiddlewaretoken","authenticity_token"},
+        "account": {"username","user_name","login"}, "email": {"email","email_address"},
+        "first":{"first_name"}, "last":{"last_name"}, "name":{"name","full_name"},
+        "password":{"password"}, "repeat":{"password_confirm","confirm_password","password_confirmation","repeat_password"},
+        "organisation":{"affiliation","organization","organisation","company"},
+    }
+    opted_out = {"enable_tracking","tracking","send_usage_data","telemetry","allow_telemetry","enable_telemetry"}
+    bindings, skipped = schema["bindings"], schema["omitted"]
+    check(schema.keys() == {"heading","caption","submit","bindings","omitted"}
+          and re.fullmatch(r"(?i)(?:(?:create|set up) (?:the |an? )?)?(?:initial |first )?(?:admin(?:istrator)?|superuser) (?:account|user)|(?:创建|设置)?(?:初始|首个)?管理员(?:账号|账户)",schema["heading"])
+          and re.fullmatch(r"(?i)finish|complete(?: installation| setup)?|create (?:admin(?:istrator)? )?account|完成(?:安装)?|创建管理员",schema["caption"])
+          and type(schema["submit"]) is int and 0 <= schema["submit"] <= len(bindings)+len(skipped)
+          and {"csrf","email","password","repeat"} <= bindings.keys()
+          and ({"name","first","account"} & bindings.keys())
+          and ("first" in bindings)==("last" in bindings) and not {"first","name"} <= bindings.keys()
+          and all(k in names and v in names[k] for k,v in bindings.items())
+          and (not skipped or bool(set(skipped) & opted_out))
+          and all(k in opted_out and v=="unchecked" or k in {"contact_name","contact_email"} and v=="disabled"
+                  for k,v in skipped.items()), "初始账户字段、提交按钮或附加选项不符合约束")
+    if not (row.get("selection") or {}).get("choice"):
+        check(state["state"] == "not_selected" and not posts and not setup.get("actor")
+              and not setup["steps"] and "submission" not in state and "result" not in row,
+              "未选择的初始身份不得发生写入")
+        return
+    check(type(row["selection"]["choice"]) is int and row["selection"]["choice"] == 1 and row["result"] == digest(state)
+          and setup["requests"].get("GET " + path + " 200", 0) >= 1 and len(posts) <= 1
+          and all(re.fullmatch("POST "+re.escape(path)+r" \d{3}", k) and type(v) is int and v==1
+                  for k,v in posts.items()), "首次提交与选择、入口或回执不一致")
+    if state["state"] != "verified":
+        check(state["state"] == row["state"] and row["state"] in {"blocked","unconfirmed"}
+              and state["error"] == row["error"] == setup["error"] and not setup.get("actor")
+              and (not posts or state["state"]=="unconfirmed" and state["owned"] is True),
+              "初始账户失败被标成可用")
+        return
+    submission = state["submission"]
+    check(set(state)=={"version","state","path","before","action","owned","submission","comparison"}
+          and row["state"]=="selected" and state["owned"] is True
+          and type(submission["count"]) is int and submission==dict(path=path,method="POST",count=1,status=submission["status"])
+          and type(submission["status"]) is int and 200<=submission["status"]<400
+          and posts=={"POST "+path+" "+str(submission["status"]):1}
+          and setup["actor"]=="seed_admin" and setup["api_session"]=="cookies"
+          and setup["comparison_path"] != path and state["comparison"]==digest(setup["comparison"])
+          and setup["steps"]==[dict(operation="account",path=path,before=state["before"],
+                                    completed=True,submission=submission)],
+          "初始管理员缺少单次提交和独立匿名复核")
+
+
 def verify_onboarding(p):
     environment = p.get("automation", {}).get("environment") or {}
     setup = environment.get("onboarding", {})
@@ -3171,8 +3253,11 @@ def verify_onboarding(p):
         return
     method = setup.get("method", "form")
     actor = "seed_admin" if method == "declared_seed" else "member"
-    check(method in ("declared_seed", "declared_cli", "declared_artisan", "declared_console", "first_run", "form"), "未识别的身份准备方式")
-    if method == "first_run":
+    check(method in ("declared_seed", "declared_cli", "declared_artisan", "declared_console", "first_run", "initial_account", "form"), "未识别的身份准备方式")
+    if method == "initial_account":
+        verify_initial_account(environment)
+        actor = "seed_admin"
+    elif method == "first_run":
         actor = initial_actor(environment)
     elif method == "declared_artisan":
         actor = artisan_role(environment)
@@ -3205,7 +3290,7 @@ def verify_onboarding(p):
             x["completed"] and re.fullmatch("[a-f0-9]{64}", x["before"]) for x in steps
         )
         and sum(
-            x["operation"] == ("account" if method in {"form","first_run"} else "login")
+            x["operation"] == ("account" if method in {"form","first_run","initial_account"} else "login")
             for x in steps
         )
         == 1,
@@ -20004,6 +20089,7 @@ def review(path, source=None):
     verify_sol_calls(s)
     verify_inventory(s, p)
     verify_flask_services(p, source, f)
+    verify_initial_account((p.get("automation") or {}).get("environment") or {})
     verify_responses(s,p,source)
     check_draft_trace(s,p)
     verify_native_context(s.get("native",[]),p,source)

@@ -357,6 +357,13 @@ async def choose(model, journal, observed, choices, save):
             "gateway_origin 对应启动时明确缺失的应用公开地址。根据本次日志、配置声明和端口，"
             "可以选择将变量绑定到本轮独占网关的真实回环地址。不会关闭跨域检查或改写项目。"
         )
+    if choices and all(o["kind"] == "initial_account" for o in choices):
+        request["instruction"] = (
+            "当前是新建临时数据库上的首次安装页面。已核对独立内部网络、应用容器以及页面显示的管理员身份。"
+            "只允许使用本地生成的临时身份，通过同一个可见表单提交一次。外部通讯、遥测和额外勾选均被禁止。"
+            "对照本次页面、字段、未选择项和用途决定是否创建本次测试身份。选 1 或放弃选 0，purpose 用中文说明。"
+            "不推断真实业务授权，创建后将另开匿名和登录会话检查。"
+        )
     if choices and all(o["kind"] == "first_run" for o in choices):
         request["instruction"] = (
             "根据首次访问的真实页面选择下一步。当前是独占的空数据库，已运行项目声明的迁移，"
@@ -666,6 +673,8 @@ async def _restore(sb, model, thread, save):
                                     dep_end=len(sb.info["dependencies"]),services=digest(sb.info["services"]))
                 if selected.get("kind") == "flask_services":
                     from copy import deepcopy
+                    if "flask_assets" in sb.info:
+                        row["trial"]["flask_assets_sha256"] = digest(sb.info["flask_assets"])
                     row["trial"]["flask_service_rows"] = deepcopy(sb.info["services"])
                     row["trial"]["flask_proof"] = digest([
                         selected, sb.info.get("flask_initialization"),
@@ -705,6 +714,11 @@ async def _restore(sb, model, thread, save):
 
 async def onboard(sb, model, save):
     from .bootstrap import prepare
+    if sb.info.get("flask_initialization"):
+        from . import setup_form
+
+        if await setup_form.prepare(sb, model, save):
+            return
     if getattr(sb,"project",{}).get("wheel_toolchain") and sb.project.get("django_settings"):
         from . import django_release
         await django_release.prepare(sb,model,save)

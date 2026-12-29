@@ -1910,8 +1910,14 @@ class Sandbox:
                         dest.netloc or dest.scheme
                     ) and f"{dest.scheme}://{dest.netloc}" != self.origin:
                         return False
-                    if not path_ok(dest.path) or location.startswith("//") or dest.fragment:
+                    if location.startswith("//") or dest.fragment or "#" in location:
                         return False
+                    if not path_ok(dest.path):
+                        # A newly migrated private site may redirect its home
+                        # to a setup form. Only this readiness GET is allowed.
+                        from .setup_form import local_landing
+                        if not local_landing(self, dest.path, location):
+                            return False
                     if dest.query and not re.fullmatch(
                         r"(?i)(next|return_url)=(?:/|%2f)", dest.query
                     ):
