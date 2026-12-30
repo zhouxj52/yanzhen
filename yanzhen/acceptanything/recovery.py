@@ -346,6 +346,15 @@ async def choose(model, journal, observed, choices, save):
             "对应 CLI 定义、配置字段和 CI 的数据库服务。仅在隔离网络内对新建空数据库运行，按本轮网关生成临时配置。"
             "结合缺配置、未建表或缓存服务的信号决定是否尝试。不推断权限或交付能力。"
         )
+        if observed.get("configuration_route"):
+            request["instruction"] += (
+                " configuration_route 将项目自身的元数据异常与本次选项绑定。"
+                "错误栈经过配置文件查找，源码显示会先尝试从指定的环境变量返回文件路径，"
+                "未取到时才可能到达报错位置。相应选项会提供该路径及临时配置，"
+                "同时按已核对的部署声明准备服务，可用一次隔离试验检验此假设。"
+                "这只是诊断线索，不能推断包已安装、初始化一定成功或业务正确。"
+                "请权衡已有线索、其他选项与尚未查明的原因，自行决定，依据不足可填 0。"
+            )
     if any(o["kind"] == "web_entry" for o in choices):
         request["instruction"] += (
             "web_entry 可依据清单、入口和锁文件，尝试运行独立的 TypeScript 服务或 Next.js 开发站点。"
@@ -604,6 +613,11 @@ async def _restore(sb, model, thread, save):
                 "diagnostics": diagnostics,
                 "processes": await thread(sb.liveness),
             }
+            from .config_context import bound
+
+            route = bound(diagnostics, options)
+            if route:
+                observed["configuration_route"] = route
             facts = installation_context(sb)
             if facts:
                 observed["dependency_failures"] = facts

@@ -9823,6 +9823,70 @@ def _flask_trial(plan, env, row, opt, place):
     check(set(receipt) == fields, "Flask 初始化记录缺失或混入越级字段")
 
 
+def _verify_config_context(observed, options, source):
+    """Check a diagnostic input, never a substitute for a response from the service."""
+    if "configuration_route" not in observed:
+        return
+    link = observed["configuration_route"]
+    check(type(link) is dict and link.keys() == {"option","basis"}
+          and type(link["option"]) is int and 1 <= link["option"] <= len(options), "配置线索没有对应候选")
+    opt = options[link["option"]-1]
+    hint = link["basis"]
+    check(
+        opt["kind"] == "flask_services"
+        and set(hint) == {"settings","line","lookup_line","variable","distribution",
+                          "project_sha256","settings_sha256","protocol","evidence"}
+        and hint["protocol"]=="python-config-fallback/v1"
+        and hint["evidence"]=="startup_trace_and_source_order"
+        and re.fullmatch(r"[A-Za-z0-9][\w.-]*",hint["distribution"],re.ASCII)
+        and hint["variable"] == opt["config"]["variable"]
+        and hint["settings"] == opt["settings"]
+        and hint["project_sha256"] == opt["sources"]["pyproject.toml"]
+        and hint["settings_sha256"] == opt["sources"][opt["settings"]]
+        and type(hint["line"]) is type(hint["lookup_line"]) is int
+        and 0 < hint["lookup_line"] < hint["line"]
+        and len([1 for x in observed["diagnostics"] if x.get("service")=="application"
+                 and digest(x.get("config_context"))==digest(hint)
+                 and any(positive_id(x.get("exceptions",{}).get(tag)) for tag in
+                         ("PackageNotFoundError","importlib.metadata.PackageNotFoundError"))])==1,
+        "启动异常与当前配置、源码或运行时依据不一致",
+    )
+    if source is None:
+        return
+    import ast
+    import tomllib
+    root = Path(source).resolve(strict=True)
+    for name in ("pyproject.toml",hint["settings"]):
+        path=(root/name).resolve(strict=True)
+        check(path.is_relative_to(root) and path==root/name and sha(path.read_bytes())==opt["sources"][name],
+              "配置线索对应的文件发生变化")
+    check(tomllib.loads((root/"pyproject.toml").read_text(encoding="utf-8-sig"))["project"]["name"]
+          ==hint["distribution"],"异常归属的项目名称无法确认")
+    tree=ast.parse((root/hint["settings"]).read_bytes())
+    matches=[]
+    for fn in tree.body:
+        if not isinstance(fn,ast.FunctionDef) or not any(
+            isinstance(n,(ast.If,ast.Assign,ast.Expr,ast.Return)) and n.lineno==hint["line"] for n in fn.body):
+            continue
+        for block in fn.body:
+            if (not isinstance(block,ast.Try) or block.end_lineno>=hint["line"]
+                or block.finalbody or block.orelse or len(block.handlers)!=1 or len(block.body)!=1):
+                continue
+            branch,fail=block.body[0],block.handlers[0]
+            if (not isinstance(branch,ast.Return) or branch.lineno!=hint["lookup_line"]
+                or not isinstance(fail.type,ast.Name) or fail.type.id!="KeyError"
+                or len(fail.body)!=1 or not isinstance(fail.body[0],ast.Pass)):
+                continue
+            expr=branch.value
+            if (isinstance(expr,ast.Call) and len(expr.args)==1 and not expr.keywords
+                and ast.unparse(expr.func) in ("os.path.expanduser","os.path.abspath","Path")):
+                expr=expr.args[0]
+            if (isinstance(expr,ast.Subscript) and ast.unparse(expr.value)=="os.environ"
+                and isinstance(expr.slice,ast.Constant) and expr.slice.value==hint["variable"]):
+                matches.append(branch.lineno)
+    check(matches==[hint["lookup_line"]],"配置回退位置缺少独立源码依据")
+
+
 def verify_flask_services(plan, source=None, files=None):
     """Verify the deployment experiment only. Never grant business coverage here."""
     env = (plan.get("automation") or {}).get("environment") or {}
@@ -9839,6 +9903,8 @@ def verify_flask_services(plan, source=None, files=None):
     for row in history:
         options = row.get("options") or []
         candidates = [opt for opt in options if opt.get("kind") == "flask_services"]
+        if not candidates:
+            check("configuration_route" not in (row.get("observed") or {}),"配置异常指向未提供的部署选项")
         choice = (row.get("selection") or {}).get("choice")
         trial = row.get("trial") or {}
         if not candidates:
@@ -9869,6 +9935,7 @@ def verify_flask_services(plan, source=None, files=None):
                     manifest = read(web.read("source-manifest.json"))
             _flask_option(opt, env, source, manifest)
             cache.add(digest(opt))
+        _verify_config_context(row["observed"], options, source)
         check(
             positive_id(row["call"])
             and bool(row["instruction"])

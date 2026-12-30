@@ -2184,7 +2184,19 @@ class Sandbox:
                     value += ": " + m[2]
                 counts[value] = counts.get(value, 0) + 1
             if counts:
-                rows.append(dict(service=service["name"], exceptions=counts))
+                row = dict(service=service["name"], exceptions=counts)
+                if service["name"] == "application" and any(
+                    k in counts for k in ("importlib.metadata.PackageNotFoundError", "PackageNotFoundError")
+                ):
+                    from .config_context import context
+
+                    traces = [
+                        hint for stream in (result.stdout, result.stderr)
+                        if (hint := context(getattr(self, "root", None), stream.decode(errors="replace")))
+                    ]
+                    if len(traces) == 1:
+                        row["config_context"] = traces[0]
+                rows.append(row)
         return rows
 
     def close(self):
