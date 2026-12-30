@@ -13182,7 +13182,7 @@ def verify_phpunit_partial(project, key, report, source, scope, expected):
             and row["state"] == "observed"
             and child["command"] == row["command"]
             and child["format"] == "junit"
-            and child["diagnostic_version"] == 1
+            and child["diagnostic_version"] in (1, 2)
             and "phpunit_partial" not in child
             and child.get("git_links") == report.get("git_links")
             and child.get("excluded") == []
@@ -13901,19 +13901,34 @@ def verify_native_signals(report,project,source,manifest=None):
         check(not any("diagnostic" in t or "diagnostic_sha256" in t for t in tests),
               "未声明原生用例诊断版本")
         return
-    check(type(report["diagnostic_version"]) is int and report["diagnostic_version"]==1
+    check(type(report["diagnostic_version"]) is int and report["diagnostic_version"] in (1,2)
           and report["format"] in ("junit","jest")
           and re.fullmatch(r"[a-f0-9]{64}",report["junit_sha256"])
           and re.fullmatch(r"[a-f0-9]{64}",project["source_sha256"]), "原生诊断输入无效")
     checked={}
+    has_http = False
     for t in tests + report.get("excluded",[]):
         if t["status"] not in ("failed","error"):
             check("diagnostic" not in t and "diagnostic_sha256" not in t, "非失败项附带失败诊断")
             continue
         data=t.get("diagnostic")
-        check(isinstance(data,dict) and set(data)=={"code","original","location"}
+        check(isinstance(data,dict), "缺少原生诊断记录")
+        fields = {"code","original","location"}
+        label = NATIVE_SIGNALS.get(data.get("code"))
+        if "http" in data:
+            fields.add("http")
+            pair = data["http"]
+            check(report["diagnostic_version"] == 2 and report["format"] == "junit"
+                  and data.get("code") == "response_status"
+                  and t["status"] == data.get("original") == "failed"
+                  and isinstance(pair,dict) and set(pair) == {"expected","received"}
+                  and all(type(v) is int and 100 <= v <= 599 for v in pair.values())
+                  and pair["expected"] != pair["received"], "原生状态码证据不符")
+            has_http = True
+            label = f"测试报告预期 HTTP {pair['expected']}，实际返回 {pair['received']}"
+        check(set(data)==fields
               and data["code"] in NATIVE_SIGNALS
-              and NATIVE_SIGNALS[data["code"]]==t["detail"]
+              and label==t["detail"]
               and data["original"] in ("failed","error")
               and data["original"]==t.get("raw_status",t["status"])
               and re.fullmatch("[0-9a-f]{64}",t["output_sha256"])
@@ -13946,6 +13961,7 @@ def verify_native_signals(report,project,source,manifest=None):
             checked[name]=(sha(raw),len(raw.splitlines()))
         code,lines=checked[name]
         check(code==loc["sha256"] and loc["line"]<=lines,"测试文件内容或行号与诊断不符")
+    check(has_http == (report["diagnostic_version"] == 2), "原生诊断版本与状态码证据不一致")
 
 
 def verify_npm_build_tools(tasks, plan, source):

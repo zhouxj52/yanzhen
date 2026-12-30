@@ -1,7 +1,7 @@
 """Conservative, non-verbatim symptoms from untrusted native suite output.
 
 An observation is never a root cause, a product defect or a passing assertion.
-No application output, expected/actual values or external URLs enter a receipt.
+Only typed HTTP status codes may supplement a label. No response bodies or URLs.
 """
 
 import hashlib
@@ -38,6 +38,38 @@ FRAME = re.compile(
     r"(?P<path>[\w./-]+\.(?:php|py|[cm]?[jt]sx?|rb|java))"
     r'(?::|", line )(?P<line>[1-9][0-9]{0,8})(?=[:),\s]|$)'
 )
+
+
+def response_mismatch(item):
+    """Keep two validated integers only when the runner states the pair twice."""
+    if item["status"] != "failed" or item.get("raw_status", "failed") != "failed":
+        return None
+    text = item["detail"].replace("\r\n", "\n")
+    name, suite = item["name"], item.get("suite") or ""
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+        return None
+    first, _, rest = text.partition("\n")
+    if first == name or (
+        re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.\\]*", suite)
+        and first in {suite + "::" + name, suite.replace(".", "\\") + "::" + name}
+    ):
+        text = rest
+    prefix = "Expected response status code "
+    if text.count(prefix) != 1 or text.count("Failed asserting that ") != 1:
+        return None
+    match = re.fullmatch(
+        r"Expected response status code \[([1-5][0-9]{2})\] but received ([1-5][0-9]{2})\.?",
+        text.partition("\n")[0],
+    )
+    if not match or match[1] == match[2]:
+        return None
+    supporting = re.findall(
+        r"(?m)^Failed asserting that ([1-5][0-9]{2}) is identical to ([1-5][0-9]{2})\.$",
+        text,
+    )
+    if supporting != [(match[2], match[1])]:
+        return None
+    return {"expected": int(match[1]), "received": int(match[2])}
 
 
 def symptoms(item):
@@ -189,7 +221,8 @@ def distill(report, project, cwd, external):
             r"([A-Z][A-Z0-9_]*) not set", item["detail"].partition("\n")[0]
         )
         if item["status"] in {"failed", "error"}:
-            code = symptoms(item)
+            pair = response_mismatch(item) if report.get("format") == "junit" else None
+            code = "response_status" if pair else symptoms(item)
             output = (
                 item.get("output_sha256")
                 or hashlib.sha256(item["detail"].encode()).hexdigest()
@@ -204,7 +237,12 @@ def distill(report, project, cwd, external):
                 item.update(status="error", raw_status="failed")
                 if code == "connection":
                     item["classification"] = "dependency_unavailable"
-            item.update(output_sha256=output, detail=LABELS[code], diagnostic=receipt)
+            label = LABELS[code]
+            if pair:
+                report["diagnostic_version"] = 2
+                receipt["http"] = pair
+                label = f"测试报告预期 HTTP {pair['expected']}，实际返回 {pair['received']}"
+            item.update(output_sha256=output, detail=label, diagnostic=receipt)
             item["diagnostic_sha256"] = digest(
                 [
                     project["source_sha256"],
