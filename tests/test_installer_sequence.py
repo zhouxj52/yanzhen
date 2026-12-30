@@ -355,6 +355,10 @@ async def offline(mp, browser, mode):
     saved = []
     apis = []
     html = PAGE
+    if mode == "fetch_suppressed":
+        html = html.replace(
+            "method:'POST'", "method:'POST',referrerPolicy:'no-referrer'"
+        )
     if mode == "gap":
         html = html.replace("go(n+1)", "go(n+2)")
     if mode == "same":
@@ -400,7 +404,10 @@ async def offline(mp, browser, mode):
                 return Result(url, 302, location="/register")
             return Result(url, 302, location=INSTALL)
         if url == ORIGIN + INSTALL:
-            return Result(url, 200, html.encode(), **{"content-type": "text/html"})
+            headers = {"content-type": "text/html"}
+            if mode == "no_referrer":
+                headers["referrer-policy"] = "no-referrer"
+            return Result(url, 200, html.encode(), **headers)
         assert url == ORIGIN + "/register"
         body = LOGIN if mode != "no_form" else "<p>ok</p>"
         return Result(
@@ -502,6 +509,8 @@ def records():
                 for mode in (
                     "success",
                     "outer",
+                    "no_referrer",
+                    "fetch_suppressed",
                     "another",
                     "conflict",
                     "handoff",
@@ -542,6 +551,7 @@ def records():
     [
         ("success", [0, 1, 2], "complete", True),
         ("outer", [0, 1, 2], "complete", True),
+        ("no_referrer", [0, 1, 2], "complete", True),
         ("another", [1, 2, 3], "complete", True),
         ("stop403", [0, 1], "refused", True),
         ("gap", [0], "unconfirmed", "ValueError"),
@@ -578,6 +588,7 @@ def test_real_offline_wizard(verifier, records, mode, writes, outcome, ok):
     "mode",
     [
         "scope",
+        "fetch_suppressed",
         "challenge",
         "credential",
         "payload",
@@ -995,3 +1006,44 @@ def test_cancellation_clears_only_held_requests():
     asyncio.run(gate.cancel())
     asyncio.run(gate.cancel())
     assert not gate.held and decisions == ["blockedbyclient"]
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"origin": "null"},
+        {"origin": "https://example.invalid"},
+        {"origin": ""},
+        {"referer": ""},
+        {"referer": ORIGIN + INSTALL},
+        {"referer": "https://example.invalid/setup"},
+        {"sec-fetch-site": "same-site"},
+        {"sec-fetch-site": "cross-site"},
+        {"authorization": "Bearer example"},
+    ],
+)
+def test_document_policy_never_exempts_origin_or_accepts_conflicts(headers):
+    req, p = mocked_request()
+    req.headers.pop("referer", None)
+    req.headers.update(headers)
+    with pytest.raises(ValueError, match="headers"):
+        wizard._shape(req, p, ORIGIN, INSTALL, "test", no_referrer=True)
+
+
+@pytest.mark.parametrize(
+    "policy,url,status,expected",
+    [
+        ("no-referrer", ORIGIN + INSTALL, 200, True),
+        ("NO-REFERRER", ORIGIN + INSTALL, 200, True),
+        ("no-referrer", ORIGIN + INSTALL, 302, False),
+        ("no-referrer", ORIGIN + "/other", 200, False),
+        ("no-referrer, other", ORIGIN + INSTALL, 200, False),
+        ("same-origin", ORIGIN + INSTALL, 200, False),
+        ("no-referrer-when-downgrade", ORIGIN + INSTALL, 200, False),
+        ("", ORIGIN + INSTALL, 200, False),
+    ],
+)
+def test_policy_bound_to_landing(policy, url, status, expected):
+    landing = Result(url, status, **{"referrer-policy": policy})
+    gate = wizard.Paused(None, ORIGIN, INSTALL, GUARD, landing)
+    assert gate.no_referrer is expected

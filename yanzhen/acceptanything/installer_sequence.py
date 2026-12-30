@@ -339,7 +339,7 @@ def _form(origin, path, raw):
     )
 
 
-def _shape(req, page, origin, path, proof, *, headers=None):
+def _shape(req, page, origin, path, proof, *, headers=None, no_referrer=False):
     require(
         req.method == "POST"
         and req.resource_type in {"fetch", "xhr"}
@@ -365,7 +365,14 @@ def _shape(req, page, origin, path, proof, *, headers=None):
         in {"application/json", "application/json;charset=utf-8"}
         and headers.get("origin") == origin
         and headers.get("host", origin[7:]) == origin[7:]
-        and headers.get("referer") == origin + path
+        # Only a response policy captured on the exact installer landing
+        # may suppress Referer. Never infer this from a missing header.
+        and (
+            "referer" not in headers
+            if no_referrer
+            else headers.get("referer") == origin + path
+        )
+        and headers.get("sec-fetch-site", "same-origin") == "same-origin"
         and not any(
             k in headers
             for k in (
@@ -471,6 +478,13 @@ class Paused:
         self.path = path
         self.proof = proof
         self.landing = landing
+        self.no_referrer = bool(
+            landing is not None
+            and landing.url == origin + path
+            and landing.status == 200
+            and landing.headers.get("referrer-policy", "").strip().lower()
+            == "no-referrer"
+        )
         self.queue = asyncio.Queue()
         self.active = False
         self.closed = False
@@ -522,6 +536,7 @@ class Paused:
                 self.path,
                 self.proof,
                 headers=await req.all_headers(),
+                no_referrer=self.no_referrer,
             )
             require(
                 not self.active and not self.closed and not self.conflict, "parallel"
@@ -671,6 +686,7 @@ async def _drive(sb, model, save, browser, gate, chain, source, preflight):
                     path,
                     proof,
                     headers=await route.request.all_headers(),
+                    no_referrer=gate.no_referrer,
                 )
                 == (channel, expected),
                 "changed sequence",
