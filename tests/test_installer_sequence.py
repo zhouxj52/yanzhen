@@ -141,6 +141,44 @@ def providers(mp, sb, *, rows=None, other=False, shared=False):
     return counts
 
 
+@pytest.mark.parametrize(
+    "provider,quote,separator", [("mariadb", chr(96), "\t"), ("postgres", '"', "|")]
+)
+def test_quoted_identifiers_with_digit_prefix(monkeypatch, provider, quote, separator):
+    counts = {"migrations": 2, "users": 0, "2026_history": 0, "2fa_tokens": 2, "041": 1}
+
+    def command(*args, **kwargs):
+        statement = args[-1]
+        if "information_schema" in statement:
+            return "\n".join(counts)
+        prefix = '"public".' if provider == "postgres" else ""
+        expected = " UNION ALL ".join(
+            f"SELECT '{name}', COUNT(*) FROM {prefix}{quote}{name}{quote}"
+            for name in counts
+        )
+        assert statement == expected
+        return "\n".join(f"{name}{separator}{n}" for name, n in counts.items())
+
+    monkeypatch.setattr(wizard, "call", command)
+    assert wizard._query("db", provider) == counts
+
+
+def test_numbered_table_is_covered_by_freshness_and_identity_checks(monkeypatch):
+    sb = deployment()
+    counts = providers(monkeypatch, sb, rows={"2fa_tokens": 0, "2026_members": 0})
+    before = wizard._inventory(sb, True)
+    assert before["tables"] == len(counts) and before["counts_sha256"] == digest(counts)
+    assert before["identity_tables"] == 2
+    counts["2fa_tokens"] = 1
+    with pytest.raises(ValueError, match="populated"):
+        wizard._inventory(sb, True)
+    counts.update({"2fa_tokens": 0, "2026_members": 1})
+    with pytest.raises(ValueError, match="identity"):
+        wizard._inventory(sb, True)
+    with pytest.raises(ValueError, match="identity"):
+        wizard._inventory(sb)
+
+
 def test_counts_reserved_for_a_fresh_database(monkeypatch):
     sb = deployment()
     counts = providers(monkeypatch, sb)
@@ -256,6 +294,15 @@ def test_large_database_query(monkeypatch, format_):
         ("", ""),
         ("same\nsame", ""),
         ("weird.name", ""),
+        ("2fa-tokens", ""),
+        ("2'notes", ""),
+        ('3"items', ""),
+        ("4" + chr(96) + "items", ""),
+        ("5 profiles", ""),
+        ("6records\n6records", ""),
+        ("7users", "7users\t0\n7users\t0"),
+        ("8orders", "orders\t0"),
+        ("9logs", ""),
         ("users", "other\t2"),
         ("users", "users\t-1"),
         ("users\nlogs", "users\t0"),

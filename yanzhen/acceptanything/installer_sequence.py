@@ -95,7 +95,9 @@ def _query(cid, provider):
     require(
         tables
         and len(set(tables)) == len(tables)
-        and all(re.fullmatch("[A-Za-z_][A-Za-z0-9_]*", t) for t in tables),
+        # Database identifiers are quoted below. A leading digit is legal,
+        # and a numeric prefix must never make a table disappear from counts.
+        and all(re.fullmatch("[A-Za-z0-9_]+", t) for t in tables),
         "invalid inventory",
     )
     schema = "" if mysql else '"public".'
