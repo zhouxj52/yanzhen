@@ -41,10 +41,12 @@ def _watch(args, progress, idle, capture):
 
 
 def docker(*args, timeout=25, capture=False, check=True, progress=None):
+    copying = len(args) == 6 and args[0] == "exec" and args[2:] == ("cp", "-R", "/source", "/tmp/project")
     try:
         result = _watch(args, progress, timeout, capture) if progress else subprocess.run(
             ["docker", *args], timeout=timeout, check=False, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE if capture else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+            stderr=subprocess.PIPE if copying else subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired:
         # Do not expose env values or the test command in exception chains.
@@ -130,6 +132,43 @@ def production_webpack_memory():
     # At 8.4 GiB and above, leave at least 1.9 GiB outside this worker.
     large = total is not None and total * 10 >= 84 * (1 << 30)
     return {"engine_bytes": total, "memory_mib": 6656 if large else 5000}
+
+
+def stage_project(name, timeout):
+    """A guest can hit transient host file pressure before any target process runs.
+
+    Only retry an unambiguously failed file copy. The worker is new, /tmp is
+    disposable and /source is read-only. Never retry a test or a submitted action.
+    """
+    import time
+
+    if not re.fullmatch("yz-accept-[0-9a-f]{32}", name):
+        raise ValueError("自测工作区不是本轮隔离实例")
+    deadline = time.monotonic() + timeout
+    backoff = (0.25, 1.0, 2.0)
+    for attempt in range(len(backoff) + 1):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise ValueError("隔离工作区复制超时，未启动测试")
+        result = docker("exec", name, "cp", "-R", "/source", "/tmp/project",
+                        timeout=left, check=False)
+        if result.returncode == 0:
+            return
+        errors = (getattr(result, "stderr", None) or b"").splitlines()
+        if not errors or not all(line.startswith(b"cp: ") and line.endswith(
+                (b": Too many open files in system", b": Too many open files")) for line in errors):
+            raise ValueError("隔离工作区复制失败，未启动测试")
+        if attempt == len(backoff):
+            break
+        # Remove only this unpublished copy. Repeating cp into an existing
+        # directory would incorrectly create /tmp/project/source.
+        remaining = deadline - time.monotonic()
+        if remaining <= backoff[attempt]:
+            break
+        time.sleep(backoff[attempt])
+        docker("exec", name, "rm", "-rf", "/tmp/project",
+               timeout=min(25, remaining - backoff[attempt]))
+    raise ValueError("隔离工作区文件句柄暂时耗尽，复制未完成，未启动测试")
 
 
 @contextmanager
@@ -245,7 +284,7 @@ def workspace(source, image, *, compile_tools=False, pytest_events=None, go_comp
                "--entrypoint", *lifetime, timeout=150)
         # A bind mount backed by a VM or remote volume can need substantially
         # longer than Docker metadata commands even before collection starts.
-        docker("exec", name, "cp", "-R", "/source", "/tmp/project", timeout=180 if compile_tools else 75)
+        stage_project(name, timeout=180 if compile_tools else 75)
         for directory in shared:
             docker("exec", name, "ln", "-s", "/var/tmp/"+directory, "/tmp/project/"+directory)
         yield name
