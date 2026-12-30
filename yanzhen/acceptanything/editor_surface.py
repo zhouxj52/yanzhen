@@ -301,8 +301,17 @@ async def choose_private(form, scope, mode):
         "privacy",
     )
     await trigger.click()
-    menu = await trigger.evaluate(MENU)
-    insist(menu and menu["rows"], "privacy")
+    # Transitions can leave the menu present but transparent for several
+    # frames. Wait for a stable, visible menu, without clicking a second time.
+    menu = None
+    for _ in range(16):
+        current = await trigger.evaluate(MENU)
+        if current and current["rows"] and current == menu:
+            break
+        menu = current
+        await asyncio.sleep(0.05)
+    else:
+        raise Refused("privacy")
     rows = []
     for row in menu["rows"]:
         attrs = row["attrs"]
@@ -321,6 +330,7 @@ async def choose_private(form, scope, mode):
     )
     choice = form.locator("#" + menu["id"]).get_by_role("menuitem", name=PRIVATE)
     insist(await choice.count() == 1 and await choice.is_visible(), "privacy")
+    insist(await trigger.evaluate(MENU) == menu, "privacy")
     await choice.click()
     return code
 

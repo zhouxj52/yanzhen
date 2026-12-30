@@ -918,3 +918,16 @@ def test_asset_redirect_and_wrong_content_remain_blocked(station, code, content)
     assert not station.write and not station.prompts
     assert station.asset_credentials == [None]
     assert all("/next.js" not in url for _, url in station.requests)
+
+
+@pytest.mark.parametrize("visible", [True, False])
+def test_transient_privacy_menu_requires_visible_stable_options(station, visible):
+    delayed = 'one("#panel").style.opacity="0";one("#panel").hidden=false;'
+    if visible:
+        delayed += 'setTimeout(()=>one("#panel").style.opacity="1",150);'
+    station.js = LOGIC.replace('one("#panel").hidden=false;', delayed)
+    row = execute(station)
+    if visible:
+        assert row["state"] == "observed" and station.reads == 2
+    else:
+        assert row["reason"] == "privacy" and not station.write and not station.prompts
