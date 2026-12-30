@@ -528,6 +528,21 @@ async def read(browser, job, row, save, path):
             "context": relay.context_id,
             "source_sha256": source,
         }
+        links = data.get("navigation")
+        if (
+            job.state["plan"]["editor_sample"]["version"] == 2
+            and expected["scope"] == "own"
+            and evidence["subject"]
+            and evidence["title"]
+            and links == [path, path]
+            and all(
+                grammar.editor_record_path(row["entry"], subject, item) == expected
+                for item in links
+            )
+        ):
+            evidence["navigation"] = grammar.editor_navigation(
+                expected, subject, marks[0]
+            )
         evidence["binding"] = digest(
             [row["write"], expected, prep["contract"], evidence]
         )

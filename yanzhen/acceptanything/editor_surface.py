@@ -122,7 +122,22 @@ READ = r"""(marks) => {
     visible(e)&&!e.closest('form,nav')&&(e.innerText||'').trim()===marks[0]);
  const content=[...document.querySelectorAll('article,pre,td,code,main,p')].some(e=>
     visible(e)&&!e.closest('form,[contenteditable]')&&(e.innerText||'').trim()===marks[1]);
- return {users,counts,privacy,title,content};
+ // A repeated document title is meaningful only when the single current-page
+ // navigation link and the main heading both point at this exact object.
+ let navigation=null;
+ if(counts[0]===2&&counts[1]===1&&counts[2]===0&&title){
+   const one=s=>{const nodes=document.querySelectorAll(s);return nodes.length===1?nodes[0]:null};
+   const heading=one('main h1'),current=one('nav [aria-current="page"]');
+   const linkOk=e=>e?.matches('a[href]')&&visible(e)&&
+     !e.closest('form,[contenteditable],[role=menu]')&&!e.hasAttribute('download')&&
+     e.innerText.trim()===marks[0]&&e.href===location.href;
+   const links=heading?[...heading.querySelectorAll('a[href]')].filter(linkOk):[];
+   if(links.length===1&&!heading.closest('nav')&&linkOk(current)&&!current.closest('main')
+       &&current!==links[0]&&visible(heading)&&visible(current.closest('nav'))){
+      navigation=[links[0].pathname,current.pathname];
+   }
+ }
+ return {users,counts,privacy,title,content,navigation};
 }"""
 
 

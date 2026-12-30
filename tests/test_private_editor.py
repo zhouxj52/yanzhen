@@ -931,3 +931,91 @@ def test_transient_privacy_menu_requires_visible_stable_options(station, visible
         assert row["state"] == "observed" and station.reads == 2
     else:
         assert row["reason"] == "privacy" and not station.write and not station.prompts
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "sibling",
+        "other_member",
+        "anonymous",
+        "not_current",
+        "two_current",
+        "not_heading",
+        "hidden_link",
+        "uncertain",
+        "query",
+        "legacy",
+        "second_changed",
+        "duplicate_body",
+    ],
+)
+def test_same_owned_object_title_in_current_navigation(station, fault):
+    j = station
+    if fault == "legacy":
+        s = j.state
+        s["plan"]["editor_sample"]["version"] = 1
+        s["approval"]["digest"] = s["digest"] = s["pilot"]["parent"] = digest(s["plan"])
+        seal(s["pilot"])
+
+    def page(html):
+        title = j.write["title"]
+        target = j.address
+        identity = USER
+        current = 'aria-current="page"'
+        other = ""
+        if fault == "sibling":
+            target = "/" + USER + "/17"
+        if fault == "query":
+            target += "?copy=1"
+        if fault == "other_member":
+            target = "/qa" + ("0" * 12) + "/" + ID
+        if fault == "anonymous":
+            identity = "guest"
+        if fault == "not_current" or fault == "second_changed" and j.reads == 2:
+            current = ""
+        if fault == "two_current":
+            other = '<a aria-current="page" href="/else">other</a>'
+        if fault == "hidden_link":
+            current += " hidden"
+            # A hidden link must not justify a second, unrelated visible title.
+            other = f"<span>{title}</span>"
+        if fault == "uncertain":
+            current = 'aria-current="location"'
+        tag = "h2" if fault == "not_heading" else "h1"
+        extra = j.write["content"] if fault == "duplicate_body" else ""
+        return (
+            f'<header>{identity}</header><nav><a {current} href="{target}"><span>{title}</span></a>{other}</nav>'
+            f'<main><{tag}><a href="{j.address}">{title}</a></{tag}><span>Private</span><pre>{j.write["content"]}</pre>{extra}</main>'
+        )
+
+    j.mutate = page
+    row = execute(j)
+    if fault != "none":
+        assert row["state"] == "incomplete" and row["reason"] == "readback"
+        return
+    assert row["state"] == "observed" and len(row["reads"]) == 2
+    assert all(
+        r["counts"] == [2, 1, 0] and r["navigation"]["version"] == 2
+        for r in row["reads"]
+    )
+    for change in (
+        lambda x: x["nav"].update(record={"scope": "own", "binding": digest("other")}),
+        lambda x: x.update(owner=digest("guest")),
+        lambda x: x["main"].update(title=digest("sibling")),
+        lambda x: x["nav"].update(current_pages=2),
+        lambda x: x.update(version=1),
+    ):
+        state = deepcopy(j.state)
+        trial = state["editor_report"]
+        for item in trial["reads"]:
+            change(item["navigation"])
+            del item["binding"]
+            item["binding"] = digest(
+                [trial["write"], trial["location"], trial["prepared"]["contract"], item]
+            )
+        seal(trial)
+        for verifier in (review["verify_editor"], contract.verify_editor):
+            with pytest.raises(ValueError):
+                verifier(state, state["plan"])

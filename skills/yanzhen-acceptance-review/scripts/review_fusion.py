@@ -20805,8 +20805,10 @@ def editor_policy(p, request):
             and "account" in member["signals"]
             and child_registration(setup)
         )
+        version = p.get("editor_sample", {}).get("version", 2)
+        editor_require(type(version) is int and version in (1, 2))
         return {
-            "version": 1,
+            "version": version,
             "scope": "one_private_text_sample",
             "effect": "observation-only",
             "actor": "member",
@@ -21013,13 +21015,31 @@ def editor_marks(seed):
     return ["qa-" + digest([seed, kind])[:16] for kind in ("title", "body", "control")]
 
 
+def editor_navigation(location, subject, title):
+    """Distinct visible landmarks must identify the exact same owned object."""
+    return {
+        "version": 2,
+        "owner": subject,
+        "main": {"headings": 1, "title": digest(title), "record": location},
+        "nav": {"current_pages": 1, "title": digest(title), "record": location},
+    }
+
+
 def editor_verdict(j):
     if "reason" in j:
         return "stopped" if j["reason"] == "stopped" else "incomplete"
     reads = j.get("reads", [])
-    if len(reads) == 2 and all(
+    if len(reads) != 2:
+        return "incomplete"
+    repeated = "navigation" in reads[0]
+    if repeated and digest(reads[0]["navigation"]) != digest(
+        reads[1].get("navigation")
+    ):
+        return "incomplete"
+    if all(
         r.get("status") == 200
-        and digest(r.get("counts")) == digest([1, 1, 0])
+        and ("navigation" in r) == repeated
+        and digest(r.get("counts")) == digest([2 if repeated else 1, 1, 0])
         and all(r.get(k) is True for k in ("private", "subject", "title", "body"))
         for r in reads
     ):
@@ -21265,9 +21285,22 @@ def verify_editor(s, p):
         and len(row["reads"]) <= 2
     )
     for n, r in enumerate(row["reads"], 1):
+        extra = set()
+        if "navigation" in r:
+            extra.add("navigation")
+            editor_require(
+                policy["version"] == 2
+                and loc["scope"] == "own"
+                and digest(r["counts"]) == digest([2, 1, 0])
+                and r["title"] is True
+                and r["subject"] is True
+                and digest(r["navigation"])
+                == digest(editor_navigation(loc, subject, marks[0]))
+            )
         editor_require(
             set(r)
-            == {
+            == extra
+            | {
                 "number",
                 "actor",
                 "status",
