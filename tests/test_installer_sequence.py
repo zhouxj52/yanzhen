@@ -933,3 +933,18 @@ def test_observation_and_transport_integrity(verifier, records, where):
         recalculate(row)
     with pytest.raises(ValueError):
         verifier["verify_recovery_trial"](env, row, row["options"][0])
+
+
+def test_cancellation_clears_only_held_requests():
+    decisions = []
+
+    class Mock:
+        async def abort(self, code):
+            assert gate.closed
+            decisions.append(code)
+
+    gate = wizard.Paused(None, ORIGIN, INSTALL, GUARD, None)
+    gate.held.add(Mock())
+    asyncio.run(gate.cancel())
+    asyncio.run(gate.cancel())
+    assert not gate.held and decisions == ["blockedbyclient"]

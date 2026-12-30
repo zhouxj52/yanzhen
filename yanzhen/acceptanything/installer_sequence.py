@@ -473,6 +473,17 @@ class Paused:
         self.active = False
         self.closed = False
         self.conflict = False
+        self.held = set()
+
+    async def cancel(self):
+        # A paused route is still waiting for a Playwright decision even after
+        # fetch() returned. Resolve it explicitly before closing the context.
+        self.closed = True
+        for route in tuple(self.held):
+            try:
+                await route.abort("blockedbyclient")
+            finally:
+                self.held.discard(route)
 
     async def gate(self, route):
         req = route.request
@@ -510,8 +521,11 @@ class Paused:
                 self.proof,
                 headers=await req.all_headers(),
             )
-            require(not self.active, "parallel")
+            require(
+                not self.active and not self.closed and not self.conflict, "parallel"
+            )
             self.active = True
+            self.held.add(route)
             self.queue.put_nowait((route, shape))
             return
         except Exception:  # noqa: BLE001 - reject every unrecognized browser request
@@ -573,6 +587,14 @@ async def _execute(sb, model, save, browser, ctx):
     page = await ctx.new_page()
     gate = Paused(page, origin, path, proof, landing)
     await ctx.route("**/*", gate.gate)
+    try:
+        return await _drive(sb, model, save, browser, gate, chain, source, preflight)
+    finally:
+        await gate.cancel()
+
+
+async def _drive(sb, model, save, browser, gate, chain, source, preflight):
+    origin, path, proof, page = gate.origin, gate.path, gate.proof, gate.page
     await page.goto(origin + path, wait_until="domcontentloaded", timeout=15000)
     try:
         route, (channel, first) = await gate.receive(4)
@@ -714,10 +736,10 @@ async def _execute(sb, model, save, browser, ctx):
                 break
             gate.active = False
             await route.fulfill(response=response)
+            gate.held.discard(route)
             route, shape = await gate.receive(15)
             require(shape == (channel, expected + 1), "sequence gap")
-        gate.closed = True
-        await route.abort("blockedbyclient")
+        await gate.cancel()
         require(not gate.conflict, "ambiguous")
         async with asyncio.timeout(50):
             verify = await _safe_context(browser)
