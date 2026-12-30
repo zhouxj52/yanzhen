@@ -49,6 +49,7 @@ def unresolved(state):
         "surface_report",
         "child_report",
         "share_report",
+        "editor_report",
         "business_plan",
         "query_result",
         "lookup_result",

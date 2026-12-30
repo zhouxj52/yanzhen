@@ -1059,6 +1059,11 @@ class Job:
 
                 # The execution policy binds goals and operations regardless of provider.
                 plan["pilot"] = mandate(self.scope.report, self.target, detailed=True, pathways=True)
+                from .editor_contract import editor_policy
+
+                if sample := editor_policy(plan, self.state["request"]):
+                    plan["editor_sample"] = sample
+
                 from .response_contract import rc_policy
 
                 try:
@@ -1466,6 +1471,14 @@ class Job:
                     )
                 finally:
                     self.peer_session = None
+
+                if self.state["plan"].get("editor_sample") and not asyncio.current_task().cancelling():
+                    from . import editor_sample
+
+                    try:
+                        await editor_sample.run(self, lambda: save(self.state))
+                    except Exception:
+                        self.gap("private_editor", "私有编辑器观察未完成，保留已有记录", kind="coverage")
 
     async def frozen_business(self):
         if self.auto:

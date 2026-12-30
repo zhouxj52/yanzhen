@@ -910,6 +910,24 @@ function recoveryPanel(s) {
       esc(queries.rounds?.some(r=>r.error)?"部分设计未完成":"未选择检索样本")+'</p>')+
       '<p class="muted">对已保存值和未提交值分别检索两次。仅在列表范围可核实时清除筛选并复查。结果只适用于本次样本。</p></div>');
   }
+  const editor=s.editor_report;
+  if(editor){
+    const labels={observed:"两次读回一致",stopped:"模型停止",incomplete:"未能核实",planning:"模型选择中",
+      preparing:"核对表单",executing:"提交与读回中"};
+    const note=s.gaps?.find(g=>g.source==="private_editor")?.reason;
+    const records=(editor.reads||[]).map(r=>
+      '<p>'+esc(["第 "+r.number+" 次读取","HTTP "+r.status,r.subject?"本人":"身份未核实",
+        r.private?"私有标识可见":"未核实私有标识",r.title?"标题相符":"标题未核实",
+        r.body?"正文相符":"正文未核实",r.counts[2]?"出现未提交值":"未出现对照值"].join(" · "))+'</p>').join("");
+    const failed=editor.read_error;
+    const unreadable=failed?'<p>'+esc(["第 "+failed.number+" 次读取","HTTP "+failed.status,
+      failed.html?"响应异常，未读取页面":"响应并非 HTML"].join(" · "))+'</p>':"";
+    const status=editor.write ? (editor.write.status?"提交 HTTP "+editor.write.status:"提交结果未知"):"未提交";
+    html+=card("私有文本保存观察",'<div class="basis"><p>'+esc([labels[editor.state]||"未核实",status].join(" · "))+
+      '</p>'+(note?'<p>'+esc(note)+'</p>':"")+records+unreadable+
+      '<p class="muted">仅核对临时账号看到的结果，未验证他人访问权限。</p>'+
+      details("样本与复读记录",{shape:editor.shape,choice:editor.decision,write:editor.write,reads:editor.reads,read_error:failed})+'</div>');
+  }
   const shared=s.share_report;
   if(shared){
     const states={observed:"双方复读一致",stopped:"模型停止",unavailable:"未完成",precondition_missing:"前置条件不足",
@@ -1911,7 +1929,7 @@ function evidence(s, checks) {
           ? item(
               "model",
               "模型调用记录",
-              ((s.model.actual_model_requests || 0)+(s.environment_model?.actual_model_requests||0)+(s.adaptive?.usage?.actual_model_requests||0)+(s.pilot?.usage?.actual_model_requests||0)+(s.surface_report?.usage?.actual_model_requests||0)+(s.child_report?.usage?.actual_model_requests||0)+(s.share_report?.usage?.actual_model_requests||0)+(s.business_plan?.usage?.actual_model_requests||0)+(s.scenario_execution?.usage?.actual_model_requests||0)+(s.live_decisions||[]).reduce((n,r)=>n+(r.usage?.actual_model_requests||0),0)) + " 次请求",
+              ((s.model.actual_model_requests || 0)+(s.environment_model?.actual_model_requests||0)+(s.adaptive?.usage?.actual_model_requests||0)+(s.pilot?.usage?.actual_model_requests||0)+(s.surface_report?.usage?.actual_model_requests||0)+(s.child_report?.usage?.actual_model_requests||0)+(s.share_report?.usage?.actual_model_requests||0)+(s.editor_report?.usage?.actual_model_requests||0)+(s.business_plan?.usage?.actual_model_requests||0)+(s.scenario_execution?.usage?.actual_model_requests||0)+(s.live_decisions||[]).reduce((n,r)=>n+(r.usage?.actual_model_requests||0),0)) + " 次请求",
             )
           : "") +
         item("workflow", "openJiuwen 工作流", s.workflow_id) +
@@ -2094,9 +2112,9 @@ function modelActivity(s) {
     assemble_environment:"规划部署", autonomous_business:"选择业务操作", continue_business:"设计后续样本",
     transfer_plan:"规划跨角色操作", visibility_plan:"规划可见性对照", documented_readback:"选择接口对照",
     next_observation:"分析页面", interaction:"规划交互", broadcast_journey:"规划视频验证",
-    linked_view_plan:"设计列表与详情核对", role_collection_plan:"规划跨角色列表核对", peer_comparison:"设计同级账号对照", query_contrast:"设计检索正反例", surface_readback:"选择跨端核对入口",extend_collection:"选择关联操作",lookup_plan:"设计检索反例",browser_preference:"设计本地偏好复查"};
+    linked_view_plan:"设计列表与详情核对", role_collection_plan:"规划跨角色列表核对", peer_comparison:"设计同级账号对照", query_contrast:"设计检索正反例", surface_readback:"选择跨端核对入口",extend_collection:"选择关联操作",private_text_sample:"选择私有样本观察",lookup_plan:"设计检索反例",browser_preference:"设计本地偏好复查"};
   const old = s.model_interruption, live = s.model_activity || [];
-  const batches = [s.model, s.environment_model, s.adaptive?.usage, s.pilot?.usage, s.surface_report?.usage, s.child_report?.usage, s.share_report?.usage, s.business_plan?.usage,
+  const batches = [s.model, s.environment_model, s.adaptive?.usage, s.pilot?.usage, s.surface_report?.usage, s.child_report?.usage, s.share_report?.usage, s.editor_report?.usage, s.business_plan?.usage,
     s.scenario_execution?.usage, ...(s.live_decisions || []).map(d=>d.usage)];
   const unknown = new Map(), deferred = new Map(), rejected = new Map(), invalid = new Map();
   for (const usage of batches) for (const c of usage?.calls || []) {
