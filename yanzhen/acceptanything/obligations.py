@@ -1,14 +1,15 @@
 """Versioned, outcome-independent inventory. Never infer a requirement from a response."""
 
 from __future__ import annotations
+
 import re
 from collections import Counter
-from ..verifyagent.schema import digest
-from ..verifyagent.security import Redactor
-from ..verifyagent.oracle import evaluate
-from ..verifyagent.schema import Evidence
-from .discovery import SECRET, request
 
+from ..verifyagent.oracle import evaluate
+from ..verifyagent.schema import Evidence, digest
+from ..verifyagent.security import Redactor
+from . import written_json
+from .discovery import SECRET, request
 
 NORM = re.compile(
     r"(?i)\b(must|shall|required to|mustn't|should not|never|cannot|no longer|only accessible)\b|必须|不得|不允许|禁止|应当|仅限|不再支持"
@@ -277,6 +278,11 @@ def locate_target(probe):
 
 def qualify(bundle, scope):
     records = {row["id"]: row for row in scope.report["cases"]}
+    items = {i["id"]: i for i in scope.report["obligations"]}
+    planned = {
+        s["contract"]["id"]: s["actions"]
+        for s in bundle.discovery.get("design", {}).get("scenarios", [])
+    }
     for c in bundle.contracts:
         row = records[c.id]
         probes = {p.id: p for p in c.probes}
@@ -286,9 +292,18 @@ def qualify(bundle, scope):
             for i in scope.report["obligations"]
         ):
             row["conflict"] = True
+        direct_field = row["kind"] == written_json.KIND and written_json.matches(
+            row, items.get(row.get("obligation")), c, planned.get(c.id, [])
+        )
         for r in c.postconditions:
             p = probes[r.left]
-            level = "conflict" if row.get("conflict") else authority(row, p, r)
+            level = (
+                "conflict"
+                if row.get("conflict")
+                else "operator"
+                if direct_field
+                else authority(row, p, r)
+            )
             # Exercise the actual predicate with a positive and a perturbed value.
             v = r.expected
             wrong = (
@@ -446,6 +461,7 @@ def literal_requirements(report):
 
     targets = {}
     titles = {}
+    fields = {}
     goals = []
     for i in report["obligations"]:
         if i["origin"] == "feature" and i.get("read"):
@@ -455,6 +471,12 @@ def literal_requirements(report):
             ).append(i)
             continue
         if i["origin"] not in ("operator", "repository"):
+            continue
+        if literal := written_json.parse(i):
+            path, status, pointer, expected = literal
+            targets.setdefault(path, {}).setdefault(status, []).append(i)
+            by_path = fields.setdefault(pointer, {}).setdefault(path, {})
+            by_path.setdefault(digest(expected), []).append(i)
             continue
         if goal := heading(i["text"]):
             path, title = goal
@@ -469,6 +491,7 @@ def literal_requirements(report):
     for field, label, table in (
         ("status", "GET 状态码", targets),
         ("heading", "页面标题", titles),
+        *(("json:" + key, "JSON " + key, table) for key, table in fields.items()),
     ):
         for path, options in table.items():
             if len(options) < 2:
@@ -514,13 +537,25 @@ def literals(scope, available=True):
                 if item["origin"] == "operator":
                     refs = [(*refs[0], item["version"], "operator")]
                 before = len(scope.report["cases"])
-                scope.add(
-                    refs,
-                    f"核对 GET {path} 的 HTTP 状态码 {status}",
-                    [request("read", "GET", path if path != "/" else ".")],
-                    [(dict(source_type="response", pointer="/status"), status, None)],
-                    kind="literal-get",
-                )
+                label, action = request("read", "GET", path if path != "/" else ".")
+                checks = [
+                    (dict(source_type="response", pointer="/status"), status, None)
+                ]
+                goal = f"核对 GET {path} 的 HTTP 状态码 {status}"
+                kind = "literal-get"
+                if literal := written_json.parse(item):
+                    _, _, pointer, value = literal
+                    action["value"] = written_json.PROTOCOL
+                    kind = written_json.KIND
+                    goal += f" 及同一响应的 JSON 字段 {pointer}"
+                    checks.append(
+                        (
+                            dict(source_type="response", pointer="/body" + pointer),
+                            value,
+                            None,
+                        )
+                    )
+                scope.add(refs, goal, [(label, action)], checks, kind=kind)
                 if len(scope.report["cases"]) > before:
                     scope.report["cases"][-1].update(
                         obligation=item["id"],

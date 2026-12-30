@@ -1464,16 +1464,45 @@ def verify_blocked_observation(
         else actions[-1]["id"]
     )
     error = rec.get("error") or {}
+    if probe["source_type"] == "response":
+        receipt = proof.get(rec.get("receipt"), {})
+        result_data = receipt.get("observed_value") or {}
+        check(
+            len(actions) == 1 and actions[0].get("value") == "operator-json/v1"
+            and actions[0]["actor"] == probe["actor"] == "anonymous"
+            and receipt.get("contract_id") == cid and receipt.get("action_id") == action
+            and receipt.get("source_type") == "tool_result"
+            and receipt["provenance"]["ok"] is True
+            and rec["resolved_url"] == result_data["url"]
+            and rec["status"] == result_data["status"] and 200 <= rec["status"] < 300
+            and any(t["evidence_id"] == rec["receipt"] and t["contract_id"] == cid
+                    and t["action"] == actions[0] for t in status["actions"])
+            and error == {"type": "ValueError", "message": "响应字段已脱敏或截断"},
+            "受阻字段缺少同次读取的脱敏回执",
+        )
+        value = result_data
+        for part in probe["pointer"][1:].split("/"):
+            if isinstance(value, list):
+                check(re.fullmatch("0|[1-9][0-9]*", part), "受阻字段数组指针无效")
+                part = int(part)
+                check(part < len(value), "受阻字段数组索引越界")
+            else:
+                check(isinstance(value, dict) and part in value, "受阻字段位置不符")
+            value = value[part]
+        check(isinstance(value, str) and ("[REDACTED]" in value or len(value) >= 16000),
+              "完整字段不能声称脱敏")
+    else:
+        check(probe["source_type"] in {"dom_text", "dom_visible"}
+              and rec.get("locator") == probe["locator"]
+              and rec.get("page_url", "").startswith(status["plan"]["target"]["base_url"]),
+              "受阻观测缺少相符的定位器或页面")
     check(
-        probe["source_type"] in {"dom_text", "dom_visible"}
-        and ev["observed_value"] is None
+        ev["observed_value"] is None
         and rec["ok"] is False
         and rec["executor"] == "yanzhen.verifyagent.ToolExecutor/v1"
         and rec["probe_id"] == probe["id"]
         and rec["actor"] == probe["actor"]
         and rec["phase"] == probe["phase"]
-        and rec.get("locator") == probe["locator"]
-        and rec.get("page_url", "").startswith(status["plan"]["target"]["base_url"])
         and ev["action_id"] == action
         and ev["contract_id"] == cid
         and ev["source_type"] == probe["source_type"]
@@ -1698,7 +1727,7 @@ def verify_web(raw, plan, status):
         "冻结标准不一致",
     )
     check(
-        b["contracts"] == plan["contracts"]
+        digest(b["contracts"]) == digest(plan["contracts"])
         and b["requirements"] == plan["input"]["requirements"],
         "需求或用例变化",
     )
@@ -1713,7 +1742,7 @@ def verify_web(raw, plan, status):
     check(
         digest(w["trusted-trace.json"]) == digest(r["trace"]) == digest(status["actions"])
         and r["parent_run"] == plan["parent_run"]
-        and r["results"] == status["results"],
+        and digest(r["results"]) == digest(status["results"]),
         "运行身份或轨迹不符",
     )
     if plan["project"]:
@@ -1767,6 +1796,14 @@ def verify_web(raw, plan, status):
                 and type(observed["status"]) is int,
                 "请求地址或结果不一致",
             )
+            if a.get("value") == "operator-json/v1":
+                check(
+                    observed["status"] < 500 and observed["status"] not in {408, 425, 429} and (
+                        not 200 <= observed["status"] < 300
+                        or observed.get("representation") in {"json", "other_json"}
+                    ),
+                    "书面字段不能用服务异常或非 JSON 响应裁决",
+                )
             key = (cid, a["actor"], a["id"])
             check(key not in seen, "重复操作编号")
             seen[key] = observed
@@ -1865,7 +1902,7 @@ def verify_web(raw, plan, status):
     check(r["approvals"] == status["approvals"], "批准记录不一致")
     coverage = w["requirement-coverage.json"]
     check(
-        coverage["requirements"] == status["coverage"] and coverage["integrity_ok"],
+        digest(coverage["requirements"]) == digest(status["coverage"]) and coverage["integrity_ok"],
         "覆盖记录变化",
     )
     verdicts = {}
@@ -1941,7 +1978,8 @@ def verify_web(raw, plan, status):
                         raw_response["source_type"] == "tool_result"
                         and raw_response["contract_id"] == cid
                         and raw_response["action_id"] == e["action_id"] == target_step
-                        and source == seen[(cid, p["actor"], target_step)],
+                        and digest(source) == digest(seen[(cid, p["actor"], target_step)])
+                        and any(t["evidence_id"] == raw_response["evidence_id"] for t in traces),
                         "操作响应引用不成立",
                     )
                     if "row_count" in p:
@@ -1956,6 +1994,9 @@ def verify_web(raw, plan, status):
                             for segment in p["pointer"][1:].split("/"):
                                 key = segment.replace("~1", "/").replace("~0", "~")
                                 if isinstance(value, list):
+                                    if (actual[-1].get("value") == "operator-json/v1"
+                                            and not re.fullmatch("0|[1-9][0-9]*", key)):
+                                        raise KeyError("Expected object, observed array")
                                     check(
                                         re.fullmatch("0|[1-9][0-9]*", key),
                                         "数组指针无效",
@@ -1964,6 +2005,9 @@ def verify_web(raw, plan, status):
                                 value = value[key]
                         except (IndexError, KeyError, TypeError):
                             value = {"missing": p["pointer"]}
+                    if actual[-1].get("value") == "operator-json/v1":
+                        check(not isinstance(value, str) or ("[REDACTED]" not in value and len(value) < 16000),
+                              "脱敏字段不能裁决")
                     check(
                         digest(value) == digest(e["observed_value"]),
                         "响应结果无法从原件复算",
@@ -21312,6 +21356,127 @@ def verify_editor(s, p):
 # END PRIVATE TEXT OBSERVATION
 
 
+def written_field(line):
+    """Independently interpret one complete operator clause. No document lookup."""
+    text = line.strip()
+    if len(re.sub(r"[。！？；]|[.!?;](?=\s|$)", "000000", text)) > 340 or "{{" in text:
+        return None
+    m = re.fullmatch(
+        r"(?:\[[A-Za-z][\w.-]*\] )?GET[ \t]+(/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]*)[ \t]+"
+        r"(?:(?:must |shall )?(?:returns?|responds? with)|应返回|返回)"
+        r"[ \t]*(?:HTTP[ \t]*)?(2[0-9]{2})[ \t]+"
+        r"(?:and|且)[ \t]+JSON[ \t]+((?:/(?:[A-Za-z_][A-Za-z0-9_-]*|0|[1-9][0-9]*))+)"
+        r'[ \t]+(?:equals|等于|=)[ \t]+(true|false|-?(?:0|[1-9][0-9]*)|"[^"\\\x00-\x1f]*")[。.]?',
+        text,
+    )
+    if (not m or int(m[2]) in {204, 205, 206} or "[REDACTED]" in m[4]
+            or re.search(r"(?i)password|token|secret|authorization|cookie|api.?key", m[3])):
+        return None
+    return m[1], int(m[2]), m[3], json.loads(m[4])
+
+
+def verify_operator_json(s, p, d):
+    rows = d["cases"]
+    cases = {c["id"]: c for c in rows if c["kind"] == "literal-json"}
+    marked = {
+        cid for cid, sc in p.get("scenarios", {}).items()
+        if any(a.get("value") == "operator-json/v1" for a in sc.get("actions", []))
+    }
+    contracts = {c["id"]: c for c in p["contracts"]}
+    check(marked == (cases.keys() & contracts.keys()), "书面 JSON 读取标记不符")
+    if not cases and not any(c.get("obligation") for c in rows):
+        return
+    fields, statuses, specs = {}, {}, {}
+    for i in d["obligations"]:
+        if i["origin"] == "feature" and i.get("read"):
+            statuses.setdefault(i["read"]["path"], set()).add(i["read"]["status"])
+        if i["origin"] not in {"operator", "repository"}:
+            continue
+        spec = written_field(i["text"]) if i["origin"] == "operator" else None
+        if spec:
+            path, status, pointer, value = spec
+            specs[i["id"]] = (i, spec)
+            statuses.setdefault(path, set()).add(status)
+            fields.setdefault((path, pointer), set()).add(digest(value))
+        elif cases:
+            parts = re.split(r"[;；]", re.sub(r"^\[[\w.-]+\] ", "", i["text"].strip()))
+            reads = [
+                re.fullmatch(
+                    r"GET\s+(/[\w./-]*)\s+(?:(?:must |shall )?(?:returns?|responds? with|status)|应返回|返回)\s*(?:HTTP\s*)?([2-5]\d\d)[.。]?",
+                    part.strip(), re.I,
+                )
+                for part in parts
+            ]
+            if all(reads):
+                for read in reads:
+                    statuses.setdefault(read[1], set()).add(int(read[2]))
+    for c in rows:
+        cid = c["id"]
+        if c.get("obligation") in specs and cid in contracts:
+            check(cid in cases or not any(r["source"]["basis"] == "direct" for r in contracts[cid]["postconditions"]),
+                  "不能把书面 JSON 业务判据降为单一状态检查")
+        if cid not in cases:
+            continue
+        check(c.get("obligation") in specs, "书面 JSON 判据缺少独立原文")
+        i, (path, status, key, value) = specs[c["obligation"]]
+        ref = dict(path="@requirements", line=i["line"], end=i["line"],
+                   quote=i["text"], origin="operator", sha256=digest(i["text"]))
+        conflict = len(statuses[path]) > 1 or len(fields[path, key]) > 1
+        check(
+            i["required"] is True and c["origin"] == "operator"
+            and i["line"] > 0 and s["request"]["brief"].splitlines()[i["line"] - 1] == i["text"]
+            and c["links"] == [i["id"]] and c["basis"] == [ref] and c["actors"] == ["anonymous"]
+            and c["conflict"] is bool(i.get("conflict")) and (not conflict or c["conflict"])
+            and not re.search(
+                r"(?i)(delete|remove|flush|logout|signout|reset|cancel|confirm|purchase|order-now|destroy|export|import|activate|install|submit|pay|buy|execute|unsubscribe|drop|clear|purge)"
+                r"|/(?:download|[a-f0-9]{24,}|[a-z0-9_-]{32,}|(?:token|secret|key)[-_][a-z0-9_-]+)(?:/|$)", path,
+            ),
+            "书面 JSON 来源、请求边界或冲突不符",
+        )
+        if cid not in contracts:
+            continue
+        contract = contracts[cid]
+        actions = p["scenarios"][cid]["actions"]
+        check(len(actions) == 1, "书面判据必须绑定单次读取")
+        action = actions[0]
+        check(
+            action["kind"] == "http_request" and action["value"] == "operator-json/v1"
+            and action["method"] == "GET" and action["actor"] == "anonymous"
+            and action["url"] == (path[1:] or ".") and action["json_body"] is None
+            and action["locator"] is None and not action["depends_on"] and not action["retries"]
+            and c["steps"] == [action["id"]] and not contract["preconditions"]
+            and not contract["invariants"]
+            and len(c["assertions"]) == len(contract["probes"]) == len(contract["postconditions"]) == 2,
+            "书面判据的操作、身份或检查项不一致",
+        )
+        basis, authority = ("assumption", "conflict") if c["conflict"] else ("direct", "operator")
+        for probe, rule, assertion, (pointer, expected) in zip(
+            contract["probes"], contract["postconditions"], c["assertions"],
+            [("/status", status), ("/body" + key, value)],
+        ):
+            wrong = (not expected if type(expected) is bool else
+                     expected + 1 if type(expected) is int else expected + "-control")
+            binding = dict(
+                id=rule["id"], actor="anonymous", phase="after", authority=authority,
+                basis=basis, ref=i["id"], expected=expected, after=action["id"],
+                target=dict(url=None, pointer=pointer),
+                control=dict(id=cid+"-"+rule["id"], method="observation-control",
+                             distinguishes=True, positive="pass", negative="fail", perturbed=wrong),
+            )
+            check(
+                probe["source_type"] == "response" and probe["actor"] == "anonymous"
+                and probe["phase"] == "after" and not probe.get("row_count")
+                and probe["pointer"] == pointer and probe["id"] == rule["left"] == rule["id"]
+                and not any(probe.get(k) for k in ("locator", "url", "after_action", "after_action_id"))
+                and rule["op"] == ("number_eq" if type(expected) is int else "eq")
+                and rule["right_probe"] is None and digest(rule["expected"]) == digest(expected)
+                and rule["source"]["quote"] == c["requirement"] and rule["source"]["basis"] == basis
+                and digest(assertion) == digest(binding),
+                "书面 JSON 的字段、类型、值或反例不符",
+            )
+
+
+
 def verify_inventory(s, p):
     verify_time_install(p)
     verify_visibility(s,p)
@@ -21380,6 +21545,7 @@ def verify_inventory(s, p):
         ],
         "独立验收项发生变化",
     )
+    verify_operator_json(s, p, d)
     results = {r["contract_id"]: r["verdict"] for r in s.get("results", [])}
     contracts = {c["id"]: c for c in p["contracts"]}
     rows = []
@@ -21420,7 +21586,7 @@ def verify_inventory(s, p):
             else:
                 check(
                     c["kind"]
-                    in ("literal-get", "literal-heading", "library", "console")
+                    in ("literal-get", "literal-heading", "literal-json", "library", "console")
                     and all(x["control"]["distinguishes"] for x in c["assertions"]),
                     "弱依据被提升",
                 )

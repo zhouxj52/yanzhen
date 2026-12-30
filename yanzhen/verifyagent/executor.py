@@ -80,10 +80,16 @@ class ToolExecutor:
             headers[self.target.namespace_header] = self.namespace
         return headers
 
-    async def request(self, actor: str, method: str, url: str, body=None, *, creation=None, description=False):
+    async def request(self, actor: str, method: str, url: str, body=None, *, creation=None, description=False, written_json=False):
         if method not in {"GET", "HEAD"} and not self.allow_mutations:
             raise PolicyError("This write requires explicit action approval")
         bound = getattr(self, "bindings", False) is True
+        if written_json:
+            from .projects import MANAGED_ORIGINS
+            if (not bound or actor != "anonymous" or method != "GET" or body is not None
+                    or creation is not None or self.policy.base_origin not in MANAGED_ORIGINS
+                    or self.policy.path_prefix != "/"):
+                raise PolicyError("书面 JSON 判据只允许在隔离仓库环境匿名读取")
         if description:
             from .openapi_receipt import PATH, summarize
             from .projects import MANAGED_ORIGINS
@@ -113,9 +119,9 @@ class ToolExecutor:
             if bound:
                 if method=="POST" or creation is not None:
                     extra.update(api_headers(self.target,actor))
-                if urlsplit(checked).path.startswith("/api/") and (method in ("GET","POST") or creation is not None):
+                if not written_json and urlsplit(checked).path.startswith("/api/") and (method in ("GET","POST") or creation is not None):
                     extra.update(scoped_api_auth(self.target,actor))
-            if description:
+            if description or written_json:
                 # Reconfirm without the first response's cookies, including a
                 # session silently set during a redirect. Never follow redirects.
                 self.clients[actor].cookies.clear()
@@ -402,6 +408,12 @@ class ToolExecutor:
         from .oracle import same
         if a.kind == "http_request":
             scope = {}
+            if a.value == "operator-json/v1":
+                if (not self.bindings or a.actor != "anonymous" or a.method != "GET"
+                        or a.json_body is not None or a.retries or a.locator or a.depends_on
+                        or (a.url != "." and not re.fullmatch(r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]*", a.url))):
+                    raise PolicyError("书面 JSON 判据只允许匿名、无参数、单次读取")
+                scope["written_json"] = True
             if a.value == OPENAPI_DESCRIPTION:
                 if a.retries or a.locator or "{{" in a.url:
                     raise PolicyError("规范检查不允许重试、替换或额外操作")
@@ -461,6 +473,14 @@ class ToolExecutor:
                     and e.provenance["row_count"]["marker"]==a.json_body.get(e.provenance["row_count"]["field"]) for e in prior)):
                     raise ValueError("写入前未证实测试记录不存在")
             result = await self.request(a.actor, a.method, self.resolve(a.url, a.actor), a.json_body, **scope)
+            if a.value == "operator-json/v1" and (
+                result["status"] >= 500 or result["status"] in {408, 425, 429} or (
+                    200 <= result["status"] < 300
+                    and result.get("representation") not in {"json", "other_json"}
+                )
+            ):
+                self.evidence("http_response", result, a.id)
+                raise ValueError("响应不可用于书面 JSON 核验，保留原始响应")
             if scope.get("description") and result["body"]["state"] == "unsupported":
                 self.evidence("http_response", result, a.id)
                 raise ValueError("规范包含未支持的 YAML 表达或无可核对的 HTTP 操作")
@@ -594,6 +614,10 @@ class ToolExecutor:
                         value = json_pointer(result,probe.pointer)
                     except ValueError:
                         value = {"missing":probe.pointer}
+                    if action.get("value") == "operator-json/v1":
+                        context.update(actor=probe.actor)
+                        if isinstance(value, str) and "[REDACTED]" in value:
+                            raise ValueError("响应字段已脱敏或截断")
                     if value == "[REDACTED]" or isinstance(value,str) and len(value)>=16000:
                         raise ValueError("响应字段已脱敏或截断")
             elif probe.source_type.startswith("http_"):
