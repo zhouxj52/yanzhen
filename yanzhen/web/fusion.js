@@ -256,6 +256,7 @@ function pipeline(s) {
           skipped: ["–", "idle"],
           review: ["…", "amber"],
           failed: ["×", "red"],
+          interrupted: ["!", "amber"],
           running: ["◉", "live"],
         }[status] || ["·", "idle"];
         return (
@@ -309,6 +310,51 @@ function observed(c) {
     b,
   };
 }
+function criterionSource(check) {
+  if (check.basis === "direct") return "需求原文";
+  if (check.basis === "assumption") return "推断预期";
+  return "依据未标注";
+}
+function criterionSummary(checks) {
+  if (!checks.length) return "";
+  const direct = checks.filter(c => c.basis === "direct").length;
+  const inferred = checks.filter(c => c.basis === "assumption").length;
+  const unknown = checks.length - direct - inferred;
+  const text = [
+    direct && (direct + " 条来自原文"),
+    inferred && (inferred + " 条推断"),
+    unknown && (unknown + " 条未标注"),
+  ].filter(Boolean).join(" · ");
+  return label(text, inferred || unknown ? "review" : "neutral");
+}
+function confirmedRequirementCount(s) {
+  const c = s.result?.coverage?.requirement_counts || s.counts;
+  if (!Number.isInteger(c?.total) || !Number.isInteger(c?.verified) ||
+      c.total < 0 || c.verified < 0 || c.verified > c.total) return "—";
+  if (!c.total) return "尚无可核对需求";
+  if (s.interruption || s.status === "interrupted") return "未完成复核";
+  return c.verified + " / " + c.total;
+}
+function coverageCaveat(s, checks) {
+  if (s.interruption || s.status === "interrupted" ||
+      !["completed", "blocked"].includes(s.status)) return "";
+  const verified = (s.result?.coverage?.requirement_counts || s.counts)?.verified;
+  if (checks.length && checks.every(c => c.basis === "assumption")) {
+    return "这些断言的预期均由推断得出，结果只作观察。";
+  }
+  if (verified === 0 && !checks.length && s.automation) {
+    return "没有可核对的业务断言，无法确认需求是否满足。";
+  }
+  return "";
+}
+function partialSuiteText(report) {
+  if (report?.format !== "phpunit-partial") return "";
+  const rows = report.phpunit_partial?.suites || [];
+  const present = rows.filter(r => r.state === "observed").length;
+  const blocked = rows.filter(r => r.state !== "observed" && r.state !== "not_declared").length;
+  return "原命令未执行用例 · 缺少覆盖率驱动 · 分套件补测 " + present + " 组" +
+    (blocked ? "，另有 " + blocked + " 组受阻" : "") + " · ";
+}
 function compare(c, i) {
   const x = observed(c),
     pass = c.verdict === "pass",
@@ -327,7 +373,7 @@ function compare(c, i) {
     "</span></button>";
   return (
     '<div class="compare">' +
-    value(x.b ? "对照观测" : "预期", x.left, x.b?.probe_id || "冻结标准") +
+    value(x.b ? "对照观测" : "预期", x.left, x.b?.probe_id || criterionSource(c)) +
     '<span class="versus ' +
     (fail ? "red" : "") +
     '">' +
@@ -365,7 +411,7 @@ function checkList(checks) {
           x.probe?.url ||
           x.probe?.locator?.value ||
           c.predicate_id),
-      c.title + " · " + show(x.right),
+      criterionSource(c) + " · " + c.title + " · " + show(x.right),
       label(statusNames[c.verdict] || c.verdict, c.verdict),
     );
   });
@@ -477,7 +523,7 @@ function nativeReport(s) {
                 (r?.workdir || s.plan.project.workdirs[n.id.slice(7)])
             : n.id.slice(7),
           r
-            ? (issues.length ? issues.join(" · ") + " · " : "") +
+            ? partialSuiteText(r) + (issues.length ? issues.join(" · ") + " · " : "") +
                 tests.length + " 项" +
                 (local?.state==="ready" ? (local.after?.online===true?" · 合成测试流已上线":" · 独立服务已就绪"):"") +
                 (r.complete ? "" : " · " + passed + " 通过") +
@@ -1759,7 +1805,7 @@ function provenance(s) {
       (s.diagnostics?.length ? details("运行时异常摘要", s.diagnostics) : "") +
       details("环境与依赖记录", env) +
       "</div>",
-    label(cases.length + " 项有依据", "neutral"),
+    label(cases.length + " 条候选用例", "neutral"),
   );
 }
 function flow(s, checks) {
@@ -1796,7 +1842,7 @@ function flow(s, checks) {
           '<div class="footline"><span class="muted">' +
           (s.proof_count || 0) +
           ' 份执行证据</span><button class="link" data-tab="evidence">查看证据 ↗</button></div>',
-        label("独立核对", "pass"),
+        criterionSummary(checks),
       )
     : "";
   return (
@@ -2014,15 +2060,11 @@ function aside(s, checks) {
     '">' +
     esc(status) +
     '</h2><p class="desc">' +
-    description +
+    esc(coverageCaveat(s, checks) && s.decision === "inconclusive"
+      ? coverageCaveat(s, checks) : description) +
     '</p><div class="meta rows">' +
-    row(
-      "已核对需求",
-      s.counts
-        ? s.counts.verified + s.counts.failed + " / " + s.counts.total
-        : "—",
-    ) +
-    row("业务用例失败", s.results ? failed : "—") +
+    row("已满足需求", confirmedRequirementCount(s)) +
+    row("业务用例失败", s.results?.length ? failed : "—") +
     (gated ? row("门禁规则",breakdown.summary):"") +
     (s.native.length
       ? row("构建 / 自测失败",breakdown.failures) +
@@ -2311,7 +2353,7 @@ function detail(key) {
           }[c.operator] || c.operator,
         ) +
         row(x.title, show(x.right)) +
-        row("原文依据", c.basis) +
+        row("预期来源", criterionSource(c)) +
         "</div>" +
         c.evidence
           .map(
