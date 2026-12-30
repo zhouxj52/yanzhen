@@ -103,7 +103,9 @@ class Fusion:
                 ).rstrip("/"),
                 sample_requirement=SAVE_REQUIREMENT,
                 model=(
-                    "Codex · GPT-6.2 Sol"
+                    "本地 · " + os.getenv("YZ_LOCAL_MODEL", "")
+                    if os.getenv("YZ_OPENJIUWEN_MODEL_PROVIDER") == "local"
+                    else "Codex · GPT-6.2 Sol"
                     if os.getenv("YZ_OPENJIUWEN_MODEL_PROVIDER") == "codex_sol"
                     else "OpenBMB · MiniCPM5-15B-A2.5B"
                     if os.getenv("YZ_OPENJIUWEN_MODEL_PROVIDER") == "openbmb_free"

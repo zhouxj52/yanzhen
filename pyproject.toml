@@ -27,6 +27,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+experience = ["aiohttp==3.14.5", "openjiuwen==0.1.19.post2"]
 test = ["pytest==9.1.1"]
 openjiuwen = ["openjiuwen==0.1.19.post2"]
 swarm = ["jiuwenswarm==0.2.3"]

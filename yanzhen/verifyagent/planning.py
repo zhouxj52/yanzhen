@@ -115,7 +115,7 @@ class ModelClient:
                             "或说明停止所依据的具体证据或阻碍，不复述指令。候选仅用给定正整数编号。"
                             "alternatives 排除所选操作、0 和重复编号，没有备选则用空数组。"
                             + json.dumps(schema.model_json_schema(),ensure_ascii=False))
-        elif schema.__name__ in {"RoutePlan","CoverageGaps","CollaborationDecision","ChildDecision","EditorDecision","TransferPlan","ViewChoice","MemberScenario","RoleDecision","RoleSample","QueryPlan","PeerDesign","SurfaceChoice","PreferenceChoice","Lookup","AssemblyChoice","Publication","RecoveryChoice","CommandPlan","Proposal", "Journey", "FixtureJourney", "Interpretation", "Blueprints", "Move", "Interaction", "CollectionPlan", "JourneyPlan", "Continuation"}:
+        elif schema.__name__ in {"RoutePlan","CoverageGaps","CollaborationDecision","ChildDecision","EditorDecision","TransferPlan","ViewChoice","MemberScenario","RoleDecision","RoleSample","QueryPlan","PeerDesign","SurfaceChoice","PreferenceChoice","Lookup","AssemblyChoice","Publication","RecoveryChoice","CommandPlan","Proposal", "ContrastJourney", "Journey", "FixtureJourney", "Interpretation", "Blueprints", "Move", "Interaction", "CollectionPlan", "JourneyPlan", "Continuation"}:
             instructions = ("设计可执行的业务验收方案。只返回与给定 schema 匹配的单个 JSON 实例。"
                             "所有标识只选给定编号。无须的可选属性请省略。不判断通过或失败。"
                             + json.dumps(schema.model_json_schema(),ensure_ascii=False))
@@ -170,6 +170,10 @@ class ModelClient:
                         "messages":[{"role":"system","content":instructions},{"role":"user","content":json.dumps({"task":task, **data},ensure_ascii=False)}]}
                 if self.provider in {"deepseek", "opencode_free"}:
                     body["thinking"] = {"type":"disabled"}
+                if self.provider == "local":
+                    from .schema import digest
+                    body["chat_template_kwargs"] = {"enable_thinking": False}
+                    entry.update(profile="loopback-json/1", prompt_sha256=digest(body))
                 from .budget import reserve
                 reservation=reserve(self.provider,config['model'],body['messages'],body['max_tokens'])
                 if reservation:entry['cost_reservation']=reservation
@@ -204,6 +208,15 @@ class ModelClient:
                                      raw["id"] if self.provider == "opencode_free" else call_id),
                                  http_status=response.status_code)
                     choice = raw["choices"][0]
+                    if self.provider == "local":
+                        import hashlib
+                        if (response.status_code != 200 or not raw.get("id")
+                                or raw.get("model") != config["model"]
+                                or choice.get("finish_reason") != "stop"
+                                or choice["message"].get("tool_calls")):
+                            raise ModelUnavailable("本地服务未确认模型身份或完整文本结果")
+                        entry.update(response_sha256=hashlib.sha256(response.content).hexdigest(),
+                                     response_event="complete")
                     if self.provider == "opencode_free":
                         import hashlib
                         entry["response_sha256"] = hashlib.sha256(response.content).hexdigest()
@@ -224,13 +237,13 @@ class ModelClient:
             candidate=payload
             self.last_candidate=payload
             result = schema.model_validate(payload)
-            if self.provider in FREE_HTTP:
+            if self.provider in FREE_HTTP or self.provider == "local":
                 from .schema import digest
                 from .security import Redactor
                 if entry.get("response_event") != "complete":
                     raise ModelUnavailable("免费接口缺少终态")
                 entry["answer_digest"] = digest(Redactor()(payload))
-            if self.provider == "codex_sol" or self.provider in FREE_HTTP:
+            if self.provider in {"local","codex_sol"} or self.provider in FREE_HTTP:
                 entry["outcome"] = "completed"
             entry.update(status="completed", usage=usage)
             from .budget import finish
@@ -250,7 +263,7 @@ class ModelClient:
             raise
         except Exception as exc:
             entry.update(status="error", error_type=type(exc).__name__)
-            if self.provider in FREE_HTTP:
+            if self.provider in FREE_HTTP or self.provider == "local":
                 entry["outcome"] = response_outcome(entry)
                 entry.pop("answer_digest", None)
             from .budget import finish

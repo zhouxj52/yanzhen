@@ -44,6 +44,38 @@ class Journey(Strict):
     counterexample: str = Field(min_length=1, max_length=512)
 
 
+class Contrast(Strict):
+    # A falsifiable prediction on an existing assertion; never supplies a pass condition.
+    check: str
+    observed: str | bool | int | float
+
+
+class ContrastJourney(Journey):
+    challenges: list[Contrast] = Field(min_length=1)
+
+
+def bind_challenges(case, checks):
+    """Bind only to independently declared predicates with matching scalar types."""
+    expected = {c.probe.id: c.expected for c in checks}
+    used = set()
+    for item in case.challenges:
+        require(
+            item.check in expected and item.check not in used,
+            "反例检查点须来自目录且不能重复",
+        )
+        value = expected[item.check]
+        require(
+            type(value) is type(item.observed) and value != item.observed,
+            "反例须与标准同类型且取值不同",
+        )
+        require(not isinstance(value, str) or len(item.observed) <= 240, "反例文本过长")
+        used.add(item.check)
+    require(
+        not any(c in case.title + case.counterexample for c in "？?"), "请采用陈述句"
+    )
+    return [i.model_dump() for i in case.challenges]
+
+
 class FixtureJourney(Journey):
     sample: str = Field(description="从候选测试数据中选择一个编号，例如 A 或 B")
 
@@ -334,6 +366,7 @@ async def design_journeys(
     strategies=None,
     context=None,
     grouped=False,
+    contrast=False,
 ):
     spans = requirement_spans(text)
     require(spans, "未找到可规划的验收需求")
@@ -356,6 +389,7 @@ async def design_journeys(
         index.setdefault(op["intent"], []).append(op["id"])
     cases, gaps = [], []
     selections = {}
+    challenges = {}
     groups = list(batches(spans, catalog))
     ledger = []
     try:
@@ -470,12 +504,44 @@ async def design_journeys(
                     ],
                     "instructions": "只为这条需求设计一个测试用例，返回单个对象。requirement 原样保留编号。steps 为操作编号数组，按执行顺序写出所有递归前置操作，最后执行与原文 intent 相符的唯一业务动作。用中文写简短标题及本用例能识别的具体反例。",
                 }
+                if getattr(model, "provider", None) == "openjiuwen":
+                    import os
+
+                    if os.getenv("YZ_OPENJIUWEN_MODEL_PROVIDER") == "local":
+                        data["instructions"] += (
+                            "标题和反例均用陈述句。反例给出与预期相反、可被读回证据推翻的具体结果。"
+                            "并列的操作由你选择核验先后。每个编号只写一次。"
+                        )
                 if (context or {}).get(cid):
                     data["grounded_hypotheses"] = context[cid]
                     data["instructions"] += (
                         " 参考附带的候选语义设计反例，不能扩大原文授权范围或替换预期。"
                     )
                 schema = Journey
+                if contrast:
+                    schema = ContrastJourney
+                    inputs = [
+                        c
+                        for c in catalog.checks
+                        if matches_intent(span["text"], c.criterion)
+                        and type(c.expected) in (int, str, bool, float)
+                    ]
+                    data["checks"] = [
+                        dict(
+                            check=c.probe.id,
+                            after=c.probe.after_action_id,
+                            actor=c.probe.actor,
+                            pointer=c.probe.pointer,
+                            expected=c.expected,
+                        )
+                        for c in inputs
+                    ]
+                    data["instructions"] += (
+                        " 另选有判别力的独立读回检查作为反例。challenges 数组每项含 check 检查编号、"
+                        "observed 假设故障时实际读到的值，必须和对应 expected 同类型且不同。"
+                        "优先选择交互提示与后续独立读回可能冲突的具体字段。反例说明只描述你选择的假设，"
+                        "不得预判结果。假设不改变原标准。"
+                    )
                 options = (samples or {}).get(cid)
                 if options:
                     schema = FixtureJourney
@@ -503,6 +569,8 @@ async def design_journeys(
                         compile_journeys(
                             text, proposed, target, JourneyPlan(cases=[case]), [cid]
                         )
+                        if contrast:
+                            challenges[cid] = bind_challenges(case, inputs)
                         catalog = proposed
                         if options:
                             selections[cid] = dict(choice=case.sample, options=options)
@@ -532,6 +600,8 @@ async def design_journeys(
             JourneyPlan(cases=cases),
             [c.requirement for c in cases],
         )
+        if challenges:
+            bundle.discovery["challenges"] = challenges
         if selections:
             bundle.discovery["sample_choices"] = selections
             bundle.discovery["selected_catalog"] = catalog.model_dump(mode="json")

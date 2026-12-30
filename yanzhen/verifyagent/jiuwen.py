@@ -20,7 +20,7 @@ def availability():
         installed = version('openjiuwen')
     except PackageNotFoundError:
         installed = None
-    config = model_config(provider) if provider in {'deepseek', 'qwen', 'codex_sol', 'opencode_free', 'openbmb_free'} else {}
+    config = model_config(provider) if provider in {'local', 'deepseek', 'qwen', 'codex_sol', 'opencode_free', 'openbmb_free'} else {}
     return {'sdk_version': installed, 'required_version': SDK_VERSION, 'installed': installed == SDK_VERSION,
             'model_provider': provider, 'enabled': bool(config.get('enabled')),
             'configured': bool(config.get('key')) or bool(config.get('allow_no_key')),

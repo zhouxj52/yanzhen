@@ -272,7 +272,8 @@ def join_deployment_calls(model, environment, info):
 
 
 class Job:
-    def __init__(self, submission, service):
+    def __init__(self, submission, service, *, trusted_profile=None):
+        self.trusted_profile = trusted_profile
         self.req, self.service = submission, service
         self.auto = not submission.url
         self.sandbox = None
@@ -360,7 +361,7 @@ class Job:
         if submission.mode == "cloud" and not self.parent:
             require(
                 os.getenv("YZ_OPENJIUWEN_MODEL_PROVIDER")
-                in {"opencode_free", "openbmb_free", "codex_sol"},
+                in {"local", "opencode_free", "openbmb_free", "codex_sol"},
                 "请启用明确授权的模型连接",
             )
         if self.auto:
@@ -379,6 +380,18 @@ class Job:
             if submission.schema_url
             else [],
         )
+        if trusted_profile:
+            require(submission.url in trusted_profile["origins"] and submission.isolated
+                    and submission.catalog and not submission.repository, "目标与操作授权不符")
+            self.target.identities = trusted_profile["identities"]
+            self.state["experience"] = dict(profile=trusted_profile["digest"],
+                                            roles=trusted_profile["roles"])
+            if self.parent:
+                require(self.parent.get("experience")==self.state["experience"] and
+                        self.parent["plan"]["target"]["identities"]==self.target.model_dump()["identities"],
+                        "复验不可更换原身份或配置")
+        elif self.parent:
+            require(not self.parent.get("experience"),"受控任务须从原授权入口复验")
         policy = TargetPolicy(self.target)
         if submission.schema_url:
             policy.validate(submission.schema_url)
@@ -927,6 +940,7 @@ class Job:
                 model=getattr(self, "flow_model", None),
                 strategies=getattr(self, "strategies", None),
                 grouped=self.auto,
+                contrast=bool(self.trusted_profile),
                 context=exploration.context(self.scope.report) if self.auto else {},
             )
             if self.auto:
@@ -1041,6 +1055,12 @@ class Job:
             contracts=[c.model_dump(mode="json") for c in b.contracts] if b else [],
             parent_run=self.parent["run_id"] if self.parent else None,
         )
+        if self.trusted_profile:
+            plan["experience"]=self.state["experience"]
+            plan["challenges"]=b.discovery["challenges"] if b and b.contracts else {}
+            if self.parent:
+                require(plan["challenges"]==original["challenges"] and plan["scenarios"]==original["scenarios"],
+                        "复验计划发生变化")
         if self.auto:
             plan["execution_order"] = list(MANAGED_STAGES)
             plan["automation"] = self.state["automation"]

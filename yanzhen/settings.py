@@ -25,6 +25,19 @@ def initialize() -> None:
 
 
 def model_config(provider: str = "qwen") -> dict:
+    if provider == "local":
+        from urllib.parse import urlsplit
+        url = os.getenv("YZ_LOCAL_URL", "http://127.0.0.1:8080/v1").rstrip("/")
+        parsed = urlsplit(url)
+        if (parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "::1"}
+                or parsed.username is not None or parsed.password is not None
+                or parsed.path != "/v1" or parsed.query or parsed.fragment or not parsed.port
+                or url != f"http://{parsed.netloc}/v1"):
+            raise ValueError("本地模型仅允许回环地址、端口及 /v1 路径")
+        name = os.getenv("YZ_LOCAL_MODEL", "").strip()
+        return dict(enabled=os.getenv("YZ_ENABLE_MODEL") == "1" and
+                    os.getenv("YZ_OPENJIUWEN_MODEL_PROVIDER") == "local",
+                    base_url=url, model=name, key="", allow_no_key=bool(name))
     if provider == "codex_sol":
         from shutil import which
         from .verifyagent.codex_sol import MODEL

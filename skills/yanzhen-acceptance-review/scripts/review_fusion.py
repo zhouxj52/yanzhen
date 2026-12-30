@@ -469,6 +469,63 @@ def verify_http_call(c, leaf, records, seen):
                for phase in ("started","completed")], "公开模型的工作流节点或用量不符")
 
 
+def verify_experience(s, p):
+    if not any(k in p for k in ("experience", "challenges")) and not s.get("experience"):
+        return None
+    check(s["experience"] == p["experience"] and p["input"] == s["input"],
+          "工作区与用例输入不一致")
+    contracts = {c["id"]: c for c in p["contracts"]}
+    check(contracts and set(contracts) == set(p["scenarios"]) == set(p["challenges"]),
+          "反例与用例数量不一致")
+    original = not s["input"]["parent"]
+    calls = (s.get("model") or {}).get("calls", [])
+    leaves = [c["underlying_call"] for c in calls if c["status"] == "completed"]
+    if original:
+        check(leaves and all(c["provider"] == "local" for c in leaves), "缺少本机模型规划依据")
+    else:
+        check(not calls and not s.get("design_review"), "复验不可重新生成用例")
+    for cid, contract in contracts.items():
+        steps = p["scenarios"][cid]
+        items = p["challenges"][cid]
+        expected = {v["id"]: v["expected"] for v in contract["postconditions"]}
+        check(items and len({v["check"] for v in items}) == len(items), "反例为空或重复")
+        for v in items:
+            actual = v["observed"]
+            check(v["check"] in expected and type(actual) is type(expected[v["check"]])
+                  and actual != expected[v["check"]], "反例与验收标准冲突")
+        if original:
+            query = dict(requirement=cid, title=contract["title"],
+                         steps=[a["id"] for a in steps["actions"]],
+                         counterexample=steps["counterexample"], challenges=items)
+            check(any(r["metadata"] in leaves and
+                      digest(r["unvalidated_model_candidate"]) == digest(query)
+                      for r in s["design_review"]), "原始模型答复与用例不一致")
+    return digest([s["experience"], p["scenarios"], p["challenges"],
+                   s["input"]["value"], s["input"]["requirements"], s["input"]["catalog"]])
+
+
+def verify_local_call(call, leaf, records, seen):
+    rt=call["runtime"]
+    matches=[r for r in records if r["metadata"]==leaf]
+    check(rt["model_provider"]==leaf["provider"]=="local" and leaf["task"]==call["task"]
+          and call["provider"]==rt["framework"]=="openjiuwen" and rt["native_tools"]==[]
+          and len(matches)==1 and leaf.get("call_record") not in seen, "本地规划回执缺失或重复")
+    seen.add(leaf["call_record"])
+    if leaf["status"]=="error":
+        check(call["status"]=="error" and leaf["outcome"] in {"unknown","rejected","not_sent"}
+              and not leaf.get("answer_digest"), "失败请求不可计作有效结果")
+        return
+    check(leaf["profile"]=="loopback-json/1" and leaf["request_sent"] is True
+          and leaf["model"]==leaf["requested_model"] and leaf["model"]
+          and leaf["response_id"] and leaf["http_status"]==200 and leaf["response_event"]=="complete"
+          and leaf["outcome"]==leaf["status"]==call["status"]=="completed"
+          and leaf["call_record"]==leaf["call_id"]+".json"
+          and all(re.fullmatch("[0-9a-f]{64}", leaf[k]) for k in ("prompt_sha256","response_sha256"))
+          and digest(matches[0]["unvalidated_model_candidate"])==leaf["answer_digest"]
+          and [n["node"] for n in rt["nodes"] if n["state"]=="completed"]==
+          ["request","model_planning","schema_validation","return"],"本机调用与工作流不符")
+
+
 def verify_sol_calls(s):
     """Reconcile Codex with local dispatch records, never infer success from tokens."""
     seen = set()
@@ -482,6 +539,9 @@ def verify_sol_calls(s):
         for c in usage.get("calls", []):
             leaf = c.get("underlying_call") or {}
             runtime = c.get("runtime") or {}
+            if "local" in {runtime.get("model_provider"), leaf.get("provider")} or leaf.get("profile")=="loopback-json/1":
+                verify_local_call(c, leaf, records, seen)
+                continue
             if "http_protocol" in leaf or "http_protocol" in runtime:
                 if not leaf:
                     check(c.get("status") == "error" and not c.get("request_sent")
@@ -23158,6 +23218,7 @@ def review(path, source=None):
         "结果契约不符",
     )
     verify_sol_calls(s)
+    contrast_digest = verify_experience(s, p)
     verify_inventory(s, p)
     verify_flask_services(p, source, f)
     verify_initial_account((p.get("automation") or {}).get("environment") or {})
@@ -23409,6 +23470,7 @@ def review(path, source=None):
         verified="error" not in verdicts.values(),
         blocked_checks=[k for k, v in verdicts.items() if v == "error"],
         trial_archives=trials,
+        **({"contrast_digest": contrast_digest} if contrast_digest else {}),
         decision=expected,
         checks=verdicts,
         **reviewed_go_scopes(s["native"]),
@@ -23422,6 +23484,7 @@ def compare(first, second):
         and second["verified"]
         and first["contract"] == second["contract"]
         and first["policy"] == second["policy"]
+        and first.get("contrast_digest") == second.get("contrast_digest")
         and first["id"] == second["parent"]
         and first["run"] == second["parent_run"],
         "初验与复验不具备可比性",

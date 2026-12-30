@@ -51,6 +51,9 @@ def create_app() -> FastAPI:
     app.state.verify_jobs = verify_service
     app.include_router(verify_router(verify_service))
     app.include_router(fusion.router())
+    if os.getenv("YZ_EXPERIENCE_PROFILE"):
+        from .acceptanything.experience import router as experience_router
+        app.include_router(experience_router(fusion,os.environ["YZ_EXPERIENCE_PROFILE"]))
     app.include_router(demo_router)
     app.include_router(todo_router)
     app.mount("/static", StaticFiles(directory=ROOT / "yanzhen" / "web"), name="static")
