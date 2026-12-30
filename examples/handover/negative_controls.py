@@ -119,6 +119,7 @@ def main(path):
             test.write_bytes(payload)
             return subprocess.run(
                 [sys.executable, "-I", "-S", str(reviewer), str(test)],
+                check=False,
                 capture_output=True,
                 text=True,
             )

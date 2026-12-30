@@ -48,8 +48,8 @@ async def main(opts):
         )
     os.environ["YZ_LOCAL_MODEL"] = model
     opa = os.environ.get("YZ_OPA_BIN") or shutil.which("opa")
-    if not opa or "Version: 1.23.2" not in subprocess.check_output(
-        [opa, "version"], text=True
+    if not opa or "Version: 1.23.2" not in await asyncio.to_thread(
+        subprocess.check_output, [opa, "version"], text=True
     ):
         raise SystemExit("需要 OPA 1.23.2，安装方法见部署说明")
     os.environ["YZ_OPA_BIN"] = opa
