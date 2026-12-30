@@ -10,7 +10,7 @@ import asyncio
 import hashlib
 import re
 import secrets
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import Literal
 from urllib.parse import parse_qsl, urlencode
 
@@ -166,9 +166,25 @@ class Relay:
                     "Content-Type": "application/x-www-form-urlencoded",
                 }
             )
-        async with self.client.stream(
-            "POST" if body is not None else "GET", url, headers=headers, content=body
-        ) as response:
+        # Some session middleware refreshes cookies even on static routes.
+        # Give each asset its own anonymous, disposable cookie jar. Never let
+        # Response A affect a concurrent asset, the form POST or a readback.
+        if asset:
+            insist(body is None, "blocked")
+        transport = (
+            httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=10)
+            if asset
+            else nullcontext(self.client)
+        )
+        async with (
+            transport as client,
+            client.stream(
+                "POST" if body is not None else "GET",
+                url,
+                headers=headers,
+                content=body,
+            ) as response,
+        ):
             if body is not None:
                 self.row["write"]["status"] = response.status_code
                 self.save()
@@ -187,11 +203,7 @@ class Relay:
                 self.save()
                 return
             if asset:
-                insist(
-                    response.status_code == 200
-                    and not response.headers.get_list("set-cookie"),
-                    "blocked",
-                )
+                insist(response.status_code == 200, "blocked")
             content = bytearray()
             async for part in response.aiter_bytes():
                 content.extend(part)

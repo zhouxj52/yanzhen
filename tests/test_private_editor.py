@@ -246,17 +246,31 @@ def station(monkeypatch, tmp_path):
     job.dropped = False
     job.reads = 0
     job.read_code = 200
+    job.asset_code = 200
+    job.asset_headers = {"Content-Type": "text/javascript"}
+    job.asset_credentials = []
+    job.document_credentials = []
 
     def request(r):
         job.requests.append((r.method, str(r.url)))
-        assert str(r.url).startswith(HOST + "/") and SESSION in r.headers["cookie"]
+        assert str(r.url).startswith(HOST + "/")
+        if r.method == "GET" and r.url.path in (
+            "/assets/app-41e.js",
+            "/assets/base.css",
+        ):
+            job.asset_credentials.append(r.headers.get("cookie"))
+            if r.url.path.endswith(".css"):
+                return httpx.Response(
+                    200, text="", headers={"Content-Type": "text/css"}
+                )
+            return httpx.Response(
+                job.asset_code, text=job.js, headers=job.asset_headers
+            )
+        job.document_credentials.append(r.headers.get("cookie"))
+        assert SESSION in r.headers["cookie"]
         if r.method == "GET" and r.url.path == job.path:
             return httpx.Response(
                 200, text=job.html, headers={"Content-Type": "text/html"}
-            )
-        if r.method == "GET" and r.url.path == "/assets/app-41e.js":
-            return httpx.Response(
-                200, text=job.js, headers={"Content-Type": "text/javascript"}
             )
         if r.method == "POST" and r.url.path == job.path:
             assert not job.write
@@ -871,3 +885,36 @@ def test_authorization_is_rechecked_after_dispatch_is_journalled(station):
     assert row["state"] == "incomplete" and row["reason"] == "not_ready"
     assert row["write"]["status"] is None and station.write is None
     assert execute(station) == row and station.write is None
+
+
+def test_assets_cannot_read_or_replace_session(station):
+    station.asset_headers["Set-Cookie"] = "ident=from-static; Path=/"
+    station.js += """
+    const style = document.createElement('link');
+    style.rel = 'stylesheet';
+    style.href = '/assets/base.css';
+    document.head.appendChild(style);
+    """
+    row = execute(station)
+    assert row["state"] == "observed"
+    assert station.asset_credentials == [None, None]
+    assert station.document_credentials == ["ident=" + SESSION] * 4
+    assert "from-static" not in str(row)
+
+
+@pytest.mark.parametrize(
+    "code,content",
+    [(302, "text/javascript"), (401, "text/javascript"), (200, "text/html")],
+)
+def test_asset_redirect_and_wrong_content_remain_blocked(station, code, content):
+    station.asset_code = code
+    station.asset_headers = {
+        "Content-Type": content,
+        "Location": "/assets/next.js",
+        "Set-Cookie": "ident=other; Path=/",
+    }
+    row = execute(station)
+    assert row["state"] == "incomplete" and row["reason"] == "blocked"
+    assert not station.write and not station.prompts
+    assert station.asset_credentials == [None]
+    assert all("/next.js" not in url for _, url in station.requests)
