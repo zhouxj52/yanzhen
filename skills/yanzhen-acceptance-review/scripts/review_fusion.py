@@ -12235,6 +12235,150 @@ def check_web_entry(env,row,act,root=None,*,paired=False):
           "服务镜像与本次锁文件安装记录不匹配")
 
 
+
+def verify_installer_sequence(env, row, action):
+    """Review only the first-use transport. This never establishes business credit."""
+    init = env["php_initialization"]
+    profile = init["profile"]
+    roles = {r["name"]: r for r in env["services"]}
+    app, db = roles["application"], roles["database"]
+    providers = {"mysql": "mariadb", "mariadb": "mariadb", "pgsql": "postgres"}
+    check(env["environment"] == "isolated" and init["state"] == "service_responded"
+          and init["entry"] == "artisan migrate --no-interaction" and init["app_env"] == "staging"
+          and profile["kind"] == "artisan_migrate" and profile["framework"] == "laravel"
+          and profile["mode"] == "isolated_new_database"
+          and len(roles) == len(env["services"]) == 3 and "yz-edge" in roles
+          and app["source_readonly"] is True and app["port"] == 8080 and app["entry"] == "public/index.php"
+          and app["stages"] == ["install", "migrate", "serve"]
+          and env["ready"]["application"] == "application"
+          and not env["ready"].get("partial") and env["ready"].get("ui") is None
+          and env["ready"].get("probe") == "/"
+          and env["readiness_history"][-1]["landing"]["path"] == action["path"]
+          and env["readiness_history"][-1]["landing"]["status"] == 200
+          and type(env["readiness_history"][-1]["landing"]["hops"]) is int
+          and env["readiness_history"][-1]["landing"]["hops"] == len(row["observed"]["landing"]) - 1
+          and type(env["ready"]["status"]) is int and env["ready"]["status"] == row["observed"]["landing"][0]["status"]
+          and db["requested"].partition(":")[0] == providers[profile["database"]]
+          and db["probe"]["state"] == "ready" and db["probe"]["method"] == "database-query",
+          "顺序引导的服务、数据库或迁移证据不匹配")
+
+    def hashed(v):
+        return isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v)
+
+    def integer(v):
+        return type(v) is int and v >= 0
+
+    def inventory(value):
+        check(set(value) == {"application", "database", "gateway", "migrations", "tables",
+                             "identity_tables", "identities", "business_rows", "counts_sha256"}
+              and all(value[k] == roles[role]["container"] and hashed(value[k])
+                      for k, role in (("application", "application"), ("database", "database"), ("gateway", "yz-edge")))
+              and len({value["application"], value["database"], value["gateway"]}) == 3
+              and all(integer(value[k]) for k in ("migrations", "tables", "identity_tables",
+                                                   "identities", "business_rows"))
+              and 0 < value["identity_tables"] < value["tables"] and value["identities"] == 0
+              and value["migrations"] > 0 and hashed(value["counts_sha256"]),
+              "引导时的作业归属、身份或数据库计数不匹配")
+
+    def landing(chain, after):
+        check(isinstance(chain, list) and chain and chain[0]["path"] == "/"
+              and len({hop["path"] for hop in chain}) == len(chain), "入口重定向缺失或循环")
+        for i, hop in enumerate(chain):
+            path = hop["path"]
+            auth = re.fullmatch(r"/(?:[a-z]{2}(?:-[A-Z]{2})?/)?(?:login|log-in|signin|sign-in|signup|sign-up|register|registration)/?", path)
+            end = i == len(chain) - 1
+            check(set(hop) == {"path", "status"} and type(hop["status"]) is int
+                  and (hop["status"] == 200 and (auth if after else action["path"] == path)
+                       if end else hop["status"] in (301, 302, 303, 307, 308)
+                       and (auth or path in ("/", "/home", "/home/"))), "引导入口或独立回访跳转不明")
+
+    observed = row["observed"]
+    check(set(observed) == {"snapshot", "source_sha256", "view_sha256", "landing", "before", "status", "identity"}
+          and observed["snapshot"] == env["snapshot"] and hashed(observed["snapshot"])
+          and hashed(observed["source_sha256"]) and hashed(observed["view_sha256"])
+          and observed["identity"] is False and type(observed["status"]) is int and observed["status"] == 200
+          and observed["before"]["business_rows"] == 0 and row["binding"] == digest([observed, [action]])
+          and row["options"] == [action] and type(row["selection"]["choice"]) is int and row["selection"]["choice"] == 1
+          and row.get("instruction") and row["input_digest"] == digest({
+              "instruction": row["instruction"], "observed": observed, "options": {"1": action}}),
+          "首次引导与实际选择、快照或空库不一致")
+    start = action["start"]
+    endpoint, step_name, page_guard = action["channel"]
+    check(isinstance(action["channel"], list)
+          and step_name in ("step","index","position","stepIndex","step_index")
+          and page_guard in ("_token","csrf","_csrf","csrf_token","csrfToken","_csrf_token")
+          and re.fullmatch(re.escape(action["path"].rstrip("/")) +
+              r"/(?:(?:start|continue|advance|next|run|process|apply|perform|execute)?[-_]?(?:step|phase|stage|task|action|command)|next|advance|continue)/?",
+              endpoint, re.I | re.ASCII)
+          and digest(action["channel"]) == action["channel_sha256"],
+          "引导必须绑定已观察到的本地序号和防伪字段")
+    check(integer(start) and start in (0, 1) and hashed(action["channel_sha256"])
+          and re.fullmatch(r"/(?:[a-z]{2}(?:-[A-Z]{2})?/)?(?:setup|install|installation|wizard)/?", action["path"])
+          and type(action["protocol"]) is int and action["mail"] is False
+          and action == dict(kind="installer_sequence", protocol=1, path=action["path"], method="POST",
+                             encoding="json", fields="sequence_and_page_guard", channel_sha256=action["channel_sha256"], channel=action["channel"],
+                             start=start, database="isolated_new_database", mail=False), "引导含未经批准的字段或路径")
+    inventory(observed["before"])
+    landing(observed["landing"], False)
+    receipt = row["sequence"]
+    check(set(receipt) in ({"digest", "outcome", "events"}, {"digest", "outcome", "events", "readback"})
+          and receipt["digest"] == digest([row["binding"], {k: v for k, v in receipt.items() if k != "digest"}]),
+          "引导回执内容已改变")
+    events = receipt["events"]
+    check(isinstance(events, list), "引导缺少每次提交的回执")
+    prior = None
+    requests = set()
+    for i, item in enumerate(events):
+        inventory(item["before"])
+        step = {k:item[k] for k in ("index", "channel_sha256", "view_sha256", "before", "request_sha256", "method")}
+        phase = item["state"]
+        keys = set(step) | {"state", "binding"}
+        check(item["method"] == "POST" and integer(item["index"]) and item["index"] == start+i and hashed(item["view_sha256"])
+              and hashed(item["request_sha256"]) and item["request_sha256"] not in requests
+              and item["channel_sha256"] == action["channel_sha256"]
+              and item["binding"] == digest([row["binding"], prior, dict(**step, state="pending")])
+              and ((prior["state"] == "acknowledged" and prior["more"] is True) if i
+                   else item["before"] == observed["before"] and item["view_sha256"] == observed["view_sha256"]),
+              "序号、页面、通道、前置条件或写入顺序有误")
+        requests.add(item["request_sha256"])
+        if "status" in item:
+            keys.add("status")
+            check(integer(item["status"]) and 100 <= item["status"] <= 599, "步骤缺少 HTTP 状态")
+        if "response_sha256" in item:
+            keys.update(("response_sha256","response_bytes"))
+            check(hashed(item["response_sha256"]) and integer(item["response_bytes"]) and "status" in item,
+                  "引导响应摘要不完整")
+        if phase == "acknowledged":
+            keys.add("more")
+            check(200 <= item["status"] < 300 and item["response_bytes"] > 0
+                  and type(item["more"]) is bool, "步骤未获明确确认")
+        elif phase == "refused":
+            check(i and i == len(events)-1 and item["status"] == 403 and "response_sha256" in item,
+                  "拒绝后不能继续派发步骤")
+        else:
+            check(phase == "pending" and i == len(events)-1, "写入回执未知，禁止继续")
+        check(set(item) == keys, "引导事件含额外字段")
+        prior = item
+    outcome = receipt["outcome"]
+    if "readback" in receipt:
+        proof = receipt["readback"]
+        landing(proof["landing"], True)
+        inventory(proof["after"])
+        check(set(proof) == {"landing", "source_sha256", "after", "form"}
+              and proof["form"] == "local_identity" and hashed(proof["source_sha256"])
+              and proof["source_sha256"] != observed["source_sha256"]
+              and prior and "error" not in row and (
+                  prior["state"] == "acknowledged" and prior["more"] is False
+                  and outcome == "complete" and row["state"] == "selected"
+                  or prior["state"] == "refused" and outcome == "refused" and row["state"] == "unconfirmed"),
+              "缺少独立的新会话入口，或拒绝被计为完成")
+    else:
+        check(row.get("error") and "onboarding" not in env and (
+            not events and row["state"] == outcome == "blocked" or events and row["state"] == "unconfirmed"
+            and outcome == ("refused" if prior["state"] == "refused" else "unconfirmed")),
+            "未核实的引导不得进入后续注册")
+
+
 def verify_recovery_trial(env, row, action):
     kind=action["kind"]
     services=env.get("services",[])
@@ -12254,6 +12398,8 @@ def verify_recovery_trial(env, row, action):
     if kind=="local_member":
         check(row["state"] in ("provisioned", "unconfirmed", "blocked"), "身份准备没有明确状态")
         return
+    if kind=="installer_sequence":
+        return verify_installer_sequence(env,row,action)
     if kind=="first_run":
         return verify_initial_wizard(env,row,action)
     if kind=="initial_preferences":
@@ -14080,6 +14226,16 @@ def verify_recovery(s, p):
     a = p.get("automation") or {}
     env = a.get("environment") or {}
     history = env.get("recovery", [])
+    sequences = [row for row in history if any(opt.get("kind") == "installer_sequence"
+                                                for opt in row.get("options", ()))]
+    check(len(sequences) <= 1 and all(len(row["options"]) == 1 and "binding" in row
+          and row["observed"]["snapshot"] == env["snapshot"] == p["project"]["source_sha256"]
+          and ((row.get("selection") or {}).get("choice") == 1 or "onboarding" not in env)
+          for row in sequences) and all(("sequence" in row) == (row in sequences and
+          (row.get("selection") or {}).get("choice") == 1) for row in history)
+          and (not sequences or not any(opt.get("kind") == "first_run"
+                                       for row in history for opt in row.get("options", ()))),
+          "首次引导回执孤立或被重复派发")
     verify_new_members(p, history)
     verify_fixture_binding(p,env,history)
     published=[r for r in history if r.get("selection",{}).get("choice") and r["state"]=="verified"
