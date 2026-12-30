@@ -332,6 +332,26 @@ def test_compile_rechecks_pair_not_just_each_field(tmp_path, target, change):
     assert all(rule.source.basis == "assumption" for rule in contract.postconditions)
 
 
+@pytest.mark.parametrize("change", ["legacy", "no-steps", "duplicate", "missing-id"])
+def test_incomplete_or_ambiguous_plan_has_no_direct_field_authority(tmp_path, target, change):
+    from types import SimpleNamespace
+
+    scope = authored(tmp_path)
+    bundle, _ = model_independent(scope, target)
+    scenarios = bundle.discovery["design"]["scenarios"]
+    if change == "legacy":
+        bundle = SimpleNamespace(contracts=bundle.contracts)
+    elif change == "no-steps":
+        scenarios[0].pop("actions")
+    elif change == "missing-id":
+        scenarios[0].pop("contract")
+    else:
+        scenarios.append(dict(scenarios[0]))
+    obligations.qualify(bundle, scope)
+    assert all(p.source.basis == "assumption" for p in bundle.contracts[0].postconditions)
+    assert all(a["authority"] == "assumption" for a in scope.report["cases"][0]["assertions"])
+
+
 def test_conflicting_controls_replayed(tmp_path, target, standalone):
     brief = BRIEF + "\n" + BRIEF.replace("[R1]", "[R2]").replace("true", "1")
     scope = authored(tmp_path, brief)

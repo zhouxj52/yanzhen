@@ -279,10 +279,14 @@ def locate_target(probe):
 def qualify(bundle, scope):
     records = {row["id"]: row for row in scope.report["cases"]}
     items = {i["id"]: i for i in scope.report["obligations"]}
-    planned = {
-        s["contract"]["id"]: s["actions"]
-        for s in bundle.discovery.get("design", {}).get("scenarios", [])
-    }
+    # Older contracts need no action catalog. A written field has authority
+    # only when one complete scenario can be matched to its original steps.
+    design = (getattr(bundle, "discovery", None) or {}).get("design") or {}
+    planned = {}
+    for scenario in design.get("scenarios") or ():
+        key = (scenario.get("contract") or {}).get("id")
+        if key in records and records[key]["kind"] == written_json.KIND:
+            planned[key] = None if key in planned else scenario.get("actions")
     for c in bundle.contracts:
         row = records[c.id]
         probes = {p.id: p for p in c.probes}
@@ -293,7 +297,7 @@ def qualify(bundle, scope):
         ):
             row["conflict"] = True
         direct_field = row["kind"] == written_json.KIND and written_json.matches(
-            row, items.get(row.get("obligation")), c, planned.get(c.id, [])
+            row, items.get(row.get("obligation")), c, planned.get(c.id) or []
         )
         for r in c.postconditions:
             p = probes[r.left]
