@@ -1,0 +1,700 @@
+{
+  "name": "交接单签收",
+  "roles": {
+    "alice": "发件人",
+    "bob": "收件人"
+  },
+  "versions": {
+    "a": "初始版本",
+    "b": "修复版本"
+  },
+  "label": "交接单标题",
+  "default": "春季展览布展单",
+  "requirement": "【验收01】发件人在空白表单提交题为“$input”的交接单，刷新后标题不变、状态为“待签收”且发件人无签收按钮，收件人打开同一编号时看到相同的标题和状态且可以签收，确认后立即提示“签收成功”并显示“已签收”，此后双方刷新页面和各自调用详情接口都必须读到同一标题和“已签收”，接口应返回 HTTP 200、修订号 2 和实际查看人身份，收件人刷新后不再显示签收按钮，期间独立对照单“场地核对单”在操作前后均应保持“待签收”和修订号 1。",
+  "catalog": {
+    "operations": [
+      {
+        "label": "发件人读取独立对照单",
+        "action": {
+          "id": "baseline",
+          "kind": "http_request",
+          "actor": "alice",
+          "url": "api/tickets/control",
+          "method": "GET",
+          "depends_on": [],
+          "timeout_ms": 4000,
+          "retries": 0
+        },
+        "intent": ""
+      },
+      {
+        "label": "发件人打开新增交接单页面",
+        "action": {
+          "id": "new",
+          "kind": "navigate",
+          "actor": "alice",
+          "url": "new",
+          "value": "exact_page",
+          "method": "GET",
+          "depends_on": [
+            "baseline"
+          ],
+          "timeout_ms": 4000,
+          "retries": 0
+        },
+        "intent": ""
+      },
+      {
+        "label": "发件人填写新单标题",
+        "action": {
+          "id": "title",
+          "kind": "fill",
+          "actor": "alice",
+          "locator": {
+            "by": "label",
+            "value": "标题",
+            "role": "button"
+          },
+          "value": "$input",
+          "method": "GET",
+          "depends_on": [
+            "new"
+          ],
+          "timeout_ms": 4000,
+          "retries": 0
+        },
+        "intent": ""
+      },
+      {
+        "label": "发件人提交交接单并进入详情",
+        "action": {
+          "id": "submit",
+          "kind": "click",
+          "actor": "alice",
+          "locator": {
+            "by": "role",
+            "value": "提交交接单",
+            "role": "button"
+          },
+          "value": {
+            "form": {
+              "method": "post",
+              "path": "submit",
+              "label": "提交交接单"
+            }
+          },
+          "method": "GET",
+          "depends_on": [
+            "title"
+          ],
+          "timeout_ms": 4000,
+          "retries": 0
+        },
+        "intent": ""
+      },
+      {
+        "label": "发件人刷新详情，交接本次新单编号",
+        "action": {
+          "id": "issued",
+          "kind": "reload",
+          "actor": "alice",
+          "value": "share_id",
+          "method": "GET",
+          "depends_on": [
+            "submit"
+          ],
+          "timeout_ms": 4000,
+          "retries": 0
+        },
+        "intent": ""
+      },
+      {
+        "label": "收件人打开本次新单的详情",
+        "action": {
+          "id": "inbox",
+          "kind": "navigate",
+          "actor": "bob",
+          "url": "tickets/{{issued:/id}}",
+          "method": "GET",
+          "depends_on": [
+            "issued"
+          ],
+          "timeout_ms": 4000,
+          "retries": 0
+        },
+        "intent": ""
+      },
+      {
+        "label": "收件人确认签收，观察即时反馈",
+        "action": {
+          "id": "sign",
+          "kind": "click",
+          "actor": "bob",
+          "locator": {
+            "by": "role",
+            "value": "确认签收",
+            "role": "button"
+          },
+          "value": {
+            "form": {
+              "method": "post",
+              "path": "receive",
+              "label": "确认签收"
+            }
+          },
+          "method": "GET",
+          "depends_on": [
+            "inbox"
+          ],
+          "timeout_ms": 4000,
+          "retries": 0
+        },
+        "intent": ""
+      },
+      {
+        "label": "发件人刷新当前交接单详情",
+        "action": {
+          "id": "sender",
+          "kind": "reload",
+          "actor": "alice",
+          "value": "fresh_read",
+          "method": "GET",
+          "depends_on": [
+            "sign"
+          ],
+          "timeout_ms": 4000,
+          "retries": 0
+        },
+        "intent": ""
+      },
+      {
+        "label": "发件人独立读取同一新单接口",
+        "action": {
+          "id": "sender_api",
+          "kind": "http_request",
+          "actor": "alice",
+          "url": "api/tickets/{{issued:/id}}",
+          "method": "GET",
+          "depends_on": [
+            "sender"
+          ],
+          "timeout_ms": 4000,
+          "retries": 0
+        },
+        "intent": ""
+      },
+      {
+        "label": "收件人刷新当前交接单详情",
+        "action": {
+          "id": "receiver",
+          "kind": "reload",
+          "actor": "bob",
+          "value": "fresh_read",
+          "method": "GET",
+          "depends_on": [
+            "sign"
+          ],
+          "timeout_ms": 4000,
+          "retries": 0
+        },
+        "intent": ""
+      },
+      {
+        "label": "收件人独立读取同一新单接口",
+        "action": {
+          "id": "receiver_api",
+          "kind": "http_request",
+          "actor": "bob",
+          "url": "api/tickets/{{issued:/id}}",
+          "method": "GET",
+          "depends_on": [
+            "receiver"
+          ],
+          "timeout_ms": 4000,
+          "retries": 0
+        },
+        "intent": ""
+      },
+      {
+        "label": "收件人最后复核独立对照单未被更改",
+        "action": {
+          "id": "control",
+          "kind": "http_request",
+          "actor": "bob",
+          "url": "api/tickets/control",
+          "method": "GET",
+          "depends_on": [
+            "sender_api",
+            "receiver_api"
+          ],
+          "timeout_ms": 4000,
+          "retries": 0
+        },
+        "intent": "【验收01】"
+      }
+    ],
+    "checks": [
+      {
+        "probe": {
+          "id": "baseline_title",
+          "source_type": "response",
+          "phase": "checkpoint",
+          "after_action": "http_request",
+          "after_action_id": "baseline",
+          "actor": "alice",
+          "pointer": "/body/title"
+        },
+        "expected": "场地核对单",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "baseline_status",
+          "source_type": "response",
+          "phase": "checkpoint",
+          "after_action": "http_request",
+          "after_action_id": "baseline",
+          "actor": "alice",
+          "pointer": "/body/status"
+        },
+        "expected": "待签收",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "baseline_revision",
+          "source_type": "response",
+          "phase": "checkpoint",
+          "after_action": "http_request",
+          "after_action_id": "baseline",
+          "actor": "alice",
+          "pointer": "/body/revision"
+        },
+        "expected": 1,
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "new_blank",
+          "source_type": "dom_text",
+          "phase": "checkpoint",
+          "after_action": "navigate",
+          "after_action_id": "new",
+          "actor": "alice",
+          "locator": {
+            "by": "label",
+            "value": "标题",
+            "role": "button"
+          },
+          "pointer": ""
+        },
+        "expected": "",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "issued_title",
+          "source_type": "dom_text",
+          "phase": "checkpoint",
+          "after_action": "reload",
+          "after_action_id": "issued",
+          "actor": "alice",
+          "locator": {
+            "by": "testid",
+            "value": "title",
+            "role": "button"
+          },
+          "pointer": ""
+        },
+        "expected": "$input",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "issued_state",
+          "source_type": "dom_text",
+          "phase": "checkpoint",
+          "after_action": "reload",
+          "after_action_id": "issued",
+          "actor": "alice",
+          "locator": {
+            "by": "testid",
+            "value": "state",
+            "role": "button"
+          },
+          "pointer": ""
+        },
+        "expected": "待签收",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "issued_button",
+          "source_type": "dom_visible",
+          "phase": "checkpoint",
+          "after_action": "reload",
+          "after_action_id": "issued",
+          "actor": "alice",
+          "locator": {
+            "by": "role",
+            "value": "确认签收",
+            "role": "button"
+          },
+          "pointer": ""
+        },
+        "expected": false,
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "inbox_title",
+          "source_type": "dom_text",
+          "phase": "checkpoint",
+          "after_action": "navigate",
+          "after_action_id": "inbox",
+          "actor": "bob",
+          "locator": {
+            "by": "testid",
+            "value": "title",
+            "role": "button"
+          },
+          "pointer": ""
+        },
+        "expected": "$input",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "inbox_state",
+          "source_type": "dom_text",
+          "phase": "checkpoint",
+          "after_action": "navigate",
+          "after_action_id": "inbox",
+          "actor": "bob",
+          "locator": {
+            "by": "testid",
+            "value": "state",
+            "role": "button"
+          },
+          "pointer": ""
+        },
+        "expected": "待签收",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "inbox_button",
+          "source_type": "dom_visible",
+          "phase": "checkpoint",
+          "after_action": "navigate",
+          "after_action_id": "inbox",
+          "actor": "bob",
+          "locator": {
+            "by": "role",
+            "value": "确认签收",
+            "role": "button"
+          },
+          "pointer": ""
+        },
+        "expected": true,
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "sign_ack",
+          "source_type": "dom_text",
+          "phase": "checkpoint",
+          "after_action": "click",
+          "after_action_id": "sign",
+          "actor": "bob",
+          "locator": {
+            "by": "testid",
+            "value": "ack",
+            "role": "button"
+          },
+          "pointer": ""
+        },
+        "expected": "签收成功",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "sign_echo",
+          "source_type": "dom_text",
+          "phase": "checkpoint",
+          "after_action": "click",
+          "after_action_id": "sign",
+          "actor": "bob",
+          "locator": {
+            "by": "testid",
+            "value": "state",
+            "role": "button"
+          },
+          "pointer": ""
+        },
+        "expected": "已签收",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "sender_title",
+          "source_type": "dom_text",
+          "phase": "checkpoint",
+          "after_action": "reload",
+          "after_action_id": "sender",
+          "actor": "alice",
+          "locator": {
+            "by": "testid",
+            "value": "title",
+            "role": "button"
+          },
+          "pointer": ""
+        },
+        "expected": "$input",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "sender_state",
+          "source_type": "dom_text",
+          "phase": "checkpoint",
+          "after_action": "reload",
+          "after_action_id": "sender",
+          "actor": "alice",
+          "locator": {
+            "by": "testid",
+            "value": "state",
+            "role": "button"
+          },
+          "pointer": ""
+        },
+        "expected": "已签收",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "sender_api_http",
+          "source_type": "response",
+          "phase": "checkpoint",
+          "after_action": "http_request",
+          "after_action_id": "sender_api",
+          "actor": "alice",
+          "pointer": "/status"
+        },
+        "expected": 200,
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "sender_api_title",
+          "source_type": "response",
+          "phase": "checkpoint",
+          "after_action": "http_request",
+          "after_action_id": "sender_api",
+          "actor": "alice",
+          "pointer": "/body/title"
+        },
+        "expected": "$input",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "sender_api_status",
+          "source_type": "response",
+          "phase": "checkpoint",
+          "after_action": "http_request",
+          "after_action_id": "sender_api",
+          "actor": "alice",
+          "pointer": "/body/status"
+        },
+        "expected": "已签收",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "sender_api_revision",
+          "source_type": "response",
+          "phase": "checkpoint",
+          "after_action": "http_request",
+          "after_action_id": "sender_api",
+          "actor": "alice",
+          "pointer": "/body/revision"
+        },
+        "expected": 2,
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "sender_api_viewer",
+          "source_type": "response",
+          "phase": "checkpoint",
+          "after_action": "http_request",
+          "after_action_id": "sender_api",
+          "actor": "alice",
+          "pointer": "/body/viewer"
+        },
+        "expected": "发件人",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "receiver_title",
+          "source_type": "dom_text",
+          "phase": "checkpoint",
+          "after_action": "reload",
+          "after_action_id": "receiver",
+          "actor": "bob",
+          "locator": {
+            "by": "testid",
+            "value": "title",
+            "role": "button"
+          },
+          "pointer": ""
+        },
+        "expected": "$input",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "receiver_state",
+          "source_type": "dom_text",
+          "phase": "checkpoint",
+          "after_action": "reload",
+          "after_action_id": "receiver",
+          "actor": "bob",
+          "locator": {
+            "by": "testid",
+            "value": "state",
+            "role": "button"
+          },
+          "pointer": ""
+        },
+        "expected": "已签收",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "receiver_api_http",
+          "source_type": "response",
+          "phase": "checkpoint",
+          "after_action": "http_request",
+          "after_action_id": "receiver_api",
+          "actor": "bob",
+          "pointer": "/status"
+        },
+        "expected": 200,
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "receiver_api_title",
+          "source_type": "response",
+          "phase": "checkpoint",
+          "after_action": "http_request",
+          "after_action_id": "receiver_api",
+          "actor": "bob",
+          "pointer": "/body/title"
+        },
+        "expected": "$input",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "receiver_api_status",
+          "source_type": "response",
+          "phase": "checkpoint",
+          "after_action": "http_request",
+          "after_action_id": "receiver_api",
+          "actor": "bob",
+          "pointer": "/body/status"
+        },
+        "expected": "已签收",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "receiver_api_revision",
+          "source_type": "response",
+          "phase": "checkpoint",
+          "after_action": "http_request",
+          "after_action_id": "receiver_api",
+          "actor": "bob",
+          "pointer": "/body/revision"
+        },
+        "expected": 2,
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "receiver_api_viewer",
+          "source_type": "response",
+          "phase": "checkpoint",
+          "after_action": "http_request",
+          "after_action_id": "receiver_api",
+          "actor": "bob",
+          "pointer": "/body/viewer"
+        },
+        "expected": "收件人",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "receiver_button",
+          "source_type": "dom_visible",
+          "phase": "checkpoint",
+          "after_action": "reload",
+          "after_action_id": "receiver",
+          "actor": "bob",
+          "locator": {
+            "by": "role",
+            "value": "确认签收",
+            "role": "button"
+          },
+          "pointer": ""
+        },
+        "expected": false,
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "control_title",
+          "source_type": "response",
+          "phase": "checkpoint",
+          "after_action": "http_request",
+          "after_action_id": "control",
+          "actor": "bob",
+          "pointer": "/body/title"
+        },
+        "expected": "场地核对单",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "control_status",
+          "source_type": "response",
+          "phase": "checkpoint",
+          "after_action": "http_request",
+          "after_action_id": "control",
+          "actor": "bob",
+          "pointer": "/body/status"
+        },
+        "expected": "待签收",
+        "criterion": "【验收01】"
+      },
+      {
+        "probe": {
+          "id": "control_revision",
+          "source_type": "response",
+          "phase": "after",
+          "actor": "bob",
+          "pointer": "/body/revision"
+        },
+        "expected": 1,
+        "criterion": "【验收01】"
+      }
+    ]
+  },
+  "reserved": [
+    "场地核对单"
+  ]
+}

@@ -1,0 +1,9 @@
+name: environment-plugin
+version: 1.0.0
+display_name: 验真 · 环境预演
+description: 核对验真工程快照，在授权后使用隔离环境实测服务启动和清理。
+runtime:
+  type: agent-plugin
+metadata:
+  author: Whitetigers
+  tags: [acceptance, environment, docker]

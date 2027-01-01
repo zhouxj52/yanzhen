@@ -1,0 +1,506 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>验真 · 开始项目验收</title>
+    <link rel="icon" href="/static/brand.svg" />
+    <link rel="preload" href="/static/fonts/yanzhen-sans-sc.woff2?v=1" as="font" type="font/woff2" crossorigin />
+    <meta name="theme-color" content="#e8edf7" />
+    <meta name="description" content="提交项目，确认验收标准，用实际操作与可追溯证据核对软件交付。" />
+    <link rel="preload" href="/static/verifyagent-aurora.svg" as="image" type="image/svg+xml" />
+    <link rel="stylesheet" href="/static/verifyagent-atelier.css?v=quiet-hover-1" />
+  </head>
+  <body class="va-app">
+    <aside class="sidebar" aria-label="主导航">
+      <a class="brand" href="/static/verifyagent.html">
+        <img src="/static/brand.svg" width="36" height="36" alt="" />
+        <strong class="va-brand-name">验真</strong>
+      </a>
+      <div class="va-nav-section">
+        <nav class="main-nav" aria-label="验收操作">
+          <a class="nav-item active" href="/static/verifyagent.html" data-va-nav="start" aria-current="page"><svg class="va-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M12 8v8M8 12h8"/></svg><span>开始验收</span></a>
+          <a class="nav-item" href="/static/verifyagent.html?view=history" data-va-nav="history" id="va-show-history"><svg class="va-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg><span>验收记录</span></a>
+        </nav>
+      </div>
+      <div class="sidebar-bottom">
+        <div class="workspace-user" data-connection="pending"><span class="status-dot"></span><strong id="va-service">正在连接服务</strong></div>
+      </div>
+    </aside>
+    <div class="app-shell">
+      <nav class="va-mobile-tabs" aria-label="快捷导航"><a class="active" href="/static/verifyagent.html" data-va-nav="start" aria-current="page">开始验收</a><a class="" href="/static/verifyagent.html?view=history" data-va-nav="history" id="va-mobile-history">验收记录</a></nav>
+      <main>
+        <section
+          id="va-welcome"
+          class="va-welcome"
+          aria-labelledby="va-welcome-title"
+        >
+          <div class="va-welcome-copy">
+            <h1 id="va-welcome-title">
+              交付是否达标，<br /><span>用证据作答。</span>
+            </h1>
+            <p class="va-lead">按你的要求检查真实业务结果，生成可追溯的验收报告。</p>
+            <div class="va-welcome-actions">
+              <button id="va-own-project" class="button primary">
+                验收我的项目 <svg class="va-icon" aria-hidden="true"><use href="/static/verifyagent-icons.svg#arrow"/></svg></button
+              ><button id="va-try-demo" class="button secondary">
+                <svg class="va-icon" aria-hidden="true"><use href="/static/verifyagent-icons.svg#play"/></svg>体验示例
+              </button>
+            </div>
+            <p id="va-welcome-status" class="va-field-help" role="status"></p>
+          </div>
+          <aside class="va-preparation" aria-label="验收流程">
+            <div class="va-preparation-top"><span><svg class="va-icon" aria-hidden="true"><use href="/static/verifyagent-icons.svg#file-check"/></svg>验收流程</span></div>
+            <ol class="va-preview-flow">
+              <li>
+                <span>01</span>
+                <div>
+                  <strong>接入项目，说明要求</strong>
+                </div>
+              </li>
+              <li>
+                <span>02</span>
+                <div>
+                  <strong>确认标准，实际检查</strong>
+                </div>
+              </li>
+              <li>
+                <span>03</span>
+                <div>
+                  <strong>查看结论，追溯证据</strong>
+                </div>
+              </li>
+            </ol>
+          </aside>
+          <div class="va-quick-start"><div class="va-quick-heading"><h2>接入方式</h2></div><div class="va-quick-options">
+            <button type="button" data-intake="github"><span class="va-quick-icon"><svg class="va-icon" aria-hidden="true"><use href="/static/verifyagent-icons.svg#github"/></svg></span><strong>GitHub 仓库</strong><svg class="va-icon va-quick-arrow" aria-hidden="true"><use href="/static/verifyagent-icons.svg#diagonal"/></svg></button>
+            <button type="button" data-intake="zip"><span class="va-quick-icon"><svg class="va-icon" aria-hidden="true"><use href="/static/verifyagent-icons.svg#archive"/></svg></span><strong>ZIP 压缩包</strong><svg class="va-icon va-quick-arrow" aria-hidden="true"><use href="/static/verifyagent-icons.svg#diagonal"/></svg></button>
+            <button type="button" data-intake="directory"><span class="va-quick-icon"><svg class="va-icon" aria-hidden="true"><use href="/static/verifyagent-icons.svg#folder"/></svg></span><strong>本地目录</strong><svg class="va-icon va-quick-arrow" aria-hidden="true"><use href="/static/verifyagent-icons.svg#diagonal"/></svg></button>
+            <button type="button" data-intake="url"><span class="va-quick-icon"><svg class="va-icon" aria-hidden="true"><use href="/static/verifyagent-icons.svg#globe"/></svg></span><strong>运行地址</strong><svg class="va-icon va-quick-arrow" aria-hidden="true"><use href="/static/verifyagent-icons.svg#diagonal"/></svg></button>
+          </div></div>
+        </section>
+
+        <section
+          id="va-demo-picker"
+          class="va-demo-picker"
+          aria-label="选择体验示例"
+          hidden
+        >
+          <div class="va-section-intro">
+            <div>
+              <h2>选择示例</h2>
+              <p>无需模型密钥。</p>
+            </div>
+            <button id="va-demo-close" class="text-button">收起</button>
+          </div>
+          <div class="va-demo-options">
+            <button type="button" id="va-source-example"><span class="va-demo-icon" aria-hidden="true"><svg class="va-icon"><use href="/static/verifyagent-icons.svg#archive"/></svg></span><strong>源码验收与复验</strong><span>需要 Docker</span></button>
+            <button id="va-challenge-example"><span class="va-demo-icon" aria-hidden="true"><svg class="va-icon"><use href="/static/verifyagent-icons.svg#shield"/></svg></span><strong>反例挑战</strong></button>
+            <button data-example="persistence">
+              <span class="va-demo-icon" aria-hidden="true"><svg class="va-icon"><use href="/static/verifyagent-icons.svg#file-check"/></svg></span
+              ><strong>保存后检查数据</strong></button
+            ><button data-example="authorization">
+              <span class="va-demo-icon" aria-hidden="true"><svg class="va-icon"><use href="/static/verifyagent-icons.svg#list"/></svg></span
+              ><strong>订单权限检查</strong>
+            </button>
+          </div>
+        </section>
+
+        <div id="va-workspace" hidden>
+          <div class="va-workspace-heading">
+            <div>
+              <h1 id="va-flow-title">接入项目</h1>
+            </div>
+            <button class="text-button" id="va-new">返回开始</button>
+          </div>
+          <ol class="va-stages" aria-label="验收流程">
+            <li><span>1</span>接入项目</li>
+            <li><span>2</span>确认检查清单</li>
+            <li><span>3</span>实际执行</li>
+            <li><span>4</span>查看结果</li>
+          </ol>
+          <p id="va-error" class="va-error" role="alert" hidden></p>
+
+          <section
+            id="va-setup-panel"
+            class="va-setup-layout"
+            aria-label="接入项目"
+          >
+            <form id="va-intake-form" class="card va-card" novalidate>
+              <div class="card-heading">
+                <div>
+                  <h2 id="va-project-source-heading">项目来源</h2>
+                </div>
+              </div>
+              <div class="va-body">
+                <div id="va-example-note" class="va-notice" hidden></div>
+                <fieldset class="va-source-picker" aria-labelledby="va-project-source-heading">
+                  <div class="va-source-tabs">
+                    <label><input type="radio" name="project-source" value="url" checked /><svg class="va-icon" aria-hidden="true"><use href="/static/verifyagent-icons.svg#globe"/></svg><strong>运行地址</strong></label>
+                    <label><input type="radio" name="project-source" value="github" /><svg class="va-icon" aria-hidden="true"><use href="/static/verifyagent-icons.svg#github"/></svg><strong>GitHub</strong></label>
+                    <label><input type="radio" name="project-source" value="zip" /><svg class="va-icon" aria-hidden="true"><use href="/static/verifyagent-icons.svg#archive"/></svg><strong>ZIP 源码</strong></label>
+                    <label><input type="radio" name="project-source" value="directory" /><svg class="va-icon" aria-hidden="true"><use href="/static/verifyagent-icons.svg#folder"/></svg><strong>本地目录</strong></label>
+                  </div>
+                </fieldset>
+                <section id="va-source-fields" class="va-source-fields" hidden>
+                  <div id="va-github-fields" hidden><label for="va-github">公开 GitHub 仓库</label><input id="va-github" type="url" placeholder="https://github.com/组织/仓库" /><label for="va-github-ref">分支、标签或提交（可选）</label><input id="va-github-ref" placeholder="留空使用默认分支；导入时锁定实际提交" /></div>
+                  <div id="va-zip-fields" hidden><label for="va-zip">项目源码 ZIP（最多 20 MB）</label><input id="va-zip" type="file" accept=".zip,application/zip" /></div>
+                  <div id="va-directory-fields" hidden><label for="va-directory">服务器允许的绝对路径</label><input id="va-directory" placeholder="例如 D:\projects\my-app" /></div>
+                  <label class="va-source-consent"><input type="checkbox" id="va-source-authorized" />我有权提供并检查这份源码。</label>
+                  <button id="va-import-project" type="button" class="button secondary">导入并预检源码</button>
+                </section>
+                <div id="va-source-report" class="va-source-report" role="status" hidden></div>
+                <label for="va-url"
+                  >项目运行地址 <span class="va-required">必填</span></label
+                >
+                <div class="va-address-row">
+                  <input
+                    id="va-url"
+                    type="url"
+                    placeholder="http://127.0.0.1:3000"
+                    autocomplete="url"
+                    aria-describedby="va-url-help va-connection"
+                    required
+                  /><button
+                    id="va-check-target"
+                    type="button"
+                    class="button secondary"
+                  >
+                    检查连接
+                  </button>
+                </div>
+                <p id="va-url-help" class="va-field-help">
+                  请填写已授权的测试地址。
+                </p>
+                <div
+                  id="va-connection"
+                  class="va-connection"
+                  role="status"
+                  aria-live="polite"
+                  hidden
+                ></div>
+                <div class="va-interface-row">
+                  <label for="va-interface">项目类型</label
+                  ><select id="va-interface">
+                    <option value="web">Web 网站</option>
+                    <option value="api">API 服务</option>
+                  </select>
+                </div>
+                <label for="va-requirements"
+                  >验收需求
+                  <span class="va-required">必填</span></label
+                >
+                <textarea
+                  id="va-requirements"
+                  rows="6"
+                  placeholder="例如：保存备注后，刷新页面仍能看到备注。"
+                  aria-describedby="va-requirement-help"
+                  required
+                ></textarea>
+                <p id="va-requirement-help" class="va-field-help">
+                  请勿填写密码或 API 密钥。
+                </p>
+                <label class="va-check"
+                  ><input
+                    id="va-authorized"
+                    type="checkbox"
+                  />我有权验收此项目及其测试数据。</label
+                >
+                <details id="va-settings" class="va-advanced">
+                  <summary>
+                    高级设置
+                  </summary>
+                  <label for="va-provider">验收方式</label
+                  ><select id="va-provider">
+                    <option value="openjiuwen">openJiuwen · 竞赛推荐编排</option>
+                    <option value="openjiuwen_team">openJiuwen · 多角色协作执行</option>
+                    <option value="deepseek">
+                      DeepSeek · AI 整理清单与规划
+                    </option>
+                    <option value="qwen">Qwen · AI 整理清单与规划</option>
+                    <option value="jiuwenswarm">
+                      JiuwenSwarm · 受限 AI 规划
+                    </option>
+                    <option value="manual">手动配置 / 示例 · 不调用模型</option>
+                  </select>
+                  <label for="va-api-descriptions"
+                    >接口说明地址（可选，每行一个，最多 3 个）</label
+                  ><textarea
+                    id="va-api-descriptions"
+                    rows="2"
+                    placeholder="例如 api/schema；地址仍须位于项目授权范围内"
+                  ></textarea>
+                  <details class="va-developer">
+                    <summary>开发者：测试身份与数据隔离</summary>
+                    <p>
+                      身份请填写环境变量名。连接检查使用第一个测试身份。
+                    </p>
+                    <label for="va-identities">测试身份引用 JSON</label
+                    ><textarea id="va-identities" rows="3">{}</textarea
+                    ><label for="va-namespace"
+                      >测试数据隔离请求头（目标须明确支持）</label
+                    ><input
+                      id="va-namespace"
+                      placeholder="没有此协议时，不保证后端数据重置"
+                    />
+                  </details>
+                  <details id="va-manual-settings" class="va-developer">
+                    <summary>开发者：手动检查清单与操作</summary>
+                    <label for="va-supplied">手动检查清单 JSON</label
+                    ><textarea
+                      id="va-supplied"
+                      rows="7"
+                      spellcheck="false"
+                      placeholder='{"contracts": [...], "clarification_questions": []}'
+                    ></textarea
+                    ><label for="va-actions">手动操作计划 JSON</label
+                    ><textarea
+                      id="va-actions"
+                      rows="6"
+                      spellcheck="false"
+                      placeholder="仅手动和示例方式使用"
+                    ></textarea>
+                  </details>
+                </details>
+                <div class="va-form-footer">
+                  <p
+                    id="va-model-note"
+                    class="va-field-help"
+                    aria-live="polite"
+                  >
+                    正在读取可用的验收方式…
+                  </p>
+                  <button class="button primary" id="va-draft" type="submit">
+                    生成检查清单 <span aria-hidden="true">→</span>
+                  </button>
+                  <p id="va-next-help" class="va-field-help">
+                    先填项目地址与具体要求，再确认测试授权。
+                  </p>
+                </div>
+              </div>
+            </form>
+            <aside class="va-setup-help">
+              <h3>接入帮助</h3>
+              <details>
+                <summary>项目还没启动，怎么办？</summary>
+                <p>
+                  导入后可预览静态 HTML，或进入 Flask 隔离验收。其他项目请先启动，再填写运行地址。
+                </p>
+              </details>
+              <details>
+                <summary>为什么地址可能不能用？</summary>
+                <p>
+                  请让管理员登记项目的协议、主机和端口。
+                </p>
+                <p id="va-allowlist" class="va-field-help"></p>
+                <details>
+                  <summary>管理员配置说明</summary>
+                  <p>
+                    在服务器本地配置
+                    <code>YZ_VERIFY_ALLOWED_ORIGINS</code>，登记项目的协议、IP
+                    与端口后重启服务。不要填入凭据。
+                  </p>
+                </details>
+              </details>
+            </aside>
+          </section>
+
+          <section id="va-review-panel" class="card va-card" hidden>
+            <div class="card-heading">
+              <div>
+                <h2>检查清单</h2>
+              </div>
+              <button id="va-back-setup" class="text-button">
+                修改项目或需求
+              </button>
+            </div>
+            <div class="va-body">
+              <p id="va-contract-state" class="va-hint"></p>
+              <div class="va-review-context">
+                <span>你的原始要求</span>
+                <p id="va-review-requirements"></p>
+              </div>
+              <details id="va-clarify-history" class="va-clarify-history" hidden></details>
+              <section id="va-clarification-panel" class="va-clarification-panel" hidden aria-labelledby="va-clarify-title">
+                <div class="va-clarify-heading"><span class="va-review-number">?</span><h3 id="va-clarify-title">待澄清的需求</h3></div>
+                <form id="va-clarify-form"><fieldset id="va-clarify-fieldset">
+                  <div id="va-clarify-answers"></div>
+                  <label class="va-review-field" for="va-clarify-provider"><span>由谁整理本轮回答</span><select id="va-clarify-provider" aria-describedby="va-clarify-model-note"></select></label>
+                  <p id="va-clarify-model-note" class="va-field-help"></p>
+                  <button type="submit" class="button primary" id="va-clarify-submit" disabled>提交回答，重新整理清单 →</button>
+                </fieldset></form>
+              </section>
+              <div id="va-review-tools" class="va-review-tools"><div class="va-actions"><button type="button" class="button secondary" id="va-edit-cards">编辑清单</button><button type="button" class="text-button" id="va-add-card">＋ 添加验收项</button></div></div>
+              <div id="va-contract-summary"></div>
+              <section id="va-review-editor" class="va-review-editor" aria-label="可视化清单编辑" hidden>
+                <fieldset id="va-review-fieldset"><legend class="va-review-editor-title">每项至少保留一条结果检查</legend>
+                  <div id="va-review-cards"></div>
+                  <button type="button" class="button secondary" id="va-add-card-inline">＋ 添加验收项</button>
+                </fieldset>
+                <div class="va-review-savebar"><p id="va-review-edit-note" role="status" aria-live="polite"></p><div class="va-actions"><button type="button" class="button secondary" id="va-review-discard">撤销并退出编辑</button><button type="button" class="button primary" id="va-review-save" disabled>保存为新版本</button></div></div>
+              </section>
+              <details class="va-advanced"><summary>检查清单是否遗漏了需求？</summary><div id="va-coverage-preview" class="va-coverage"></div></details>
+              <label class="va-check va-confirm-check"
+                ><input
+                  id="va-confirm"
+                  type="checkbox"
+                />我已读过检查项，确认预期结果和列出的测试条件。</label
+              ><button class="button primary" id="va-freeze" disabled>
+                确认清单，准备执行 <span aria-hidden="true">→</span></button
+              ><button
+                class="button primary"
+                id="va-review-to-execution"
+                hidden
+              >
+                清单已锁定，返回执行 →
+              </button>
+              <details id="va-contract-advanced" class="va-advanced">
+                <summary>高级：查看或编辑结构化标准</summary>
+                <textarea
+                  id="va-contract-editor"
+                  rows="15"
+                  spellcheck="false"
+                  aria-label="结构化验收标准 JSON"
+                ></textarea
+                ><button class="button secondary" id="va-revise" disabled>
+                  保存为新版本
+                </button>
+                <button type="button" class="text-button" id="va-raw-reset">恢复已保存内容</button>
+                <p id="va-digest" class="va-hash"></p>
+              </details>
+            </div>
+          </section>
+
+          <section
+            id="va-execution-panel"
+            class="card va-card va-execution"
+            hidden
+          >
+            <div class="card-heading">
+              <div>
+                <h2>执行验收</h2>
+                <p id="va-run-state" role="status" aria-live="polite">
+                  清单已确认，点击开始执行。
+                </p>
+                <p id="va-ready-summary" class="va-target-summary"></p>
+              </div>
+              <div class="va-actions">
+                <button class="button secondary" id="va-show-review">
+                  查看已确认清单
+                </button>
+                <button class="button secondary" id="va-cancel" disabled>
+                  取消执行</button
+                ><button class="button primary" id="va-start" disabled>
+                  开始执行验收
+                </button>
+              </div>
+            </div>
+            <details id="va-execution-details" class="va-execution-details" open><summary>执行记录</summary><div class="va-body">
+              <div id="va-collaboration" class="va-collaboration" hidden></div>
+              <div id="va-approval" class="va-approval" hidden>
+                <strong>此操作可能修改测试数据</strong>
+                <p id="va-approval-description"></p>
+                <details>
+                  <summary>查看这个动作的完整参数</summary>
+                  <pre id="va-approval-action"></pre>
+                </details>
+                <div class="va-actions">
+                  <button class="button primary" id="va-approve">
+                    批准这一步</button
+                  ><button class="button secondary" id="va-deny">
+                    拒绝并停止
+                  </button>
+                </div>
+              </div>
+              <div class="va-grid">
+                <div>
+                  <h3>执行进度</h3>
+                  <p id="va-plan" class="va-current-plan">还没有执行动作。</p>
+                  <div id="va-log" class="va-log"></div>
+                </div>
+                <div>
+                  <h3>实际操作记录</h3>
+                  <div id="va-trace" class="va-log"></div>
+                </div>
+              </div>
+            </div></details>
+          </section>
+
+          <section id="va-result-panel" class="card va-card" hidden>
+            <div class="card-heading">
+              <div>
+                <h2>验收结果</h2>
+              </div>
+              <a id="va-export" class="button secondary" hidden
+                >下载报告与证据 ZIP</a
+              >
+            </div>
+            <div id="va-result-metrics" class="va-result-metrics" aria-label="实际验收统计"></div>
+            <div class="va-body">
+              <div id="va-results" class="va-results"></div>
+              <div id="va-coverage" class="va-coverage" aria-label="需求检查证据关联"></div>
+              <div id="va-screenshots" class="va-screenshots"></div>
+              <details id="va-challenge-tools" class="va-advanced" hidden>
+                <summary>反例挑战</summary>
+                <p>用原清单检查匿名的源码副本。</p>
+                <button id="va-discover-challenges" type="button" class="button secondary">查找源码中的反例候选</button>
+                <div id="va-challenge-candidates" class="va-challenge-candidates"></div>
+                <button id="va-prepare-challenge" type="button" class="button secondary" hidden>准备所选反例计划</button>
+                <div id="va-challenge-plan" hidden></div>
+                <label for="va-challenge-mode">执行方式</label><select id="va-challenge-mode">
+                  <option value="trace">固定真实轨迹重放 · 不调用模型</option>
+                  <option value="team">openJiuwen 多角色 · 真实模型规划</option>
+                  <option value="compare">相同请求上限下对照 · 单角色与多角色各跑一次</option>
+                </select>
+                <p class="va-field-help">对照模式每次运行限 12 次模型请求、90 秒。</p>
+                <label class="va-source-consent"><input type="checkbox" id="va-challenge-consent" />我已审阅准确补丁，允许在隔离副本中构造这些变异并重复原动作。AI 新规划的写入仍逐步确认。</label>
+                <div class="va-actions"><button id="va-start-challenge" type="button" class="button primary" disabled>开始匿名反例挑战</button><button id="va-cancel-challenge" type="button" class="button secondary" disabled>取消挑战</button></div>
+                <div id="va-challenge-status" role="status" aria-live="polite"></div>
+                <div id="va-challenge-approval" class="va-approval" hidden><strong>匿名副本中的这一步需要确认</strong><p id="va-challenge-action"></p><button id="va-challenge-approve" type="button" class="button primary">批准这一步</button><button id="va-challenge-deny" type="button" class="button secondary">拒绝并停止挑战</button></div>
+                <div id="va-challenge-role-log" class="va-collaboration" hidden></div>
+                <div id="va-challenge-results"></div>
+              </details>
+              <details class="va-advanced">
+                <summary>查看证据之间的支持与矛盾</summary>
+                <p id="va-graph-summary" class="va-hint"></p>
+                <div id="va-graph" class="va-graph"></div>
+              </details>
+              <details id="va-repair-tools" class="va-advanced">
+                <summary>问题复现与修复复验</summary>
+                <label class="va-check"
+                  ><input
+                    id="va-replay-consent"
+                    type="checkbox"
+                  />允许在具备隔离协议的测试环境中重复原动作，最多 12 次</label
+                >
+                <div id="va-reproductions"></div>
+                <div class="va-row">
+                  <input
+                    id="va-repair-target"
+                    type="url"
+                    aria-label="修复版本运行地址"
+                    placeholder="修复版本的测试地址"
+                  /><button class="button secondary" id="va-repair" disabled>
+                    按原清单检查修复版
+                  </button>
+                </div>
+              </details>
+            </div>
+          </section>
+        </div>
+
+        <details id="va-history-panel" class="va-history-panel" hidden>
+          <summary>
+            <span>验收记录</span>
+          </summary>
+          <div class="va-history-heading">
+            <a href="/static/source-flow.html?history=1">查看源码验收记录</a><button class="text-button" id="va-refresh">刷新记录</button>
+          </div>
+          <label class="va-history-search"><svg class="va-icon" aria-hidden="true"><use href="/static/verifyagent-icons.svg#search"/></svg><input id="va-history-search" type="search" placeholder="搜索记录编号、验收方式或状态" autocomplete="off" aria-label="搜索验收记录" /></label><p id="va-history-count" class="va-field-help" aria-live="polite"></p>
+          <div id="va-history" class="va-history"></div>
+        </details>
+      </main>
+    </div>
+    <script type="module" src="/static/verifyagent.js?v=concise-1"></script>
+  </body>
+</html>

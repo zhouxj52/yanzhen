@@ -1,15 +1,43 @@
 from __future__ import annotations
 
+import errno
 import json
 import re
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
+
+from filelock import FileLock, Timeout
 
 from .models import Bundle, Run
 from .settings import ARTIFACTS
 
 LOCK = threading.RLock()
+
+
+@contextmanager
+def service_owner():
+    """Only the live workspace owner may recover, mutate or seal jobs.
+
+    Keep the lock inode stable. A stale file is harmless after a process dies.
+    A new service on a different TCP port is still a competing writer.
+    """
+    root = ARTIFACTS.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(
+        root / ".workbench.lock", mode=0o600, fallback_to_soft=False, preserve_lock_file=True,
+    )
+    try:
+        lock.acquire(blocking=False)
+    except Timeout as exc:
+        raise RuntimeError(
+            "已有工作台正在使用此任务目录。请连接现有服务，或为新实例设置独立的 YZ_ARTIFACTS_DIR。"
+        ) from exc
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def safe_id(value: str) -> str:
@@ -19,19 +47,27 @@ def safe_id(value: str) -> str:
 
 
 def write_json(path: Path, data: dict) -> None:
+    # An idempotent checkpoint can be retried. Model dispatches and business
+    # writes cannot. Always commit the very same serialized value.
     with LOCK:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        encoded = json.dumps(data, ensure_ascii=False, indent=2)
         temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        # Windows readers and antivirus scanners may briefly deny replacement.
         for attempt in range(8):
             try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temporary.write_text(encoded, encoding="utf-8")
                 temporary.replace(path)
-                break
-            except PermissionError:
+                return
+            except OSError as exc:
                 if attempt == 7:
                     raise
-                time.sleep(.01 * (attempt + 1))
+                if isinstance(exc, PermissionError):
+                    # Some Windows readers briefly deny replacement.
+                    time.sleep(.01 * (attempt + 1))
+                elif exc.errno in {errno.ENFILE, errno.EMFILE}:
+                    time.sleep(min(0.02 * (2**attempt), 0.4))
+                else:
+                    raise
 
 
 def bundle_path(identifier: str) -> Path:

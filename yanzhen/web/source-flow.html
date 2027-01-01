@@ -1,0 +1,28 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>源码验收 · 验真</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at top left,#d7f4f0,transparent 60%),#edf0fa;color:#172640;font:16px/1.6 system-ui,"Microsoft YaHei",sans-serif;min-height:100vh}main{max-width:800px;margin:auto;padding:32px 18px 72px}section{background:#ffffffda;border:1px solid white;border-radius:20px;padding:24px;margin:18px 0;box-shadow:0 8px 28px #2030580b}h1,h2,p{margin:0 0 12px}label{display:block;margin:12px 0}textarea,select,input:not([type=checkbox]){display:block;width:100%;padding:9px;border:1px solid #8492a5;border-radius:7px;font:inherit;color:inherit;background:white}button,a{color:#144e70}button{background:#184960;color:white;border:0;padding:10px 16px;border-radius:8px;font:inherit;cursor:pointer}button:disabled{background:#566678;cursor:wait}pre{white-space:pre-wrap;overflow-wrap:anywhere}small{color:#42546c}#notice{font-weight:600}nav{display:flex;gap:22px;flex-wrap:wrap}
+</style></head><body><main>
+<nav><a href="/static/verifyagent.html">返回工作台</a><a href="?history=1">源码验收记录</a></nav>
+<h1>Python 源码验收</h1>
+<section id="demo" hidden>
+  <h2>内置示例：交付状态</h2>
+  <p>自测只检查状态码，验收还检查正文。</p>
+  <button id="load-demo" type="button" disabled>载入缺陷版</button>
+</section>
+<button id="retry-readiness" type="button" hidden>重试环境检查</button>
+<section id="edit" hidden><h2>定义接口要求</h2><form id="form">
+<label>项目入口<select id="entry" required></select></label>
+<label>原始需求<textarea id="requirement" minlength="5" maxlength="4000" required></textarea></label>
+<label>GET 路径<input id="path" value="/" required></label><label>预期状态码<input id="status" type="number" value="200" min="100" max="599" required></label>
+<label>预期响应正文（按 UTF-8 精确匹配，含换行）<textarea id="body"></textarea></label>
+<label><input id="challenge" type="checkbox"> 对隔离副本执行反例挑战</label>
+<button>生成待确认计划</button></form></section>
+<section id="review" hidden><h2>确认运行计划与契约</h2><pre id="summary"></pre><button id="start">确认并执行</button> <button id="revise" type="button">返回修改</button></section>
+<p id="notice" role="status"></p><section id="result" hidden><h2>验收结果</h2><pre id="findings"></pre><a id="download">下载验收报告与证据摘要</a>
+<details id="workflow-trace" hidden><summary>查看 openJiuwen 执行记录</summary><ol id="workflow-nodes"></ol></details>
+<div id="repair" hidden><h3>用原契约复验修复版本</h3>
+  <button id="demo-retest" type="button" hidden>载入修复版</button>
+  <div id="upload-repair"><label>选择修复项目 ZIP<input type="file" id="zip" accept=".zip"></label><label><input type="checkbox" id="repair-authorized"> 我有权提供并运行这个修复版本</label><button id="retest">导入修复版本并审阅计划</button></div>
+</div></section>
+<section id="history" hidden><h2>源码验收记录</h2><div id="items"></div></section>
+</main><script src="/static/source-flow.js?v=workflow-4" type="module"></script></body></html>

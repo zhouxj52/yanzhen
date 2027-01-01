@@ -1,0 +1,6 @@
+ARG BASE
+FROM ${BASE}
+USER root
+RUN apk add --no-cache git bash tzdata openssh-keygen
+ENV HOME=/tmp
+USER 65534:65534

@@ -2,7 +2,30 @@
 
 把需求变成验收标准，实际执行检查，发现缺陷后提供证据和可复现步骤。
 
-## 已经做了什么
+## 评审体验
+
+[本地启动、业务验收与证据核验](examples/handover/README.md)。在源码根目录运行 `python3 bootstrap.py --url http://127.0.0.1:8080/v1`，本机模型服务须事先启动。
+
+## 工程交付验收（AcceptAnything）
+
+从首页进入「交付验收」或直接打开 `/fusion`。选择公开仓库后，可指定分支或完整提交号。工作台记录源码版本、独立需求出处、模型草案、可执行用例和逐步证据。需要手工审阅契约与操作计划时，可从首页进入「通用验收 Agent」。
+
+[openJiuwen 组件与安装说明](docs/生态使用与贡献说明.md) · [环境预演 Plugin](integrations/environment-plugin/environment-plugin/README.md) · [业务验收 Skill](skills/yanzhen-business-acceptance/SKILL.md) · [离线证据复核 Skill](skills/yanzhen-acceptance-review/SKILL.md) · [双角色 SwarmSkill](skills/yanzhen-acceptance-swarm/SKILL.md) · [只读 MCP](integrations/acceptance-mcp/README.md)
+
+在 Python 3.12 虚拟环境中，从仓库根目录启动工作台。以下示例使用 macOS 或 Linux，默认关闭模型调用。
+
+```sh
+python -m pip install -e '.[test,openjiuwen]'
+export PLAYWRIGHT_BROWSERS_PATH="$PWD/.cache/browsers"
+python -m playwright install chromium
+YZ_ENABLE_MODEL=0 yanzhen serve --port 8767
+```
+
+打开 <http://127.0.0.1:8767/fusion>。要执行公开仓库自动验收，还需按[环境准备与复核说明](docs/fusion.md#本机启动与复核)配置 Git、Docker、执行器镜像、OPA 和可用的云模型。仅对有权测试的仓库发起任务，提交前确认允许下载依赖、隔离执行及向模型发送文档摘录。
+
+**判读结果**：模型草案只说明拟验证的行为。复核时，从用例查看实际执行的操作、预期结果和返回证据。若只验证了页面可访问，业务结果仍待验证。环境受阻或缺少独立判据的项目单独列出，不能据此签发交付通过结论。详见[业务流程编排与验收边界](docs/业务流程编排与验收边界.md)和[环境还原、用例复核与 Codex 模型配置](docs/环境恢复与独立用例设计.md#环境还原与业务设计并行)。
+
+## 原有演示与验收工作台
 
 1. **完成前端工作台**：项目概览、验收工作台、运行记录、证据中心、使用指南，适配电脑和手机。
 2. **打通验收流程**：输入需求 → 生成契约 → 人工审阅并冻结 → 执行检查 → 查看结果和证据。
@@ -13,9 +36,9 @@
 7. **增加修复标准保护**：审查受限执行计划，拦截放宽断言、更换身份和跳过检查；不会自动应用候选。
 8. **补齐基础框架**：任务排队、并发限制、取消、重启恢复、证据 ZIP 下载及完整性校验，提供 CLI 和七个 MCP 工具。
 
-## 已验证的结果
+## 原有演示的验证记录
 
-- 最近一轮 55 项自动化测试通过，模型接口测试使用模拟响应。
+- 原版回归中 55 项自动化测试通过，模型接口测试使用模拟响应。
 - 报销系统七个受控场景回归通过，整组缺陷重放结果一致。
 - TodoMVC 原版：2 项通过、1 项刷新保留失败；本地修复对照版：同一契约下 3 项通过。
 - TodoMVC 复现方案由 4 步缩为“新增任务 → 刷新页面”2 步，两次独立确认和下载脚本执行通过。

@@ -1,0 +1,5 @@
+ARG BASE=python:3.12-slim-trixie
+FROM ${BASE}
+USER 0:0
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources && apt-get -o Acquire::Retries=2 update && apt-get install --no-install-recommends -y less file util-linux && rm -rf /var/lib/apt/lists/*
+USER 65534:65534
