@@ -46,6 +46,11 @@ def test_release_group_excludes_stale_opinion(tmp_path):
         async def run(self, prompt, opts, schema_json, *, call_key=None):
             task = json.loads(prompt.splitlines()[-1])
             role = task["role"]
+            if role == "coverage":
+                checks = task["evidence"]["requirements"][0]["checks"]
+                assert [(c["case"][-1], c["status"]) for c in checks] == [
+                    ("refund", "failed"), ("coupon", "passed")
+                ]
             if role == "defects":
                 assert set(task["evidence"]) == {"defects"}
                 task["digest"] = "stale"

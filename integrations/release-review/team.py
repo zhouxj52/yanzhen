@@ -27,6 +27,20 @@ async def assess(report, backend):
             "instructions": spec.prompt_sections[0].content["cn"],
             "evidence": {key: report[key] for key in keys},
         }
+    # Keep each observation next to its case. An aggregate failure can include
+    # passing cases, so the reviewer must not apply it to every linked check.
+    coverage = tasks["coverage"]["evidence"]
+    coverage["requirements"] = [
+        {
+            "id": row["id"],
+            "result": row["result"],
+            "checks": [
+                {"case": case, "status": state}
+                for case, state in zip(row["cases"], row["states"], strict=True)
+            ],
+        }
+        for row in report["requirements"]
+    ]
     result = await run_workflow(
         str(root / "workflow.py"),
         args={"tasks": tasks, "digest": digest},
