@@ -88,8 +88,9 @@ const label = (title, color) =>
   '">' +
   esc(title) +
   "</span>";
+const technical = value => globalThis.WB && typeof value==="string" && /^(?:https?:|\/|[\da-f]{12,}$)/i.test(value) ? WB.copy(value) : esc(value);
 const row = (k, v) =>
-  '<div class="line"><span>' + esc(k) + "</span><b>" + esc(v) + "</b></div>";
+  '<div class="line"><span>' + esc(k) + "</span><b>" + technical(v) + "</b></div>";
 const card = (title, body, aside = "") =>
   '<section class="card"><div class="cardhead"><h2>' +
   esc(title) +
@@ -153,25 +154,53 @@ function warn(e) {
   clearTimeout(alertTimer);
   alertTimer = setTimeout(() => ($("error").hidden = true), 6200);
 }
-function panel(title, html) {
-  $("panelTitle").textContent = title;
-  $("content").innerHTML = html;
-  if (!$("panel").open) $("panel").showModal();
-  $("panel").scrollTop = 0;
+function panel(title, html, ...controls) {
+  if(globalThis.WB) return WB.inspect(title, html, ...controls);
+  // Standalone archived reports can embed fusion.js without the navigation shell.
+  const drawer=$("panel");
+  drawer.hidden=false;
+  $("panelTitle").textContent=title;
+  $("content").innerHTML=html;
+  if($("closePanel")) $("closePanel").onclick=()=>{drawer.hidden=true};
+  drawer.scrollTop=0;
 }
 function linkTo(id, which = tab, push = true) {
   if (!/^[a-f0-9]{32}$/.test(id)) {
     warn(new Error("验收编号无效"));
     return;
   }
+  globalThis.WB?.select("records","验收报告");
+  if (globalThis.WB) {
+    if ($("launch").open) $("launch").close();
+    $("launch").classList.remove("inline-form");
+    $("new").hidden = false;
+  }
+  const switching=globalThis.WB && current?.id===id && selected===id && $("root").querySelector(".tabs");
+  const lastTab=tab;
+  if(switching && which===lastTab && push) {
+    globalThis.WB.close();
+    return;
+  }
   selected = id;
-  tab = ["flow", "findings", "evidence"].includes(which) ? which : "flow";
+  tab = ["flow", "journeys", "findings", "explore", "evidence"].includes(which) ? which : "flow";
   history[push ? "pushState" : "replaceState"](
     {},
     "",
-    "/fusion?job=" + encodeURIComponent(id) + "&tab=" + tab,
+    "/fusion?job=" + encodeURIComponent(id) + "&tab=" + tab + (globalThis.ReportUI?.query(id,tab) || ""),
   );
-  $("panel").close();
+  globalThis.WB?.close();
+  // The live subscription belongs to the run, not the tab.
+  if(switching){
+    if(tab===lastTab && !globalThis.ReportUI)return;
+    const order=["flow","journeys","findings","evidence","explore"];
+    render(current);
+    const active=$("root").querySelector(".tabs [aria-current=page]");
+    active?.focus({preventScroll:true});
+    active?.scrollIntoView({block:"nearest",inline:"nearest"});
+    globalThis.ReportUI?.transition(lastTab,tab);
+    WB.reveal(active?.parentElement.nextElementSibling,order.indexOf(tab)>order.indexOf(lastTab)?1:-1);
+    return;
+  }
   current = null;
   $("root").innerHTML = '<p class="pad muted">正在核对记录…</p>';
   poll();
@@ -233,7 +262,7 @@ function review(s) {
     '<div class="approval"><button class="btn primary" data-approve="yes">' +
     buttonText +
     '</button><button class="btn" data-approve="no">拒绝</button><span class="runid">' +
-    short(a ? s.pending.digest : s.digest) +
+    technical(a ? s.pending.digest : s.digest) +
     "</span></div></section>"
   );
 }
@@ -343,6 +372,7 @@ function coverageCaveat(s, checks) {
     return "这些断言的预期均由推断得出，结果只作观察。";
   }
   if (verified === 0 && !checks.length && s.automation) {
+    if (s.journeys?.tasks?.length) return "业务分项见业务验收。整体验收范围尚未确认。";
     return "没有可核对的业务断言，无法确认需求是否满足。";
   }
   return "";
@@ -740,7 +770,7 @@ function identitySurvey(attempt) {
     }).join("")+'</details>';
 }
 
-function recoveryPanel(s) {
+function recoveryPanel(s, cardRow = card) {
   const env=s.automation?.environment, attempts=env?.recovery || [];
   const cmd=s.automation?.command, result=s.command_result;
   const methods={pair_frontend:"补齐前后端服务",web_state:"准备数据服务与应用",web_entry:"按启动脚本恢复站点",fixture_member:"准备普通用户样本",release_assets:"发布前端资源",declared_sample:"加载声明的示例数据",first_run:"首次站点初始化",installer_sequence:"按页面引导安装站点",initial_account:"创建临时初始账号",reference_group:"准备业务基础数据",local_suite:"独立服务与测试输入",local_member:"准备独立测试身份",initial_preferences:"完成首次设置",isolated_build_tools:"补齐锁定构建工具",declared_listener:"验证服务入口和监听",declared_seed:"初始化业务字典",doctrine_migrate:"迁移临时数据库",inspect:"检查部署依据",go_deployment:"Go 服务与数据库",django_settings:"Django 启动配置",artisan_migrate:"临时库迁移",go_module:"独立 Go 模块",composer_runtime:"PHP 运行时选版",declared_config:"部署模板",ci_sqlite:"CI 测试配置",source_wheel:"离线构建依赖",staged_node:"发布清单",workspace_node:"工作区服务",wizard:"首次安装",listen:"监听端口",entry:"服务入口"};
@@ -755,7 +785,7 @@ function recoveryPanel(s) {
     const completed=read.filter(b=>b.state==="read").length;
     const pending=read.filter(b=>b.state==="deferred"||b.state==="unavailable").length;
     const coverage=d.draft_coverage;
-    html+=card("环境与用例设计",'<div class="basis"><p>环境　'+esc(lanes.environment?.state==="ready" && env?.ready?.partial ? "部分入口可用" : phase[lanes.environment?.state]||"未开始")+
+    html+=cardRow("环境与用例设计",'<div class="basis"><p>环境　'+esc(lanes.environment?.state==="ready" && env?.ready?.partial ? "部分入口可用" : phase[lanes.environment?.state]||"未开始")+
       (lanes.environment?.state==="ready" && env?.ready?.status?" · "+esc(env.ready.probe||"/")+" · HTTP "+esc(env.ready.status):"")+
       '</p><p>需求　'+esc(phase[lanes.requirements?.state]||"未开始")+
       ' · 已读 '+completed+' 批'+(pending?' · 未核实 '+pending+' 批':'')+
@@ -767,17 +797,17 @@ function recoveryPanel(s) {
   }
   const actors=s.automation?.discovery?.test_identities;
   if(actors){
-    html+=card("隔离测试身份",'<div class="basis"><p>'+
+    html+=cardRow("隔离测试身份",'<div class="basis"><p>'+
       (actors.mode==="paired_read"?"已分别登录读取成员与对照成员":"已单独登录只读成员")+
       (actors.read?" · 读取组勾选 "+esc(actors.read)+" · 对照组未勾选权限":"")+'</p>'+
       '<p class="muted">身份准备完成，实际访问结果见业务操作记录。</p></div>');
   }else if(env?.member_setup?.reason){
-    html+=card("隔离测试身份",'<div class="basis"><p>未新增身份 · '+esc(env.member_setup.reason)+'</p></div>');
+    html+=cardRow("隔离测试身份",'<div class="basis"><p>未新增身份 · '+esc(env.member_setup.reason)+'</p></div>');
   }
   const handoff=s.automation?.discovery?.handoff;
   if(handoff?.selection){
     const h=handoff.selection;
-    html+=card("环境受阻 · 模型研判",'<div class="basis"><p>'+esc(h.diagnosis)+'</p><p>待核对 · '+esc(h.next_evidence)+'</p><p>选读 '+h.batches.length+' 批材料 · 尚未执行</p></div>');
+    html+=cardRow("环境受阻 · 模型研判",'<div class="basis"><p>'+esc(h.diagnosis)+'</p><p>待核对 · '+esc(h.next_evidence)+'</p><p>选读 '+h.batches.length+' 批材料 · 尚未执行</p></div>');
   }
   const discovery = s.automation?.discovery || {};
   const resume = discovery.resume;
@@ -796,7 +826,7 @@ function recoveryPanel(s) {
     const title = resume?.fallback ? "原文与用例不沿用" :
       resume?.design_fallback ? "设计需重新生成" : "历史回执核对";
     const pendingRows = pending.map(b => b.pending_origin.origin);
-    html += card(title, '<div class="basis">' +
+    html += cardRow(title, '<div class="basis">' +
       (msg ? '<p>' + esc(reasons[msg] || "旧记录不适用") + '</p>' : "") +
       '<p>沿用原文 ' + saved.length + ' 批 · 沿用设计 ' + accepted.length + ' 批' +
       (pending.length ? ' · 待核对 ' + pending.length + ' 批' : "") + '</p>' +
@@ -812,7 +842,7 @@ function recoveryPanel(s) {
   if(visibility?.cases?.length){
     const phases={baseline:"初始集合",create:"创建",owner_read:"创建者读回",anonymous:"匿名查看",repeat:"新会话复查"};
     const labels={verified:"匿名可见范围已核实",review:"可见范围待复核",blocked:"证据不足"};
-    html+=card("公开范围验证",visibility.cases.map((item,index)=>{
+    html+=cardRow("公开范围验证",visibility.cases.map((item,index)=>{
       const batch=visibility.rounds.find(x=>x.call===item.call);
       const decision=batch.selection;
       const result=s.visibility_results?.[index];
@@ -831,7 +861,7 @@ function recoveryPanel(s) {
   if(journal?.cases?.length) {
     const names={baseline:"初始集合",create:"创建",owner_read:"创建者读回",initial_relation:"原成员清单",prior_access:"加入前",add_member:"添加成员",relation:"核对成员",peer_read:"另一身份读回",control_read:"对照身份",repeat_read:"新会话复读",repeat_control:"对照身份复读"};
     const states={verified:"本条已核实",observed:"已观测，权限边界待确认",review:"待复核",blocked:"证据不足"};
-    html+=card("跨角色业务验证",journal.cases.map((item,index)=>{
+    html+=cardRow("跨角色业务验证",journal.cases.map((item,index)=>{
       const batch=journal.rounds.find(x=>x.call===item.call);
       const decision=batch.selection.cases[item.number-1];
       const resource=(batch.options||batch.request.resources)[decision.resource-1];
@@ -855,7 +885,7 @@ function recoveryPanel(s) {
       control_session:"对照会话",control_session_repeat:"对照会话复查",sibling_before:"对照样本初始",sibling_after:"对照样本复查",sibling_repeat:"对照样本复读"};
     const paired={difference:"对照出现差异",unchanged_ids:"对照集合编号未变化",incomplete:"对照未完成"};
     const drafts=new Map((s.automation?.discovery?.blueprints||[]).map(v=>[v.id,v]));
-    html+=card("关联业务操作",follow.flows.map(f=>{
+    html+=cardRow("关联业务操作",follow.flows.map(f=>{
       const title=f.parent_id!=null?"父对象 #"+f.parent_id:"父对象尚未核实";
       return '<div class="basis"><b>'+esc(title)+'</b>'+
         (f.rounds||[]).map(row=>{
@@ -903,7 +933,7 @@ function recoveryPanel(s) {
           (source?'<p class="muted">'+esc(source.source+" · 第 "+source.line+" 行 · "+source.read)+'</p>':'')+
           steps+details("用例与读回记录",{source,choice:x,observed})+'</details>';
       })).join("");
-    html+=card("同级账号对照",'<div class="basis">'+(samples||'<p>'+esc(labels[peer.state]||"正在设计")+'</p>')+
+    html+=cardRow("同级账号对照",'<div class="basis">'+(samples||'<p>'+esc(labels[peer.state]||"正在设计")+'</p>')+
       '<p class="muted">只比较本次返回的列表。两个普通账号的差异不能单独证明权限规则。</p>'+
       details("身份准备与模型记录",{plan:peer,registration:report?.onboarding})+'</div>');
   }
@@ -927,7 +957,7 @@ function recoveryPanel(s) {
       return '<details><summary>'+esc([rule.case,rule.path,status].join(" · "))+'</summary><p>'+esc(rule.source)+'</p>'+
         events+details("冻结的响应规范与证据编号",{rule,sample})+'</details>';
     }).join("");
-    html+=card("接口响应核对",'<div class="basis">'+samples+
+    html+=cardRow("接口响应核对",'<div class="basis">'+samples+
       '<p class="muted">仅核对本次响应的状态码、字段类型、必填项和字符串长度。未解析的规则和已脱敏值单独保留。</p></div>');
   }
   const queries=s.automation?.query_trials;
@@ -952,7 +982,7 @@ function recoveryPanel(s) {
         (param?'<p class="muted">'+esc(doc.source+" · "+param.pointer+" · "+param.quote)+'</p>':"")+
         events+details("检索依据与回执",{doc,choice:x,row})+'</details>';
     })).join("");
-    html+=card("接口检索对照",'<div class="basis">'+(selected||'<p>'+
+    html+=cardRow("接口检索对照",'<div class="basis">'+(selected||'<p>'+
       esc(queries.rounds?.some(r=>r.error)?"部分设计未完成":"未选择检索样本")+'</p>')+
       '<p class="muted">对已保存值和未提交值分别检索两次。仅在列表范围可核实时清除筛选并复查。结果只适用于本次样本。</p></div>');
   }
@@ -969,7 +999,7 @@ function recoveryPanel(s) {
     const unreadable=failed?'<p>'+esc(["第 "+failed.number+" 次读取","HTTP "+failed.status,
       failed.html?"响应异常，未读取页面":"响应并非 HTML"].join(" · "))+'</p>':"";
     const status=editor.write ? (editor.write.status?"提交 HTTP "+editor.write.status:"提交结果未知"):"未提交";
-    html+=card("私有文本保存观察",'<div class="basis"><p>'+esc([labels[editor.state]||"未核实",status].join(" · "))+
+    html+=cardRow("私有文本保存观察",'<div class="basis"><p>'+esc([labels[editor.state]||"未核实",status].join(" · "))+
       '</p>'+(note?'<p>'+esc(note)+'</p>':"")+records+unreadable+
       '<p class="muted">仅核对临时账号看到的结果，未验证他人访问权限。</p>'+
       details("样本与复读记录",{shape:editor.shape,choice:editor.decision,write:editor.write,reads:editor.reads,read_error:failed})+'</div>');
@@ -994,7 +1024,7 @@ function recoveryPanel(s) {
     };
     const rows=(shared.turns||[]).map(t=>segment(t,t.origin?t.origin.case+" / #"+t.origin.parent:"协作选择")+
         (t.followup?segment(t.followup,"关联记录"):"")).join("");
-    html+=card("跨角色协作",'<div class="basis">'+rows+((shared.unbound||[]).length?
+    html+=cardRow("跨角色协作",'<div class="basis">'+rows+((shared.unbound||[]).length?
       '<p>缺少身份或记录依据，未执行 '+shared.unbound.length+' 项</p>':"")+
       '<p class="muted">仅记录两位临时用户实际看到的内容，未验证写入限制。</p>'+details("模型与协作记录",shared)+'</div>');
   }
@@ -1017,7 +1047,7 @@ function recoveryPanel(s) {
       return '<details><summary>'+esc(origin+(labels[t.state]||t.state))+'</summary>'+
         design.map(x=>'<p>'+esc(x)+'</p>').join("")+events+details("用例与请求记录",t)+'</details>';
     }).join("");
-    html+=card("关联记录复查",'<div class="basis">'+rows+
+    html+=cardRow("关联记录复查",'<div class="basis">'+rows+
       ((ct.unbound||[]).length?'<p>缺少可核对主记录的操作 '+ct.unbound.length+' 项</p>':"")+
       '<p class="muted">仅核对本次新增记录与实际返回的列表。角色差异仍需对照业务要求。</p>'+
       details("关联操作与模型记录",ct)+'</div>');
@@ -1043,7 +1073,7 @@ function recoveryPanel(s) {
       return '<details><summary>'+esc([t.case,resource?.path,labels[t.state]||"正在核对"].filter(Boolean).join(" · "))+
         '</summary><p>'+esc(resource?.goal || "")+'</p>'+turns+details("页面、选择与记录来源",t)+'</details>';
     }).join("");
-    html+=card("跨端核对",'<div class="basis">'+blocks+
+    html+=cardRow("跨端核对",'<div class="basis">'+blocks+
       '<p class="muted">核对已写入的测试记录。每个页面用两个新会话读取。页面未显示记录，无法单独证明权限规则。</p></div>');
   }
   const rolePlan=s.automation?.role_collection;
@@ -1063,7 +1093,7 @@ function recoveryPanel(s) {
         hits?.length&&"可见 "+hits.join("、"),ev.ms!=null&&ev.ms+" ms",ev.error].filter(Boolean).join(" · "))+'</p>';
     }).join("");
     const scope=rolePlan.contract;
-    html+=card("跨角色业务核对",'<div class="basis"><p><b>'+esc(sample?.title||"读取权限与对照")+'</b> · '+
+    html+=cardRow("跨角色业务核对",'<div class="basis"><p><b>'+esc(sample?.title||"读取权限与对照")+'</b> · '+
       esc(s.interruption || ["interrupted","cancelled"].includes(s.status) ? "已中断，仅保留过程" :
         res?.state==="consistent" && !s.role_sample_complete ? "已记录，待归档复核" :
         outcome[res?.state||rolePlan.state]||"尚未执行")+'</p>'+
@@ -1085,7 +1115,7 @@ function recoveryPanel(s) {
     const phase={list:"读取列表",first:"详情 A",second:"详情 B",repeat:"复读 A",list_again:"复查列表"};
     const status={consistent:"样本一致",difference:"详情差异待复核",identity:"身份不足",insufficient:"缺少两个可区分样本",
       unsupported:"未识别响应结构",unstable:"列表数据已变",unavailable:"响应未确认",executing:"执行中"};
-    html+=card("列表与详情核对",
+    html+=cardRow("列表与详情核对",
       (chosen.length?chosen.map(item=>{
         const entry=pairs.options[item.choice-1], t=trials.find(x=>x.choice===item.choice);
         const sample=t?.events?.[0]?.sample;
@@ -1112,7 +1142,7 @@ function recoveryPanel(s) {
       return '<p>'+esc([labels[e.step]||e.step,samples,ev.role==="anonymous"?"无登录会话":null,
         ev.matched!=null?ev.matched+"/2 段 · "+ev.resources+" 个媒体响应":null,(e.ms/1000).toFixed(1)+" 秒"].filter(Boolean).join(" · "))+'</p>';
     });
-    html+=card("直播推流与观看",'<div class="basis"><b>'+esc(design.title||"独立播放验证")+' · '+esc(state)+'</b><p>'+
+    html+=cardRow("直播推流与观看",'<div class="basis"><b>'+esc(design.title||"独立播放验证")+' · '+esc(state)+'</b><p>'+
       esc(design.expectation||"未取得可复核的用例")+'</p>'+lines.join("")+
       '<details><summary>依据与反例</summary><p>'+esc(design.counterexample||"未选择")+'</p>'+
       (selected?.basis||[]).map(ref=>'<p>'+esc(ref.path+" · "+ref.line+"　"+ref.quote)+'</p>').join("")+
@@ -1128,7 +1158,7 @@ function recoveryPanel(s) {
         "本地存储 "+(e.storage.filter(x=>x.present.some(Boolean)).map(x=>choiceBits(x.present)).join("、")||"未见所选标记"),
         "观察到 "+e.requests+" 次请求",e.denied?"已拦截 "+e.denied+" 次请求":null].filter(Boolean).join(" · "))+'</p>').join("")+
         (rec.error?'<p>'+esc("未完成 · "+rec.error)+'</p>':"")+'</details>').join("");
-    html+=card("浏览器本地偏好",'<div class="basis"><b>'+esc(selected.title)+'</b><p>'+esc(pref.label+" · "+option.entry)+'</p><p>'+
+    html+=cardRow("浏览器本地偏好",'<div class="basis"><b>'+esc(selected.title)+'</b><p>'+esc(pref.label+" · "+option.entry)+'</p><p>'+
       esc(option.basis.path+" · "+option.basis.line+"　"+option.basis.quote)+'</p><p>'+esc("预期　"+selected.expected)+'</p><p>'+
       esc("反例　"+selected.counterexample)+'</p>'+steps+
       '<p class="muted">两次独立匿名会话。点击期间拦截网络请求，刷新时比较请求方法、地址和资源类型。只覆盖本次样本和观察时段。</p>'+
@@ -1140,14 +1170,14 @@ function recoveryPanel(s) {
     const explain={redirected:"跳转",not_ready:"未就绪",identity:"需要身份验证",unavailable:"未能读取",
       restricted:"请求受限",no_search:"无可用检索控件",needs_records:"缺少可区分的记录",available:"已看到搜索入口"};
     const rows=survey.observed.map(x=>[x.actor,x.entry,x.http?"HTTP "+x.http:null,explain[x.state]||"观察中",x.error].filter(Boolean).join(" · "));
-    html+=card("检索入口",'<div class="basis">'+esc(Object.entries(survey.counts||{}).map(([k,n])=>explain[k]+" "+n).join("　"))+
+    html+=cardRow("检索入口",'<div class="basis">'+esc(Object.entries(survey.counts||{}).map(([k,n])=>explain[k]+" "+n).join("　"))+
       '<details><summary>各身份和页面</summary><pre>'+esc(rows.join("\n"))+'</pre></details></div>');
   }
   if(lookup?.contract){
     const selected=lookup.selection, option=lookup.options[selected.choice-1];
     const phase={hit:"标题检索",miss:"无匹配对照",repeat:"新会话复查"};
     const status={pass:"已核实",review:"待复核",blocked:"证据不足"};
-    html+=card("标题检索与反例",'<div class="basis"><b>'+esc(selected.title)+'</b><p>'+esc(option.basis.path+" · "+option.basis.line+" · "+option.basis.quote)+'</p><p>'+
+    html+=cardRow("标题检索与反例",'<div class="basis"><b>'+esc(selected.title)+'</b><p>'+esc(option.basis.path+" · "+option.basis.line+" · "+option.basis.quote)+'</p><p>'+
       esc([option.actor,option.entry,option.form?.mode==="live_filter"?"页内过滤":null,status[trial?.verdict]||"等待执行"].filter(Boolean).join(" · "))+'</p>'+
       (trial?.reads||[]).map(r=>'<p>'+esc([phase[r.phase],r.error||"HTTP "+r.http,"匹配标题 "+(r.after?.filter(h=>h===lookup.contract.object).length??"—"),r.live_filter?(r.restored?"已恢复 "+r.cleared.length+" 条":"未恢复原列表"):null].filter(Boolean).join(" · "))+'</p>').join("")+
       details("模型选择与检索回执",{selected,option,trial})+'</div>');
@@ -1158,7 +1188,7 @@ function recoveryPanel(s) {
     const option=publication.options[selected.choice-1];
     const phase={before:"发布前",after:"发布后",repeat:"新会话复读"};
     const status={pass:"两次读回一致",review:"结果有差异",blocked:"证据不足"};
-    html+=card("发布与匿名订阅",'<div class="basis"><b>'+esc(selected.title)+'</b><p>'+esc(option.basis.path+" · "+option.basis.line+" · "+option.basis.quote)+'</p><p>'+
+    html+=cardRow("发布与匿名订阅",'<div class="basis"><b>'+esc(selected.title)+'</b><p>'+esc(option.basis.path+" · "+option.basis.line+" · "+option.basis.quote)+'</p><p>'+
       esc(option.actor+" → 匿名读者 · "+(status[run?.verdict]||"等待执行"))+'</p>'+
       (run?.reads||[]).map(r=>'<p>'+esc([phase[r.phase],r.kind.toUpperCase(),"HTTP "+r.http,"新标题 "+(r.matched??"—"),"无匹配对照 "+(r.negative??"—")].join(" · "))+'</p>').join("")+
       (run?.article ? '<p>'+esc("匿名正文 · "+({reobserved:"两个新会话读回同一标题和正文",review:"观测不一致，待复核",blocked:"证据不足"}[run.article.state]||"等待执行"))+'</p>'+
@@ -1168,10 +1198,10 @@ function recoveryPanel(s) {
   }
   if(env?.assembly){
     const g=env.assembly;
-    html+=card("服务编排",'<div class="basis"><b>'+esc(states[g.state]||g.state)+'</b><p>'+esc(g.selection?.purpose||g.error||"")+'</p>'+details("组件来源与启动回执",g)+'</div>');
+    html+=cardRow("服务编排",'<div class="basis"><b>'+esc(states[g.state]||g.state)+'</b><p>'+esc(g.selection?.purpose||g.error||"")+'</p>'+details("组件来源与启动回执",g)+'</div>');
   }
   if(attempts.length || env?.ready?.partial) {
-    html+=card("环境恢复",'<div class="basis">'+
+    html+=cardRow("环境恢复",'<div class="basis">'+
       (env.ready?.partial?'<p>首页异常，仅确认 '+esc(env.ready.probe)+' 可响应</p>':'')+
       attempts.map(t=>{
         const opt=t.options?.[(t.selection?.choice||0)-1] || (t.options?.length===1 && t.options[0]);
@@ -1199,7 +1229,7 @@ function recoveryPanel(s) {
   }
   if (cmd) {
     const name=cmd.selection?.title||"命令行用例";
-    html+=card("命令行业务验证", '<div class="basis"><p>'+esc(name)+' · '+esc(result?(s.status==="running"?"执行中":trialStatus[result.verdict]):cmd.contract?"待执行":"未绑定")+'</p>'+
+    html+=cardRow("命令行业务验证", '<div class="basis"><p>'+esc(name)+' · '+esc(result?(s.status==="running"?"执行中":trialStatus[result.verdict]):cmd.contract?"待执行":"未绑定")+'</p>'+
       '<p class="muted">独立记录，不能据此判定整个项目可交付。</p>'+
       details("需求原文与冻结步骤",cmd)+
       (result?.trials||[]).map((t,i)=>'<details><summary>第 '+(i+1)+' 轮 · '+t.records.length+' 步</summary>'+
@@ -1315,7 +1345,7 @@ function draftTraces(s) {
   const closed = !interrupted && s.workflow_state === "COMPLETED" && s.sha256 &&
     ["completed", "blocked"].includes(s.status);
   const reviewIndex=s.draft_trace;
-  if(closed && [1,2].includes(reviewIndex?.version) && reviewIndex.version===s.plan?.draft_trace_version && reviewIndex.parent===s.digest &&
+  if(closed && [1,2,3].includes(reviewIndex?.version) && reviewIndex.version===s.plan?.draft_trace_version && reviewIndex.parent===s.digest &&
      reviewIndex.rows?.length===entries.length && reviewIndex.rows.every((r,i)=>r.id===entries[i].draft.id)){
     reviewIndex.rows.forEach((r,i)=>{entries[i].progress=r;});
   }
@@ -1461,6 +1491,19 @@ function draftTraces(s) {
       "第 "+writer.call+" 步写入 → 第 "+reader.call+" 步读回 · "+actorLabel(edge.reader)+" · "+replay.path+
       " · 原标记唯一匹配，对照未命中", {writer,reader,replay},true,true);
   }
+  const eventLabel={locate:"核对同一记录",peer:"第二成员读取",page:"浏览器显示",change:"更新临时记录",read_after:"重新读取"};
+  for(const task of s.followup?.tasks||[]){
+    for(const e of task.events||[]){
+      const r=e.result||{}, borrowed=task.source.prepared_by && e.action==="locate";
+      const observed=e.state==="observed" && !borrowed;
+      const note=[borrowed?"复用测试数据":"",r.status?"HTTP "+r.status:"",
+        e.action==="peer" && r.session_confirmed ? "已核对两名成员的身份":"",
+        e.action==="page" && observed ? (r.matched?"显示与样本相符":"没有找到相符的显示内容"):"",
+        e.action==="read_after" && observed ? (r.changed?"读到更新值":"读数与写入值不同"):"",
+        e.state==="unknown"?"写入结果未知，未重复提交":e.state==="blocked"?"条件未满足":""].filter(Boolean).join(" · ");
+      append(task.source.goal,eventLabel[e.action]||"关联操作",note,{event:e,source:task.source},observed,observed&&e.action!=="change");
+    }
+  }
   const planned=new Map();
   for (const b of s.pilot?.batches||[]) {
     for (const p of b.plan?.pathways||[]) planned.set(b.goals[p.goal-1],p);
@@ -1599,7 +1642,7 @@ function draftDetail(s, index) {
     details("草案原件", draft) + "</div>");
 }
 
-function explorationPanel(s) {
+function explorationPanel(s, cardRow = card) {
   const j=s.pilot;
   if (!j) return "";
   const steps=j.steps || [], reads=j.readbacks || [];
@@ -1640,10 +1683,39 @@ function explorationPanel(s) {
       ...(deferrals.has(id)?{原因分类:reasonLabel[deferrals.get(id).state],继续条件:deferrals.get(id).required,模型决策:deferrals.get(id).call}:{}),
       所在批次状态:groups.find(g=>g.goals?.includes(id))?.stop};
   });
+  const flowLabels={locate:"原对象定位",peer:"第二成员读取",change:"编辑记录",page:"浏览器显示",read_after:"重新读取"};
+  const flowStates={unknown:"写入结果未知",partial:"部分完成",observed:"已观察",unverified:"未核实",pending:"进行中",blocked:"受阻",difference:"读数存在差异",dispatch:"已提交",preparing:"准备中"};
+  const goalTitles=new Map((s.plan?.automation?.discovery?.blueprints||[]).map(g=>[g.id,g.flow?.title]));
+  const continuations=(s.followup?.tasks||[]).map(r=>{
+    const title=goalTitles.get(r.source.goal)||"原业务目标";
+    const line=r.events.map(e=>flowLabels[e.action]||e.action).join(" → ");
+    const trace=r.events.map(e=>({操作:flowLabels[e.action],状态:flowStates[e.state],时间:e.started,响应:e.result?.status,
+       成员身份已复查:e.result?.session_confirmed,内容已更新:e.result?.changed,页面显示相符:e.result?.matched,
+       对象摘要:e.result?.object,异常:e.error}));
+    const scope=r.evidence_index;
+    const criteria=scope?.requirement;
+    const reasons=scope?.gaps||[];
+    const pending=r.turns.findLast(t=>t.decision?.action==="stop")?.decision?.reason;
+    const basis=criteria?.basis?.map(o=>o.path&&o.line?o.path+" · "+o.line:"").filter(Boolean).join("、");
+    const indicators=scope?.observations?.map(o=>({
+      created_value:o.matched?"原始输入已读回":"读回内容不同",
+      rendered_sample:o.matched?"浏览器显示与样本相符":"浏览器显示与样本不同",
+      member_read:"第二成员读取 HTTP "+o.status+(o.owner_rechecked?"，创建者仍能读到原值":""),
+      edited_value:o.matched?"编辑后独立读到新值":"编辑后读数不一致",
+      list_times:"列表时间字段 "+Object.keys(o.times||{}).join("、")
+    })[o.kind]).filter(Boolean);
+    const detail=scope?[
+      ["需求出处",basis],["预期",criteria?.expected],["反例",criteria?.counterexample],
+      ["实际观察",indicators?.join("。")],["待核实",reasons.join("。")],["停止原因",pending]
+    ].filter(([,v])=>v).map(([k,v])=>'<p><strong>'+k+'</strong>　'+esc(v)+'</p>').join(""):"";
+    return '<details><summary>'+esc(title+" · "+flowStates[r.status])+'</summary><p>'+esc(line)+'</p>'+detail+
+       details("逐步观测",trace)+details("操作依据",r.turns.map(t=>t.decision?.reason||t.error||"等待模型返回"))+'</details>';
+  }).join("");
   const tableProbes=steps.filter(r=>r.table_probe);
   const tableState={returned:"两次返回同一记录",inconclusive:"记录未核实",unavailable:"无法复查"};
-  return card("自主探索",
+  return cardRow("自主探索",
     '<div class="basis"><p>'+counts+' 步操作 · '+acted.length+' 次业务尝试 · '+reads.length+' 次标记读回 · '+reads.filter(r=>r.cross_session).length+' 次跨会话读回</p>'+
+    (continuations?"<h4>同一记录的后续验证</h4>"+continuations:"")+
     (tableProbes.length?details("服务端记录与页面显示",tableProbes.map(r=>({
       记录:r.table_probe.slot,入口:r.table_probe.path,服务器复读:tableState[r.table_probe.state]||"未核实",
       提交后页面可见标记:r.after?.counts?.[r.table_probe.slot]??"未观测",
@@ -1712,7 +1784,7 @@ function explorationPanel(s) {
       details("用例、创建步骤及会话复查记录",t)+'</details>').join("")+
     (j.client_resets?.length?details("会话重建记录",j.client_resets):"")+details("分组与停止原因",j.batches)+details("同一对象读回",reads)+details("检索对照",j.contrasts || [])+(j.replays?.length?details("独立会话复读 · "+j.replays.filter(r=>r.state==="reobserved").length+" / "+j.replays.length+" 一致",j.replays):"")+'</div>');
 }
-function provenance(s) {
+function provenance(s, cardRow = card) {
   const a = s.automation,
     d = a?.discovery,
     env = a?.environment;
@@ -1720,7 +1792,7 @@ function provenance(s) {
   const statuses = new Map((s.acceptance?.rows || []).map(r=>[r.id,r.status]));
   const labels = {pass:"已验证",fail:"未满足",unmapped:"未覆盖",blocked:"受阻",review:"待复核",conflict:"依据冲突"};
   const full = {allow:"通过",reject:"拒绝",inconclusive:"依据不足"}[s.project_decision] || "未判定";
-  const ledger = !a?.baseline ? "" : card("交付范围 · "+full,
+  const ledger = !a?.baseline ? "" : cardRow("交付范围 · "+full,
     '<p>必验 '+items.filter(i=>i.required).length+' 项 · 已验证 '+(s.acceptance?.counts?.pass||0)+' 项 · 未满足 '+(s.acceptance?.counts?.fail||0)+' 项</p>' +
     (s.input.scope_confirmed ? "" : "<p>范围未确认，仅报告已执行部分</p>") +
     items.filter(i=>i.required).map(i=>'<details><summary>'+esc((labels[statuses.get(i.id)]||"待执行")+" · "+i.text)+'</summary><pre>'+esc(JSON.stringify(i,null,2))+'</pre></details>').join("")+
@@ -1737,7 +1809,7 @@ function provenance(s) {
   const cases = d?.cases || [],
     services = env.services || [];
   const notes = [...(env.warnings || []), ...(d?.limits || [])];
-  return ledger+card(
+  return ledger+cardRow(
     "验收依据与范围",
     '<div class="basis"><p class="muted">' +
       esc(
@@ -1808,6 +1880,75 @@ function provenance(s) {
     label(cases.length + " 条候选用例", "neutral"),
   );
 }
+// The summary uses only recorded states. An exploration result never promotes a gate.
+function audit(s,title,body,end="") {
+  const a=s.automation||{},env=a.environment||{}, d=a.discovery||{};
+  const observations={
+    "公开范围验证":[s.visibility_results,a.visibility?.cases,"匿名访问样本"],
+    "跨角色业务验证":[s.transfer_results,a.transfers?.cases,"仅限本次角色"],
+    "关联业务操作":[s.scenario_execution?.flows,null,"关联操作"],
+    "同级账号对照":[s.peer_result?.samples,null,"仅限对照账号"],
+    "接口响应核对":[s.response_review?.samples,s.plan?.responses?.rules,"仅限已读字段"],
+    "接口检索对照":[s.query_result?.samples,null,"检索样本"],
+    "私有文本保存观察":[s.editor_report,null,"仅作观察"],
+    "跨角色协作":[s.share_report,null,"协作样本"],
+    "关联记录复查":[s.child_report,null,"关联记录"],
+    "跨端核对":[s.surface_report,null,"仅限已测端"],
+    "跨角色业务核对":[s.role_collection_result,null,"列表可见性"],
+    "列表与详情核对":[s.pairs_result?.trials,a.pairs?.selection?.cases,"仅限所选对象"],
+    "直播推流与观看":[s.broadcast_result,null,"合成信号"],
+    "浏览器本地偏好":[s.preference_result,null,"仅限当前浏览器"],
+    "标题检索与反例":[s.lookup_result,null,"检索样本"],
+    "发布与匿名订阅":[s.publication_result,null,"匿名读取"],
+    "服务编排":[env.assembly,null,"运行环境"],
+    "环境恢复":[env.recovery,null,"环境操作"],
+    "环境与用例设计":[a.preparation?.environment,d.blueprints,"环境准备进度"],
+    "隔离测试身份":[d.test_identities||env.member_setup,null,"身份准备"],
+    "自主探索":[s.pilot?.steps,null,"推断预期 · 仅作观察"],
+    "命令行业务验证":[s.command_result,null,"仅限命令行"],
+    "检索入口":[a.search_survey,null,"入口发现"]
+  };
+  const [source,targets,boundary]=observations[title]||[];
+  const rows=Array.isArray(source)?source:source?[source]:[];
+  const names={ready:"已就绪",verified:"已核实",pass:"通过",matched:"匹配",consistent:"样本一致",
+    blocked:"受阻",unavailable:"不可用",review:"待复核",difference:"有差异",observed:"已观察",
+    incomplete:"未完成",inconclusive:"证据不足",executed:"已操作",executing:"执行中",unverified:"未核实",stop:"已停止"};
+  const counts=new Map();
+  for(const r of rows){
+    const key=r?.verdict||r?.state||r?.status;
+    const text=names[key]||statusNames[key]||"见明细";
+    counts.set(text,(counts.get(text)||0)+1);
+  }
+  const result=[...counts].map(([key,n])=>key+(rows.length>1?" "+n:"")).join(" · ");
+  const scope=title.startsWith("交付范围");
+  const sample=rows[0]?.path||rows[0]?.events?.[0]?.path||targets?.[0]?.path||
+    (targets?.length?targets.length+" 项计划":rows.length?rows.length+" 条记录":s.input.repository||s.input.url||"—");
+  const state=result||(scope?gateNames[s.project_decision]:null)||
+    (boundary?(s.status==="running"?"执行中":"见明细"):"查看依据");
+  return `<details class="audit"><summary><b>${esc(title)}</b><span title="${esc(sample)}">${esc(sample)}</span>
+    <span>${esc(state)}</span><small>${esc(boundary||(scope?"项目门禁":"依据与范围"))}</small></summary>
+    <div class="audit-body">${end}${body}</div></details>`;
+}
+function ledger(s) {
+  const renderRow=(...args)=>audit(s,...args);
+  const html=provenance(s,renderRow)+recoveryPanel(s,renderRow)+explorationPanel(s,renderRow);
+  return html?'<section><div class="audit-head"><b>专项核对</b><span>路径 / 样本</span><span>记录状态</span><span>核对范围</span></div>'+html+'</section>':'<p>本次任务没有专项核对记录。</p>';
+}
+function assertions(checks) {
+  const review=[],passed=[];
+  checks.forEach((c,i)=>{
+    const x=observed(c);
+    const path=x.probe?.pointer||x.probe?.url||x.probe?.locator?.value||c.predicate_id;
+    const html=`<div class="assertion">
+      <button class="assert-title" data-detail="check:${i}">${label(statusNames[c.verdict]||c.verdict,c.verdict)}
+      <b>${esc(x.title)}</b> <code>${esc(path)}</code>
+      ${label(c.basis==="assumption"?"推断预期 · 仅作观察":criterionSource(c),"neutral")}
+      <span class="link">核对证据 ↗</span></button>${compare(c,i)}</div>`;
+    (c.verdict==="pass"?passed:review).push(html);
+  });
+  return [[review,"未通过与待复核",true],[passed,"已通过",!review.length]].map(([rows,title,open])=>
+    rows.length?`<details class="assertions" ${open?"open":""}><summary>${title}　${rows.length}</summary>${rows.join("")}</details>`:"").join("");
+}
 function flow(s, checks) {
   const focus = Math.max(
     0,
@@ -1837,21 +1978,17 @@ function flow(s, checks) {
   const results = c
     ? card(
         "预期与实际",
-        compare(c, focus) +
-          checkList(checks) +
+        assertions(checks) +
           '<div class="footline"><span class="muted">' +
           (s.proof_count || 0) +
           ' 份执行证据</span><button class="link" data-tab="evidence">查看证据 ↗</button></div>',
         criterionSummary(checks),
       )
     : "";
+  return results + (actions ? card("业务操作", actions) : "") + nativeReport(s) + requirements(s);
+}
+function requirements(s) {
   return (
-    results +
-    recoveryPanel(s) +
-    explorationPanel(s) +
-    provenance(s) +
-    (actions ? card("业务操作", actions) : "") +
-    nativeReport(s) +
     card(
       "验收要求",
       '<div class="pad desc">' +
@@ -1877,9 +2014,9 @@ function flow(s, checks) {
     )
   );
 }
-function findings(s, checks) {
+function findings(s, checks, remaining = null) {
   const mismatches = (s.results || []).filter((c) => c.verdict === "fail");
-  let html = mismatches
+  let html = (remaining || mismatches)
     .map((r) => {
       const failed = checks.filter(
         (c) => c.verdict === "fail" && c.contract_id === r.contract_id,
@@ -1917,7 +2054,7 @@ function findings(s, checks) {
       );
     })
     .join("");
-  if (!html)
+  if (!html && !remaining)
     html = card(
       "业务核对",
       '<div class="pad desc">' +
@@ -1945,16 +2082,13 @@ function findings(s, checks) {
     );
   return html + nativeReport(s);
 }
-function evidence(s, checks) {
+function evidence(s, checks, originalsOnly = false) {
   return (
-    recoveryPanel(s) +
-    explorationPanel(s) +
-    provenance(s) +
-    card(
+    (originalsOnly ? "" : card(
       "需求与观测",
       checkList(checks) || '<p class="pad muted">尚无已核验的观测</p>',
       label((s.proof_count || 0) + " 份证据", "neutral"),
-    ) +
+    )) +
     card(
       "执行原件",
       (s.actions || [])
@@ -1975,7 +2109,7 @@ function evidence(s, checks) {
           ? item(
               "model",
               "模型调用记录",
-              ((s.model.actual_model_requests || 0)+(s.environment_model?.actual_model_requests||0)+(s.adaptive?.usage?.actual_model_requests||0)+(s.pilot?.usage?.actual_model_requests||0)+(s.surface_report?.usage?.actual_model_requests||0)+(s.child_report?.usage?.actual_model_requests||0)+(s.share_report?.usage?.actual_model_requests||0)+(s.editor_report?.usage?.actual_model_requests||0)+(s.business_plan?.usage?.actual_model_requests||0)+(s.scenario_execution?.usage?.actual_model_requests||0)+(s.live_decisions||[]).reduce((n,r)=>n+(r.usage?.actual_model_requests||0),0)) + " 次请求",
+              ((s.model.actual_model_requests || 0)+(s.environment_model?.actual_model_requests||0)+(s.adaptive?.usage?.actual_model_requests||0)+(s.pilot?.usage?.actual_model_requests||0)+(s.surface_report?.usage?.actual_model_requests||0)+(s.child_report?.usage?.actual_model_requests||0)+(s.share_report?.usage?.actual_model_requests||0)+(s.editor_report?.usage?.actual_model_requests||0)+(s.business_plan?.usage?.actual_model_requests||0)+(s.followup?.usage?.actual_model_requests||0)+(s.scenario_execution?.usage?.actual_model_requests||0)+(s.live_decisions||[]).reduce((n,r)=>n+(r.usage?.actual_model_requests||0),0)) + " 次请求",
             )
           : "") +
         item("workflow", "openJiuwen 工作流", s.workflow_id) +
@@ -1988,9 +2122,9 @@ function evidence(s, checks) {
     (s.sha256
       ? card(
           "证据归档",
-          '<div class="pad rows"><code class="runid">SHA-256 · ' +
-            esc(s.sha256) +
-            '</code><a class="btn" href="/api/fusion/jobs/' +
+          '<div class="pad rows">SHA-256 · ' +
+            technical(s.sha256) +
+            '<a class="btn" href="/api/fusion/jobs/' +
             s.id +
             '/archive">' + (s.interruption || s.status==="interrupted" ? "下载中断记录" : "下载证据包") + ' ↓</a></div>',
         )
@@ -2018,14 +2152,14 @@ function gateBreakdown(s) {
     excluded:tasks.reduce((n,t)=>n+(t.report?.excluded?.length||0),0)};
 }
 
-function aside(s, checks) {
+function aside(s, checks, compact = false) {
   const breakdown=gateBreakdown(s);
   const p = s.plan?.project,
     detailsOnly = s.input.parent
       ? "复用冻结方案"
       : s.input.mode === "sample"
         ? "人工对照用例"
-        : s.model?.calls?.at(-1)?.underlying_call?.model || "未取得模型结果";
+        : s.model?.calls?.at(-1)?.underlying_call?.model || s.harness?.model || "未取得模型结果";
   const failed = (s.results || []).filter((r) => r.verdict === "fail").length;
   const status =
     s.status === "completed" || s.status === "blocked"
@@ -2063,7 +2197,7 @@ function aside(s, checks) {
     esc(coverageCaveat(s, checks) && s.decision === "inconclusive"
       ? coverageCaveat(s, checks) : description) +
     '</p><div class="meta rows">' +
-    row("已满足需求", confirmedRequirementCount(s)) +
+    row("已核验需求", confirmedRequirementCount(s)) +
     row("业务用例失败", s.results?.length ? failed : "—") +
     (gated ? row("门禁规则",breakdown.summary):"") +
     (s.native.length
@@ -2088,9 +2222,11 @@ function aside(s, checks) {
       "不符断言",
       checks.length ? checks.filter((c) => c.verdict === "fail").length : "—",
     ) +
-    row("业务执行原件", breakdown.absent?"未取得":s.integrity ? "已核验" : "待核验") +
+    (s.journeys && globalThis.ReportUI?.journeyReviewText
+      ? row("业务复核", ReportUI.journeyReviewText(s))
+      : row("业务执行原件", breakdown.absent?"未取得":s.integrity ? "已核验" : "待核验")) +
     "</div>" +
-    buttons +
+    (compact ? "" : buttons) +
     "</section>";
   const runtimes = { django: "Django", php: "PHP", js: "Node.js / 前端", py: "Python", go: "Go" };
   const stacks = new Set([
@@ -2116,18 +2252,21 @@ function aside(s, checks) {
       ) +
       (p?.id
         ? row("代码仓库", p.provenance.repository) +
-          row("快照", short(p.source_sha256) + " · " + p.files + " 文件") +
-          (p.provenance.commit ? row("提交", short(p.provenance.commit)) : "") +
+          row("快照",p.source_sha256)+row("文件数",p.files) +
+          (p.provenance.commit ? row("提交", p.provenance.commit) : "") +
           (s.automation
             ? "<small>按固定提交创建隔离快照。</small>"
             : "<small>源码与站点分别验证，未证明部署版本一致。</small>")
         : row("源码范围", s.input.repository ? "未取得快照" : "仅站点")) +
       (stacks.size ? row("技术栈", [...stacks].join(" · ")) : "") +
-      row("标准摘要", short(s.plan?.contract_digest)) +
+      row("标准摘要", s.plan?.contract_digest||"—") +
       row("开始时间", dates(s.created)) +
       '<button class="link" data-detail="plan">查看冻结方案 ↗</button></div>',
   );
-  return '<aside class="stack">' + gates + meta + "</aside>";
+  if (compact) return {buttons, gates, meta, description, breakdown};
+  return `<aside class="verdict-strip">${gates}
+    <details class="metadata"><summary>任务信息　${esc(p?.provenance?.commit?.slice(0,10)||s.input.url||s.input.repository)}　·　标准 ${short(s.plan?.contract_digest)}　·　${esc(detailsOnly)}</summary>
+    ${row("任务编号",s.id)}${meta}</details></aside>`;
 }
 function nativeActivity(s) {
   const a = s.native_activity;
@@ -2156,7 +2295,7 @@ function modelActivity(s) {
     next_observation:"分析页面", interaction:"规划交互", broadcast_journey:"规划视频验证",
     linked_view_plan:"设计列表与详情核对", role_collection_plan:"规划跨角色列表核对", peer_comparison:"设计同级账号对照", query_contrast:"设计检索正反例", surface_readback:"选择跨端核对入口",extend_collection:"选择关联操作",private_text_sample:"选择私有样本观察",lookup_plan:"设计检索反例",browser_preference:"设计本地偏好复查"};
   const old = s.model_interruption, live = s.model_activity || [];
-  const batches = [s.model, s.environment_model, s.adaptive?.usage, s.pilot?.usage, s.surface_report?.usage, s.child_report?.usage, s.share_report?.usage, s.editor_report?.usage, s.business_plan?.usage,
+  const batches = [s.model, s.environment_model, s.adaptive?.usage, s.pilot?.usage, s.surface_report?.usage, s.child_report?.usage, s.share_report?.usage, s.editor_report?.usage, s.business_plan?.usage, s.followup?.usage,
     s.scenario_execution?.usage, ...(s.live_decisions || []).map(d=>d.usage)];
   const unknown = new Map(), deferred = new Map(), rejected = new Map(), invalid = new Map();
   for (const usage of batches) for (const c of usage?.calls || []) {
@@ -2240,7 +2379,8 @@ function render(s) {
           .replace(/\.git$/, "")
       : s.plan?.contracts?.[0]?.title || "交付验收";
   const heading =
-    '<div class="hero split"><div class="intro"><div class="crumb">交付验收　/　' +
+    '<div class="hero split"><div class="intro"><div class="crumb"><a href="/#records">验收记录</a>　/　' +
+    (s.experience ? "双角色交接" : s.automation ? "仓库验收" : "交付验收") + "　/　" +
     (old ? "复验" : "初验") +
     "　/　" +
     short(s.id) +
@@ -2261,9 +2401,10 @@ function render(s) {
   const tabs =
     '<nav class="tabs">' +
     [
-      ["flow", "验收流程"],
+      ["flow", "验收核对"+(checks.length?" "+checks.filter(c=>c.verdict==="fail").length+" 不符":"")],
       ["findings", "失败详情" + (failureCount ? "  " + failureCount : "")],
-      ["evidence", "证据溯源"],
+      ["explore", "专项核对与环境"],
+      ["evidence", "证据原件 "+(s.proof_count??"")],
     ]
       .map(
         ([name, t]) =>
@@ -2292,28 +2433,28 @@ function render(s) {
           .join(""),
       )
     : "";
-  const content =
+  const modern = globalThis.WB ? globalThis.ReportUI : null;
+  const content = modern ? "" :
     tab === "findings"
       ? findings(s, checks)
       : tab === "evidence"
         ? evidence(s, checks)
-        : flow(s, checks);
+        : tab==="explore"? ledger(s): flow(s, checks);
   const scroll = document.querySelector(".pipe")?.scrollLeft || 0;
+  const tabOffset = document.querySelector("#root .tabs")?.scrollLeft || 0;
   const replay = $("replay")?.checked;
-  $("root").innerHTML =
-    heading +
-    tabs +
-    (tab === "flow" ? pipeline(s) : "") +
-    '<div class="body"><div class="stack">' +
-    review(s) +
-    modelActivity(s) +
-    nativeActivity(s) +
-    gaps +
-    content +
-    "</div>" +
-    aside(s, checks) +
-    "</div>";
+  const expanded=new Map();
+  const remember=(node)=>node.className+"|"+node.querySelector(":scope > summary b")?.textContent+"|"+(node.matches(".audit,.metadata")?"":node.firstElementChild?.textContent);
+  document.querySelectorAll("#root details").forEach(d=>expanded.set(remember(d),d.open));
+  const state = modern?.capture();
+  $("root").innerHTML = modern ? modern.render(s,checks,title,gaps) : heading+aside(s,checks)+pipeline(s)+review(s)+modelActivity(s)+nativeActivity(s)+
+    (s.gaps.length?`<details class="gaps"><summary>待处理项　${s.gaps.length}</summary>${gaps}</details>`:"")+
+    tabs+'<div class="stack">'+content+'</div>';
+  $("root").querySelectorAll("details").forEach(d=>{const key=remember(d);if(expanded.has(key))d.open=expanded.get(key)});
   if ($("replay")) $("replay").checked = !!replay;
+  const nav=document.querySelector("#root .tabs");
+  if(nav)nav.scrollLeft=tabOffset;
+  if (modern) return modern.restore(state);
   const pipe = document.querySelector(".pipe");
   if (pipe) {
     pipe.scrollLeft = scroll;
@@ -2336,12 +2477,31 @@ function detail(key) {
   if (name === "check") {
     const c = checks[n];
     const x = observed(c);
+    const screens=(c.steps||[]).filter(t=>t.artifact && t.action.kind!=="http_request");
+    const matched=screens.findIndex(t=>t.action.id===x.a?.action_id);
+    const pair=matched>=0?screens.slice(Math.max(0,matched-1),matched+1):[];
+    const pictures=pair.map(t=>{
+      const src="/api/fusion/jobs/"+s.id+"/screens/"+encodeURIComponent(t.artifact);
+      return `<a target="_blank" rel="noopener" href="${src}">${esc(s.input.catalog?.operations?.find(o=>o.action.id===t.action.id)?.label||action(t.action))}<img src="${src}" alt="操作后截图"></a>`;
+    }).join("");
+    const list=globalThis.WB ? [...document.querySelectorAll("#root .assertions[open] .assert-title")] : [];
+    const idx=list.findIndex(el=>el.dataset.detail===key);
+    const move=delta=>idx>=0 && list[idx+delta] ? ()=>{
+      const next=list[idx+delta];
+      if(!next.isConnected)return WB.close();
+      detail(next.dataset.detail);
+    }:null;
+    if(idx>=0){
+      list.forEach((el,i)=>el.setAttribute("aria-current",String(i===idx)));
+      list[idx].scrollIntoView({block:"nearest"});
+    }
     panel(
       c.title,
       '<p class="desc">' +
         esc(c.quote) +
         '</p><div class="rows meta">' +
         row("判定", statusNames[c.verdict]) +
+        row("检查编号", c.id) +
         row("预期或对照", show(x.left)) +
         row(
           "比较规则",
@@ -2355,18 +2515,18 @@ function detail(key) {
         row(x.title, show(x.right)) +
         row("预期来源", criterionSource(c)) +
         "</div>" +
+        '<div class="pictures">'+pictures+'</div>'+
         c.evidence
           .map(
             (e) =>
               '<div class="meta rows">' +
               row("证据类型", e.source_type) +
               row("观测值", show(e.value)) +
-              '<code class="runid">' +
-              esc(e.id) +
-              "</code></div>",
+              technical(e.id) + "</div>",
           )
           .join("") +
         details("检查定义与执行证据", c),
+      move(-1),move(1),list[idx],
     );
     return;
   }
@@ -2535,9 +2695,19 @@ async function poll() {
     }
   }
 }
+let submitting = false;
 function controls(reset = true) {
   const auto = $("variant").value === "auto";
   if (auto) $("mode").value = "cloud";
+  if (globalThis.WB) {
+    $("intro-repo").hidden=!auto;
+    $("start").classList.toggle("for-repo",auto);
+    $("ref").placeholder=$("kind").value==="commit"?"填写完整提交 SHA":"留空使用默认分支";
+    $("ref").required=auto && $("kind").value==="commit";
+    $("notice").classList.toggle("model-missing",auto && config.model==="模型未配置");
+    $("change-source").hidden=!$("launch").classList.contains("inline-form");
+    $("start").querySelector("[data-close]").hidden=!$("change-source").hidden;
+  }
   $("variant").querySelector("[value=auto]").disabled = !!parent;
   $("mode").closest("label").hidden = auto;
   $("requirements").closest("label").hidden = auto;
@@ -2553,6 +2723,7 @@ function controls(reset = true) {
   $("schema").closest("label").hidden = $("url").closest("label").hidden = auto;
   $("url").disabled = auto;
   $("custom").querySelector("details").hidden = auto;
+  $("submit").disabled = submitting || (auto && config.model === "模型未配置");
   $("submit").textContent = auto
     ? "开始自动验收"
     : parent
@@ -2568,6 +2739,10 @@ function controls(reset = true) {
   $("value").required = !custom && !auto;
   $("refs").hidden = !auto && !$("repo").value.startsWith("https://");
   if (auto) {
+    if (config.model === "模型未配置") {
+      $("notice").textContent = "当前服务未配置模型。配置模型并重启服务后，才能开始自动验收。";
+      return;
+    }
     $("notice").textContent =
       config.model +
       " 将收到公开文档摘录及候选操作。平台会解析版本、下载依赖，在独立容器中执行冻结方案，允许智能体按现场控件探索、在本次环境新增临时记录及关联子记录、跨身份读回，结束后回收环境。结果仅覆盖有依据的检查。";
@@ -2618,7 +2793,7 @@ function openForm(old = null) {
   $("start").reset();
   $("formError").textContent = "";
   $("mode").options[0].textContent = config.model;
-  $("startTitle").textContent = parent ? "按原标准复验" : "新建交付验收";
+  $("startTitle").textContent = parent ? "按原标准复验" : "配置验收";
   $("submit").textContent = parent ? "核对复验计划" : "生成验收方案";
   for (const k of ["mode", "requirements", "value", "catalog", "externalKeys"])
     $(k).disabled = !!parent;
@@ -2665,10 +2840,21 @@ function openForm(old = null) {
   }
   $("variant").options[2].disabled = false;
   controls();
-  $("launch").showModal();
+  if ($("launch").classList.contains("inline-form")) $("launch").show();
+  else $("launch").showModal();
+  if ($("variant").value === "auto" && matchMedia("(pointer:fine)").matches) $("repo").focus({preventScroll:true});
 }
 $("start").onsubmit = async (ev) => {
   ev.preventDefault();
+  if (submitting || $("submit").disabled) return;
+  if(globalThis.WB && $("variant").value==="auto"){
+    const message=WB.addressError("repo",$("repo").value.trim());
+    if(message){
+      $("formError").textContent=message;
+      $("repo").focus();
+      return;
+    }
+  }
   const isCustom = $("variant").value === "custom";
   const req = {
     requirements: $("requirements").value,
@@ -2685,6 +2871,7 @@ $("start").onsubmit = async (ev) => {
     isolated: !isCustom,
     parent: parent?.id || null,
   };
+  submitting = true;
   $("submit").disabled = true;
   try {
     if (isCustom) {
@@ -2721,12 +2908,13 @@ $("start").onsubmit = async (ev) => {
       $("variant").value === "auto" ? automatic : req,
     );
     $("launch").close();
-    entries = await api("jobs");
     linkTo(x.id, "flow");
+    entries = await api("jobs").catch(() => entries);
   } catch (e) {
     $("formError").textContent = e.message;
   } finally {
-    $("submit").disabled = false;
+    submitting = false;
+    $("submit").disabled = $("variant").value === "auto" && config.model === "模型未配置";
   }
 };
 $("mode").onchange = $("variant").onchange = () => controls();
@@ -2734,13 +2922,18 @@ $("value").oninput = () => {
   if ($("mode").value === "cloud") controls();
 };
 $("repo").oninput = () => controls(false);
+$("kind").onchange=()=>controls(false);
 for (const field of ["kind", "ref", "brief", "confirmed", "historyMode"])
   $(field).addEventListener("input", refreshReuse);
 document.addEventListener("click", async (ev) => {
   const el = ev.target.closest("button");
   if (!el) return;
   try {
-    if (el.hasAttribute("data-close")) return el.closest("dialog").close();
+    if (globalThis.ReportUI?.handle(el)) return;
+    if (el.hasAttribute("data-close")) {
+      if(el.closest("dialog").classList.contains("inline-form")) return location.assign("/#overview");
+      return el.closest("dialog").close();
+    }
     if (el.id === "history") {
       entries = await api("jobs");
       return panel(
@@ -2799,10 +2992,32 @@ async function init() {
         ?.id ||
       entries.find((s) => s.status === "completed" && !s.parent)?.id ||
       entries[0]?.id;
-    if (first) linkTo(first, q.get("tab") || "flow", false);
-    else {
-      $("root").innerHTML = '<section class="hero"><h1>交付验收</h1></section>';
+    if (first && !q.has("new")) {
+      linkTo(first, q.get("tab") || "flow", false);
+    } else {
+      ++epoch;
+      clearTimeout(timer);
+      current = null;
+      globalThis.WB?.select("overview","配置验收");
+      if ($("launch").open) $("launch").close();
+      $("root").innerHTML = "";
+      $("new").hidden = true;
+      $("launch").classList.add("inline-form");
       openForm();
+      const supplied=globalThis.WB?.handoff("repo",true);
+      if(supplied){
+        $("repo").value=supplied.value;
+        $("kind").value=supplied.kind;
+        $("ref").value=supplied.ref;
+        $("change-source").onclick=e=>{
+          if(document.referrer && new URL(document.referrer).origin===location.origin && new URL(document.referrer).pathname==="/"){
+            e.preventDefault();
+            history.back();
+          }
+        };
+        controls(false);
+        if(matchMedia("(pointer:fine)").matches) $("brief").focus({preventScroll:true});
+      }
     }
   } catch (e) {
     warn(e);

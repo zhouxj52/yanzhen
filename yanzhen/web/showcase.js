@@ -14,11 +14,11 @@ const showcase = {
   timer: null,
 };
 const demoCopy = [
-  "先说清楚什么叫正确：任务新增、完成、刷新后保留。标准经审阅冻结，后续执行始终使用同一份契约。",
-  "验真正在隔离的浏览器环境中执行检查。执行日志直接来自验收服务；工具或环境失败会单独报告。",
-  "这两张图片来自同一次真实执行。新增时任务可见，刷新后消失，页面观察与冻结的持久化要求发生冲突。",
-  "删掉无关操作后，还能重现同一问题吗？每次尝试都开新环境；最终保留的步骤还要独立确认两次。",
-  "把本地持久化修复对照版放到同一份冻结标准下，再检查一次。通过数和失败数取自两次真实运行。",
+  "冻结后，初验和复验使用同一份验收契约。",
+  "操作记录来自隔离浏览器。工具与环境异常单独记录。",
+  "两张截图分别对应新增任务和刷新页面后的同一次运行。",
+  "每次删减后在新环境执行。精简结果需再独立确认两次。",
+  "按初验标准复核持久化修复版。",
 ];
 const demoSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function demoCheck(generation) {
@@ -31,17 +31,10 @@ function demoFailure() {
   return showcase.original?.results.find((r) => r.kind === "todo_persists");
 }
 function demoRecipe() {
-  return showcase.original?.reproductions.find(
-    (r) => r.contract_id === demoContract()?.id,
-  );
+  return showcase.original?.reproductions.find((r) => r.contract_id === demoContract()?.id);
 }
 function demoImage(file, run = showcase.original) {
-  return (
-    "/api/runs/" +
-    encodeURIComponent(run.id) +
-    "/artifacts/" +
-    encodeURIComponent(file)
-  );
+  return "/api/runs/" + encodeURIComponent(run.id) + "/artifacts/" + encodeURIComponent(file);
 }
 function demoIcon(name) {
   return icon(name);
@@ -51,9 +44,7 @@ function demoSummary(run) {
 }
 function demoHeading(number, title, description) {
   return (
-    '<div class="scene-eyebrow">ACT ' +
-    number +
-    ' / A REAL ACCEPTANCE STORY</div><h2 class="scene-heading">' +
+    '<h2 class="scene-heading">' +
     escapeText(title) +
     '</h2><p class="scene-description">' +
     escapeText(description) +
@@ -67,7 +58,7 @@ function proofFrame(title, file, description, after = false) {
     '"><header><span>' +
     title +
     "</span><b>" +
-    (after ? "AFTER REFRESH" : "BEFORE REFRESH") +
+    (after ? "刷新后" : "刷新前") +
     '</b></header><div class="proof-image">' +
     (file
       ? '<a target="_blank" rel="noopener" href="' +
@@ -100,25 +91,15 @@ function renderDemoScene() {
         " API 解析，浏览器检查与取证仍连接本地引擎。";
   if (chapter === 0) {
     scene =
-      demoHeading(
-        "01",
-        "先有标准，\n再有答案。",
-        "演示项目：TodoMVC 任务管理。我们重点检查一个很容易被忽略的要求。",
-      ) +
+      demoHeading("01", "刷新后保留新增任务", "核对新增、筛选和刷新后的数据保留情况。") +
       '<div class="requirement-paper"><div class="paper-label"><span>' +
       demoIcon("file-text") +
-      " ACCEPTANCE REQUIREMENT</span><span>" +
+      " 验收依据</span><span>" +
       (d.bundle?.frozen ? "已冻结" : "待开始确认") +
-      "</span></div><blockquote>“新增任务后，<br>刷新页面仍然存在。”</blockquote></div>" +
+      "</span></div><blockquote>“新增的任务在刷新后仍然存在。”</blockquote></div>" +
       '<div class="scene-contracts">' +
       ["新增后可见", "完成后可筛选", "刷新后保留"]
-        .map(
-          (s) =>
-            '<span class="scene-contract">' +
-            demoIcon("list-check") +
-            s +
-            "</span>",
-        )
+        .map((s) => '<span class="scene-contract">' + demoIcon("list-check") + s + "</span>")
         .join("") +
       "</div>" +
       '<div class="scene-meta"><span>' +
@@ -126,11 +107,7 @@ function renderDemoScene() {
       " " +
       (d.bundle?.frozen ? "验收标准已锁定" : "开始后按当前示例确认并冻结标准") +
       "</span>" +
-      (d.bundle
-        ? "<code>SHA-256 " +
-          escapeText(d.bundle.digest.slice(0, 18)) +
-          "…</code>"
-        : "") +
+      (d.bundle ? "SHA-256 " + WB.copy(d.bundle.digest) : "") +
       "</div>" +
       '<div class="scene-flow"><span>' +
       demoIcon("file-text") +
@@ -143,20 +120,17 @@ function renderDemoScene() {
       " 独立复现</span></div>";
   } else if (chapter === 1) {
     const live = d.live || report;
-    const finished =
-      live && !["queued", "running", "finalizing"].includes(live.status);
+    const finished = live && !["queued", "running", "finalizing"].includes(live.status);
     scene =
       demoHeading(
         "02",
-        "让浏览器，真正做一次检查。",
+        "浏览器执行记录",
         finished
           ? "这次检查已结束。每条判定都能打开对应的原始报告。"
           : "正在新环境中新增任务、切换完成状态、刷新页面，并收集证据。",
       ) +
       '<div class="live-execution"><div class="execution-preview">' +
-      (finished
-        ? demoIcon("shield-check")
-        : '<div class="execution-pulse"></div>') +
+      (finished ? demoIcon("shield-check") : '<div class="execution-pulse"></div>') +
       "<strong>" +
       (finished ? "真实执行已完成" : "正在运行本地验收引擎") +
       '</strong><small>Chromium · TodoMVC · 隔离上下文</small></div><div class="execution-log">' +
@@ -191,27 +165,15 @@ function renderDemoScene() {
         : "");
   } else if (chapter === 2) {
     const before = result?.evidence.find((e) => e.id === "before-screen");
-    const after = result?.evidence.find(
-      (e) => e.kind === "screenshot" && e.id !== "before-screen",
-    );
+    const after = result?.evidence.find((e) => e.kind === "screenshot" && e.id !== "before-screen");
     const initial = result?.evidence.find((e) => e.data?.stage === "after_add");
-    const reloaded = result?.evidence.find(
-      (e) => e.data?.stage === "after_reload",
-    );
+    const reloaded = result?.evidence.find((e) => e.data?.stage === "after_reload");
     scene =
-      demoHeading(
-        "03",
-        "看起来成功，未必真的保存。",
-        "从同一次执行中取出刷新前后的截图，并对照真实 DOM 观察。",
-      ) +
+      demoHeading("03", "刷新前后对照", "从同一次执行中取出刷新前后的截图，并对照真实 DOM 观察。") +
       '<div class="proof-pair">' +
+      proofFrame("操作后页面", before?.file, "观察到 " + (initial?.data.count ?? "未知") + " 条匹配任务") +
       proofFrame(
-        "新增后",
-        before?.file,
-        "观察到 " + (initial?.data.count ?? "未知") + " 条匹配任务",
-      ) +
-      proofFrame(
-        "刷新后",
+        "重新载入页面",
         after?.file,
         "观察到 " + (reloaded?.data.count ?? "未知") + " 条匹配任务",
         true,
@@ -220,9 +182,7 @@ function renderDemoScene() {
       '<div class="proof-summary">' +
       demoIcon("info") +
       "<span>" +
-      escapeText(
-        result?.conflicts?.[0]?.title || result?.summary || "尚无结果",
-      ) +
+      escapeText(result?.conflicts?.[0]?.title || result?.summary || "尚无结果") +
       "</span></div>" +
       '<div class="scene-meta"><span>证据引用：' +
       escapeText((result?.conflicts?.[0]?.evidence_ids || []).join(" ↔ ")) +
@@ -236,21 +196,14 @@ function renderDemoScene() {
     scene =
       demoHeading(
         "04",
-        "留下必要步骤，让问题再次出现。",
+        "精简复现步骤",
         "初始复现动作由适配器提供。每次删减，都重新执行并检查是否仍为同一缺陷。",
       ) +
       '<div class="reduction-showcase"><div class="reduction-recipe"><header>初始复现方案<b>' +
       original.length +
       "</b></header><ol>" +
       original
-        .map(
-          (s) =>
-            '<li class="' +
-            (reduced.includes(s) ? "" : "removed") +
-            '">' +
-            escapeText(s) +
-            "</li>",
-        )
+        .map((s) => '<li class="' + (reduced.includes(s) ? "" : "removed") + '">' + escapeText(s) + "</li>")
         .join("") +
       '</ol></div><div class="reduction-arrow">→</div><div class="reduction-recipe reduced"><header>经过验证的精简方案<b>' +
       reduced.length +
@@ -276,13 +229,7 @@ function renderDemoScene() {
             "<p>" +
             escapeText(i + 1 + ". " + t.steps.join(" → ")) +
             "<span>" +
-            escapeText(
-              t.matched
-                ? "同一缺陷重现"
-                : t.outcome === "invalid"
-                  ? "缺少必要步骤"
-                  : "未重现",
-            ) +
+            escapeText(t.matched ? "同一缺陷重现" : t.outcome === "invalid" ? "缺少必要步骤" : "未重现") +
             "</span></p>",
         )
         .join("") +
@@ -291,23 +238,20 @@ function renderDemoScene() {
   } else {
     const old = demoSummary(d.original),
       fixed = demoSummary(d.fixed);
-    const matching =
-      !!d.fixed &&
-      d.fixed.digest === d.original.digest &&
-      d.fixed.status === "completed";
+    const matching = !!d.fixed && d.fixed.digest === d.original.digest && d.fixed.status === "completed";
     scene =
       demoHeading(
         "05",
-        d.fixed ? "用同一份标准，验证这次修复。" : "修复之后，也要重新验证。",
+        d.fixed ? "修复版结果对比" : "按原标准复验",
         d.fixed
           ? "原版与本地持久化修复对照分别执行，标准和来源保持一致。"
           : "正在对本地持久化修复版运行相同的冻结契约，不自动改动上游产品代码。",
       ) +
-      '<div class="comparison-board"><section class="comparison-side original"><small>UPSTREAM / 内存存储</small><h3>原版验收结果</h3><div class="comparison-numbers"><span><b>' +
+      '<div class="comparison-board"><section class="comparison-side original"><small>原版 · 内存存储</small><h3>原版验收结果</h3><div class="comparison-numbers"><span><b>' +
       old.pass +
       "</b>通过</span><span><b>" +
       old.fail +
-      '</b>缺陷</span></div><p>页面创建成功，刷新后任务丢失</p></section><section class="comparison-side fixed"><small>LOCAL REPAIR / 持久化</small><h3>' +
+      '</b>缺陷</span></div><p>页面创建成功，刷新后任务丢失</p></section><section class="comparison-side fixed"><small>修复版 · 持久化</small><h3>' +
       (d.fixed ? "修复对照版结果" : "正在执行修复版") +
       '</h3><div class="comparison-numbers"><span><b>' +
       (d.fixed ? fixed.pass : "—") +
@@ -319,19 +263,19 @@ function renderDemoScene() {
       '<div class="same-standard">' +
       demoIcon("lock") +
       escapeText(
-        matching
-          ? "两次契约 SHA-256 摘要一致，验收标准未改变。"
-          : "修复版将使用原冻结契约，不放宽验收标准。",
+        matching ? "两次契约 SHA-256 摘要一致，验收标准未改变。" : "修复版将使用原冻结契约，不放宽验收标准。",
       ) +
       "</div>" +
       (d.fixed
-        ? '<div class="demo-guard-action"><button id="demo-guard">尝试放宽验收标准</button><span id="demo-guard-result">看看系统如何审查错误修复</span></div>'
+        ? '<div class="demo-guard-action"><button id="demo-guard">尝试放宽验收标准</button><span id="demo-guard-result">验证放宽标准的操作会被拦截</span></div>'
         : "");
   }
-  if (d.error)
-    scene += '<div class="demo-error">' + escapeText(d.error) + "</div>";
+  if (d.error) scene += '<div class="demo-error">' + escapeText(d.error) + "</div>";
+  const previousChapter=$("#demo-scene").dataset.chapter;
   $("#demo-scene").dataset.chapter = String(chapter);
   $("#demo-scene").innerHTML = scene;
+  if(previousChapter!=null && previousChapter!==String(chapter))
+    WB.reveal($("#demo-scene"),Math.sign(chapter-Number(previousChapter)));
   $("#demo-caption").textContent = d.stopped
     ? "演示已停止，已创建运行和已完成证据会保留。"
     : demoCopy[chapter];
@@ -340,13 +284,13 @@ function renderDemoScene() {
     : d.stopped
       ? "已停止"
       : d.busy
-        ? "真实执行中"
+        ? "执行中"
         : d.fixed
           ? "本次演示已完成"
           : d.bundle
             ? "标准已冻结"
             : "等待开始";
-  $$("[data-chapter]").forEach((button) => {
+  $$("button[data-chapter]").forEach((button) => {
     const index = Number(button.dataset.chapter);
     button.disabled = index > d.reached;
     button.classList.toggle("current", index === chapter);
@@ -355,11 +299,7 @@ function renderDemoScene() {
   });
   $("#demo-start").innerHTML =
     demoIcon(d.busy ? "square" : "play") +
-    (d.busy
-      ? "停止演示"
-      : d.fixed || d.error || d.stopped
-        ? "重新运行演示"
-        : "开始真实演示");
+    (d.busy ? "停止演示" : d.fixed || d.error || d.stopped ? "重新运行演示" : "开始演示");
   $("#demo-back").disabled = chapter === 0;
   $("#demo-next").disabled = chapter >= d.reached;
   $("#demo-delivery").hidden = !d.fixed;
@@ -393,8 +333,7 @@ async function demoPoll(id, generation) {
     showcase.live = run;
     if (showcase.chapter === 1) renderDemoScene();
     if (["completed", "error", "cancelled"].includes(run.status)) {
-      if (run.status !== "completed")
-        throw new Error(run.error || "本次运行未完成：" + run.status);
+      if (run.status !== "completed") throw new Error(run.error || "本次运行未完成：" + run.status);
       if (run.results.some((r) => ["blocked", "unclear"].includes(r.verdict)))
         throw new Error("本次运行有受阻或待澄清检查，请打开报告查看原因。");
       return run;
@@ -421,8 +360,7 @@ async function runShowcase() {
   });
   clearInterval(d.timer);
   d.timer = setInterval(() => {
-    $("#demo-elapsed").textContent =
-      "真实演示用时 " + Math.floor((Date.now() - d.startedAt) / 1000) + " 秒";
+    $("#demo-elapsed").textContent = "演示用时 " + Math.floor((Date.now() - d.startedAt) / 1000) + " 秒";
   }, 500);
   renderDemoScene();
   try {
@@ -475,8 +413,7 @@ async function runShowcase() {
       browser: true,
     });
     if (generation !== d.generation) {
-      if (["queued", "running"].includes(fixed.status))
-        await post("/api/runs/" + fixed.id + "/cancel", {});
+      if (["queued", "running"].includes(fixed.status)) await post("/api/runs/" + fixed.id + "/cancel", {});
       throw new Error("DEMO_STOPPED");
     }
     demoCheck(generation);
@@ -499,9 +436,7 @@ async function runShowcase() {
     if (generation === d.generation) {
       clearInterval(d.timer);
       $("#demo-elapsed").textContent =
-        "本次真实演示用时 " +
-        Math.floor((Date.now() - d.startedAt) / 1000) +
-        " 秒";
+        "本次演示用时 " + Math.floor((Date.now() - d.startedAt) / 1000) + " 秒";
       renderDemoScene();
     }
   }
@@ -535,10 +470,11 @@ async function runDemoGuard() {
   const candidate = { ...original, assertions: ["always_pass"] };
   $("#demo-guard").disabled = true;
   try {
-    const review = await post(
-      "/api/runs/" + showcase.original.id + "/repair-review/" + contract.id,
-      { original, candidate, witnessed_action: contract.kind },
-    );
+    const review = await post("/api/runs/" + showcase.original.id + "/repair-review/" + contract.id, {
+      original,
+      candidate,
+      witnessed_action: contract.kind,
+    });
     $("#demo-guard-result").textContent = review.accepted
       ? "审查结果：通过"
       : "已拦截：" + review.violations.join("、");
@@ -553,7 +489,7 @@ function initShowcase() {
     if (!showcase.busy && !showcase.bundle) renderDemoScene();
   };
   $("#demo-start").onclick = runShowcase;
-  $$("[data-chapter]").forEach(
+  $$("button[data-chapter]").forEach(
     (button) =>
       (button.onclick = () => {
         showcase.chapter = Number(button.dataset.chapter);
@@ -570,8 +506,7 @@ function initShowcase() {
   };
   $("#demo-fullscreen").onclick = () => {
     const focused = document.body.classList.toggle("focus-demo");
-    $("#demo-fullscreen").innerHTML =
-      demoIcon("external") + (focused ? "退出专注" : "专注演示");
+    $("#demo-fullscreen").innerHTML = demoIcon("external") + (focused ? "退出专注" : "专注演示");
     window.scrollTo(0, 0);
   };
   document.addEventListener("keydown", (e) => {

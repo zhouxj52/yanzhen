@@ -17,6 +17,16 @@ async def main():
         page.on("pageerror", lambda error: errors.append(str(error)))
         response = await page.goto("http://127.0.0.1:8765")
         assert response.status == 200
+        await page.locator("#quick-repo").wait_for()
+        assert await page.locator(".source-switch [role=tab]").count() == 3
+        await page.locator("#pick-site").click()
+        await page.locator("#quick-site").wait_for()
+        await page.locator("#pick-files").click()
+        await page.locator("#entry-files").wait_for()
+        await page.locator("#pick-repo").click()
+        await page.screenshot(path=str(ARTIFACTS / "ui-start.png"), full_page=True, animations="disabled")
+        await page.locator('.main-nav [data-view="history"]').click()
+        await page.locator(".sandbox-stats summary").click()
         await page.locator(".metric-card").first.wait_for()
         records = await (await page.request.get("http://127.0.0.1:8765/api/runs")).json()
         assert await page.locator('[data-overview-metric="history"]').inner_text() == str(len(records))
@@ -108,6 +118,8 @@ async def main():
         await page.route("**/api/runs", lambda route: route.fulfill(json=[]))
         await page.goto("http://127.0.0.1:8765/#overview")
         await page.reload()
+        await page.locator('.main-nav [data-view="history"]').click()
+        await page.locator(".sandbox-stats summary").click()
         await page.get_by_role("heading", name="还没有运行记录").wait_for()
         assert await page.locator('[data-overview-metric="history"]').inner_text() == "0"
         await page.evaluate("activeView('evidence')")
