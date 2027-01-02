@@ -1,0 +1,55 @@
+{
+  "baseline": "<testsuite name=\"checkout\"><testcase classname=\"Orders\" name=\"refund\"></testcase><testcase classname=\"Orders\" name=\"coupon\"><failure/></testcase><testcase classname=\"Orders\" name=\"cancel\"></testcase></testsuite>",
+  "candidate": "<testsuite name=\"checkout\"><testcase classname=\"Orders\" name=\"refund\"><failure/></testcase><testcase classname=\"Orders\" name=\"coupon\"></testcase><testcase classname=\"Orders\" name=\"retry\"><skipped/></testcase></testsuite>",
+  "requirements": [
+    {
+      "id": "R1",
+      "cases": [
+        [
+          "checkout",
+          "Orders",
+          "refund"
+        ],
+        [
+          "checkout",
+          "Orders",
+          "coupon"
+        ]
+      ]
+    },
+    {
+      "id": "R2",
+      "cases": [
+        [
+          "checkout",
+          "Orders",
+          "cancel"
+        ]
+      ]
+    },
+    {
+      "id": "R3",
+      "cases": []
+    },
+    {
+      "id": "R4",
+      "cases": [
+        [
+          "checkout",
+          "Orders",
+          "retry"
+        ]
+      ]
+    }
+  ],
+  "defects": [
+    {
+      "id": "D1",
+      "case": [
+        "checkout",
+        "Orders",
+        "coupon"
+      ]
+    }
+  ]
+}
