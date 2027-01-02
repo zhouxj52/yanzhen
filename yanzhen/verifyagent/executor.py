@@ -43,6 +43,62 @@ def locate(page, locator: Locator):
     return page.locator("css=" + locator.value)
 
 
+class RepeatedBrowserDenial(TimeoutError):
+    """The pilot could not settle with the same denied background request."""
+
+
+class BrowserTraffic:
+    """Pace bursts per page without letting background fetches spend API calls.
+
+    Only managed pilot sessions opt in. The counters span client resets within
+    a batch. No path, actor, request body or query is exported.
+    """
+
+    def __init__(self):
+        self.stats = dict(seen=0, paced=0, saturated=0, denied=0)
+
+    @staticmethod
+    def rejection(activity, request, stamp):
+        # Per page. Never retain the URL, query, body or actor in the journal.
+        # A single fan-out on startup does not establish a persistent loop.
+        recent = activity.setdefault("rejected", {})
+        for key in [k for k, (_, last, _) in recent.items() if stamp - last > 1.25]:
+            del recent[key]
+        key = hash((request.method, urlsplit(request.url).path))
+        start, _, count = recent.get(key, (stamp, stamp, 0))
+        recent[key] = (start, stamp, count + 1)
+
+    @staticmethod
+    def repeating(activity, stamp):
+        return any(count >= 8 and last - start >= 2 and stamp - last < 0.75
+                   for start, last, count in activity.get("rejected", {}).values())
+
+    def page(self):
+        ready = {}
+        available = 0.0
+
+        async def pace(request):
+            nonlocal available
+            stamp = time.monotonic()
+            key = (request.method, urlsplit(request.url).path)
+            if len(ready) > 96:
+                for k in [k for k, v in ready.items() if v <= stamp]:
+                    del ready[k]
+            # Virtual token buckets. Permit short fan-outs at startup. Never
+            # accumulate an unbounded queue of route callbacks during a loop.
+            due = max(stamp, ready.get(key, 0.0) - 2.75, available - 2.0)
+            if due - stamp > 1:
+                self.stats["saturated"] += 1
+                raise PolicyError("页面请求过于密集，当前读取未执行")
+            ready[key] = max(stamp, ready.get(key, 0.0)) + 0.25
+            available = max(stamp, available) + 1 / 32
+            if due > stamp:
+                self.stats["paced"] += 1
+                await asyncio.sleep(due - stamp)
+
+        return pace
+
+
 class ToolExecutor:
     def __init__(self, target: Target, run: Run, policy: TargetPolicy):
         self.target, self.run, self.policy = target, run, policy
@@ -68,7 +124,16 @@ class ToolExecutor:
         self.response_terminal = None
         self.ui_checkpoints = {}
         self.inflight = set()
+        self.ui_reads = None
+        self.browser_diagnostics = None
+        self.session_start = None
+        self._renewed = {}
+        self.identity_guard = None
+        self._session_candidate = None
+        self._closing = False
+        self.page_activity = {}
         self.last_activity = 0.0
+        self.browser_traffic = None
         self.network_budget = 300
         self.started = time.monotonic()
 
@@ -167,6 +232,8 @@ class ToolExecutor:
 
     async def page(self, actor: str):
         if actor in self.pages:
+            if self.page_activity.get(self.pages[actor],{}).get("stalled"):
+                raise RepeatedBrowserDenial("repeated_unapproved_request")
             return self.pages[actor]
         if self.browser is None:
             from playwright.async_api import async_playwright
@@ -176,7 +243,6 @@ class ToolExecutor:
                 raise RuntimeError('Browser subprocess is unavailable on this event loop. On Windows start the service without --reload or multiple workers.') from exc
             args = ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic", "--no-proxy-server"]
             if self.policy.pinned_ip:
-                from urllib.parse import urlsplit
                 args.append(f'--host-resolver-rules=MAP {urlsplit(self.policy.base_origin).hostname} {self.policy.pinned_ip}')
             self.browser = await self.driver.chromium.launch(headless=True, args=args)
         context = await self.browser.new_context(storage_state=browser_state(self.target, actor), java_script_enabled=not getattr(self,"server_forms",False), extra_http_headers=self.headers(actor), service_workers="block", accept_downloads=False, viewport={"width":1200,"height":800})
@@ -185,10 +251,17 @@ class ToolExecutor:
         if records:
             await context.add_cookies(records)
 
+        traffic = self.browser_traffic
+        pace = traffic.page() if traffic else None
+
         async def gate(route):
+            separate = False
             request = route.request
             from .projects import MANAGED_ORIGINS
             try:
+                if self._closing:
+                    await route.abort("blockedbyclient")
+                    return
                 self.policy.validate(request.url)
                 from urllib.parse import urlsplit
                 # Vite may issue thousands of same-origin module GETs. Preserve
@@ -196,11 +269,62 @@ class ToolExecutor:
                 asset = (self.policy.base_origin in MANAGED_ORIGINS and request.method=="GET"
                          and request.resource_type in {"script","stylesheet","font","image"}
                          and not re.match(r"^/(api|graphql)(/|$)",urlsplit(request.url).path))
-                if not asset:
+                separate = (traffic is not None and not asset and self.bindings
+                            and self.policy.base_origin in MANAGED_ORIGINS)
+                if separate:
+                    traffic.stats["seen"] += 1
+                    if request.method in {"GET", "HEAD", "OPTIONS"}:
+                        await pace(request)
+                elif not asset:
                     self.network_budget -= 1
-                if self.network_budget < 0:
+                if not separate and self.network_budget < 0:
                     raise PolicyError("Network request budget exhausted")
                 if request.method not in {"GET", "HEAD", "OPTIONS"} and not self.allow_mutations:
+                    if (self.ui_reads and self.bindings and not self.form_guard
+                            and self.policy.base_origin in MANAGED_ORIGINS
+                            and request.frame == page.main_frame):
+                        from ..acceptanything.rpc_observation import permit, denial, handshake
+                        permits, events = self.ui_reads
+                        receipt = permit(request, self.policy.base_origin, permits, actor)
+                        if not receipt and actor=="anonymous" and not records and separate:
+                            from ..acceptanything.rpc_observation import public_permit
+                            receipt = public_permit(request,self.policy.base_origin, permits,
+                                                    getattr(self,"public_read_samples",{}))
+                        if receipt:
+                            if separate:
+                                await pace(request)
+                            # Throttling may have outlived the session. A late route
+                            # must not dispatch or mutate the sealed audit trail.
+                            if self._closing:
+                                await route.abort("blockedbyclient")
+                                return
+                            if (actor == "member" and self.identity_guard and actor in self._renewed
+                                    and request.url == self.policy.base_origin + receipt["path"]):
+                                self._session_candidate = request
+                            events.append(receipt)
+                            await route.continue_()
+                            return
+                        # The original protocol is job-scoped. New plans bind a
+                        # single startup to each new synthetic member context.
+                        if (self.session_start and records and actor=="member" and separate
+                                and self.current_action=="setup" and not self._closing
+                                and self.page_activity.get(page,{}).get("initial") is True):
+                            auth, uses = self.session_start
+                            shape = handshake(request, self.policy.base_origin)
+                            epoch = getattr(self,"session_epoch",None)
+                            eligible = (not uses if epoch is None else
+                                        all(u["context"] < epoch for u in uses))
+                            if eligible and shape and auth==dict(shape,actor=actor):
+                                uses.append(dict(actor=actor, kind="startup",
+                                                 **({"context":epoch} if epoch is not None else {})))
+                                if epoch is not None:
+                                    self._renewed[actor]=(context,records,request)
+                                await route.continue_()
+                                return
+                        if self.browser_diagnostics is not None and not self._closing:
+                            code = denial(request,self.policy.base_origin,permits,actor)
+                            counts = self.browser_diagnostics
+                            counts[code] = counts.get(code,0) + 1
                     raise PolicyError("Browser write has no action approval")
                 if self.form_guard and request.method not in {"GET","HEAD","OPTIONS"}:
                     if (request.method,request.url)!=self.form_guard or self.form_sent or (
@@ -216,6 +340,24 @@ class ToolExecutor:
                     self.submission=request
                 await route.continue_()
             except (ValueError, TypeError) as exc:
+                if separate:
+                    traffic.stats["denied"] += 1
+                    if str(exc) == "Browser write has no action approval":
+                        if request.resource_type in ("fetch", "xhr") and page in self.page_activity:
+                            activity = self.page_activity[page]
+                            traffic.rejection(activity, request, time.monotonic())
+                            if (not activity.get("stalled") and self.current_action=="setup"
+                                    and getattr(self,"session_epoch",None) is not None
+                                    and BrowserTraffic.repeating(activity,time.monotonic())):
+                                # Quiesce persistent background traffic between two
+                                # model turns without reissuing any business action.
+                                activity["stalled"]=True
+                                asyncio.create_task(self._stop_polling(page))
+                        # A delayed rejection cannot become a permitted write.
+                        try:
+                            await pace(request)
+                        except PolicyError:
+                            pass
                 # Continue to deny external traffic. A decorative image isn't a required business request.
                 if self.bindings and self.policy.base_origin in MANAGED_ORIGINS and request.resource_type=="image" and request.method=="GET" and str(exc)=="Cross-origin requests and redirects are blocked":
                     self.denied_assets.append({"type":"image","decision":"blocked","reason":"external_origin"})
@@ -232,7 +374,15 @@ class ToolExecutor:
                                                   "resource":request.resource_type})
                 await route.abort("blockedbyclient")
 
-        await context.route("**/*", gate)
+        async def route_request(route):
+            try:
+                await gate(route)
+            except Exception as exc:
+                # A denied request may finish aborting during disposal. Never
+                # fall through to an unguarded network request during teardown.
+                if not self._closing or type(exc).__name__ != "TargetClosedError":
+                    raise
+        await context.route("**/*", route_request)
         await context.route_web_socket("**/*", lambda socket: socket.close())
         page = await context.new_page()
         page.set_default_timeout(4000)
@@ -244,15 +394,41 @@ class ToolExecutor:
             self.response_tasks.append(task)
 
         if self.bindings:
+            activity = self.page_activity[page] = {"requests":set(), "at":time.monotonic(), "initial":True}
             def request_started(request):
                 if request.resource_type in {"xhr","fetch","document"}:
+                    activity["requests"].add(request)
+                    activity["at"]=time.monotonic()
                     self.inflight.add(request)
                     self.last_activity = time.monotonic()
 
             def request_ended(request):
+                if request in activity["requests"]:
+                    activity["requests"].discard(request)
+                    activity["at"]=time.monotonic()
                 self.inflight.discard(request)
                 self.last_activity = time.monotonic()
 
+            def subscription_started(response):
+                # A confirmed SSE subscription remains open for the lifetime of
+                # the page. Exclude only this exploratory waiter. The formal
+                # evidence path still tracks the connection until it closes.
+                req = response.request
+                if (traffic is None or req not in activity["requests"]
+                        or req.resource_type not in {"fetch", "xhr"}
+                        or req.method != "GET" or response.status != 200
+                        or self.policy.base_origin not in MANAGED_ORIGINS
+                        or urlsplit(req.url)[:2] != urlsplit(self.policy.base_origin)[:2]
+                        or req.headers.get("accept", "").strip().lower() != "text/event-stream"
+                        or response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                        != "text/event-stream"):
+                    return
+                activity["requests"].discard(req)
+                activity["at"] = time.monotonic()
+                activity["subscriptions"] = activity.get("subscriptions", 0) + 1
+
+            from .projects import MANAGED_ORIGINS
+            page.on("response", subscription_started)
             page.on("request", request_started)
             page.on("requestfinished", request_ended)
             page.on("requestfailed", request_ended)
@@ -379,8 +555,12 @@ class ToolExecutor:
         # Wait for this action's requests and the actual frozen UI checkpoint.
         self.last_activity = time.monotonic()
         deadline = self.last_activity + action.timeout_ms / 1000
+        activity = getattr(self,"page_activity",{}).get(page) if action.id=="pilot" else None
+        pending = activity["requests"] if activity else self.inflight
+        if activity:
+            activity["at"]=self.last_activity
         while time.monotonic() < deadline:
-            if not self.inflight and time.monotonic() - self.last_activity >= 0.25:
+            if not pending and time.monotonic() - (activity["at"] if activity else self.last_activity) >= 0.25:
                 ready = True
                 for locator, visible in self.ui_checkpoints.get(action.id, []):
                     if await locate(page, self.control(locator, action.actor)).is_visible() != visible:
@@ -389,9 +569,13 @@ class ToolExecutor:
                 if ready:
                     return
             await asyncio.sleep(0.04)
+        # Only the exploratory snapshot reached its deadline. A settled
+        # page, other actor and the formal checkpoint are never short-circuited.
+        if activity and getattr(self, 'browser_traffic', None) and BrowserTraffic.repeating(activity, time.monotonic()):
+            raise RepeatedBrowserDenial("repeated_unapproved_request")
         # A missing/extra row is a business observation. An unfinished HTTP
         # transaction is inconclusive. Never repeat a write to settle a view.
-        if self.inflight:
+        if pending:
             raise TimeoutError("页面仍有未完成请求，无法核实操作结果")
 
     def resolve(self, text, actor):
@@ -644,12 +828,59 @@ class ToolExecutor:
         except Exception as exc:
             return self.evidence(probe.source_type, None, self.current_action, ok=False, error={"type":type(exc).__name__,"message":self.redact(str(exc))[:400]}, probe_id=probe.id, phase=probe.phase, **context)
 
+    async def _stop_polling(self, page):
+        try:
+            if not self._closing and not page.is_closed() and not self.allow_mutations:
+                await page.close(run_before_unload=False)
+        except Exception:
+            # The page may already have been disposed by the client reset.
+            return
+
+    async def sync_identity(self):
+        # Only a guarded client can hand off its own renewed login. Pending
+        # credentials stay in the browser process until a read needs them.
+        request = self._session_candidate
+        self._session_candidate = None
+        if not request or not self.identity_guard or "member" not in self._renewed:
+            return
+        from ..acceptanything import session_continuity
+        await session_continuity.adopt(self, request, self._renewed["member"])
+
+    async def _adopt_renewal(self, actor, context, records, request):
+        from http.cookies import SimpleCookie
+        from .sessions import rotate_browser_session
+
+        try:
+            async with asyncio.timeout(2):
+                response = await request.response()
+                if not response or response.status != 200 or response.url != request.url:
+                    return
+                changed = set()
+                for header in await response.header_values("set-cookie"):
+                    parsed = SimpleCookie()
+                    parsed.load(header)
+                    for name, morsel in parsed.items():
+                        if morsel["httponly"] and morsel.value:
+                            changed.add((name, morsel.value))
+                if changed:
+                    rotate_browser_session(self.target, actor, records, await context.cookies(), changed)
+        except Exception:
+            # Leave the old session untouched if the delivery or binding is unknown.
+            return
+
     async def close(self):
+        self._closing = True
         for evidence in self.run.evidence:
             evidence.clear_private()
         for client in self.clients.values():
             await client.aclose()
         if self.browser:
-            await self.browser.close()
+            try:
+                await self.sync_identity()
+                for actor, (context, records, request) in self._renewed.items():
+                    await self._adopt_renewal(actor, context, records, request)
+            finally:
+                self._renewed.clear()
+                await self.browser.close()
         if self.driver:
             await self.driver.stop()

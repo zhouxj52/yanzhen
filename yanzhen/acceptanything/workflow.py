@@ -66,11 +66,15 @@ class Submission(Strict):
     isolated: bool = False
     authorized: Literal[True]
     resume_reading: str | None = Field(default=None, pattern="^[0-9a-f]{32}$")
+    resume_business: str | None = Field(default=None,pattern="^[0-9a-f]{32}$")
     resume_design: bool = Field(default=False, strict=True)
     parent: str | None = Field(default=None, pattern="^[0-9a-f]{32}$")
 
     @model_validator(mode="after")
     def inputs(self):
+        if self.resume_business and (self.url or self.resume_reading or self.parent or self.brief
+                or self.ref_kind!="commit" or not self.ref):
+            raise ValueError("续验需要指定原仓库与固定提交，不能修改验收范围")
         if self.resume_design and not self.resume_reading:
             raise ValueError("延用设计须指定同一提交的已封存阅读任务")
         if self.resume_reading and (self.url or self.parent or self.ref_kind!="commit"):
@@ -253,7 +257,7 @@ def no_bound_case(name, state, *, has_contracts):
     if has_contracts or name not in {"design","business"}:
         return False
     spec=state.get("plan",{}).get("automation") or state.get("automation") or {}
-    if independent_checks(spec):
+    if (spec.get("harness") or {}).get("cases") or independent_checks(spec) or state.get("journeys",{}).get("tasks"):
         return False
     return any(gap.get("source") in {"basis","design","business"} for gap in state["gaps"])
 
@@ -458,6 +462,13 @@ class Job:
                 self.state["model"] = self.flow_model.usage()
                 save(self.state)
 
+            from . import jiuwen_harness
+            if self.req.resume_business and not jiuwen_harness.enabled(self):
+                raise ValueError("续验仅支持已授权的本地原生运行环境")
+            if jiuwen_harness.enabled(self):
+                if await jiuwen_harness.start(self,folder(self.project["id"])/"source",progress):
+                    return
+
             def env_progress():
                 self.state["environment_model"] = env_model.usage()
                 save(self.state)
@@ -619,6 +630,13 @@ class Job:
             )
             self.sandbox.target_id = self.target.id
             setup = self.sandbox.info.get("onboarding") or {}
+            if (setup.get("state") == "unavailable" and not self.target.identities
+                    and setup.get("entry_observation", {}).get("kind") == "password_form"):
+                self.gap(
+                    "onboarding",
+                    "浏览器已加载密码表单，未取得可核验的测试身份。登录后业务尚未验证。",
+                    kind="environment",
+                )
             if (setup.get("state") == "verified" and setup.get("actor") in self.target.identities
                     and setup.get("comparison_path", "/") != "/"):
                 self.scope.report["session_entry"] = {
@@ -779,6 +797,13 @@ class Job:
                         await syndication.plan(self, progress)
                     except Exception as exc:
                         self.gap("publication-plan", type(exc).__name__, kind="planning")
+                if setup.get("state")=="verified" and setup.get("read_samples"):
+                    from .rpc_observation import confirm_personal_reads
+                    a["transport_contract"]=2
+                    try:
+                        await confirm_personal_reads(self, a)
+                    except Exception as exc:
+                        self.gap("member-views",type(exc).__name__,kind="environment")
                 a["mandate"] = exploration.mandate(self.scope.report)
             self.state["model"] = self.flow_model.usage()
             text, catalog = self.scope.finish()
@@ -830,7 +855,22 @@ class Job:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         slot = self.state["host_slot"] = dict(state="waiting", queued=now())
         save(self.state)
-        queue = turn(directory / "docker-host.lock")
+        # Optional second worker for single-project Python guests only. Never
+        # shared with a service deployment, host ports or credentialed runners.
+        lane = "docker-host"
+        if (os.environ.get("YZ_ISOLATED_PYTHON_WORKER") == "1"
+                and getattr(self, "controller", None)
+                and self.controller.ledger["attempts"]
+                and self.controller.selected != "managed"
+                and self.project.get("runners")
+                and set(self.project["runners"]) <= {"wheel", "pytest"}
+                and not self.project.get("pytest_providers") and not self.req.external_keys):
+            from ..verifyagent.source_runner import engine_memory
+            memory = await self.thread(engine_memory)
+            if memory and memory >= 7500 * 1024 * 1024:
+                lane = "docker-isolated-python"
+                slot.update(worker=lane, engine_bytes=memory)
+        queue = turn(directory / (lane + ".lock"))
         self.host_slot = await queue.__aenter__()
         self.host_turn = queue
         slot.update(state="active", acquired=now())
@@ -894,6 +934,12 @@ class Job:
         return True
 
     async def design(self):
+        if self.state.get("automation",{}).get("harness"):
+            if not self.controller.ledger["plans"] and not self.state.get("journeys",{}).get("packets"):
+                self.gap("design","没有已绑定的文档用例，保留独立测试",kind="basis")
+            if not self.req.scope_confirmed:
+                self.gap("basis","自动发现的文档约束仅支持已核实范围，整仓范围尚未确认",kind="coverage")
+            return
         # Source files and server-side repository paths are not model input.
         if self.auto:
             if not self.target or not self.req.catalog:
@@ -1079,6 +1125,36 @@ class Job:
 
                 # The execution policy binds goals and operations regardless of provider.
                 plan["pilot"] = mandate(self.scope.report, self.target, detailed=True, pathways=True)
+                if getattr(self,"controller",None) and self.controller.ledger.get("rounds"):
+                    from .native_web import BROWSER, FOLLOWUP
+                    from .native_actions import POLICY as actions_policy
+                    plan["pilot"].update(native_version=1, native_policies={
+                        "browser": digest(BROWSER), "followup": digest(FOLLOWUP), "actions":digest(actions_policy)},
+                        native_discovery=digest(self.controller.ledger))
+                from .rpc_observation import derive, session_bootstrap
+                if (plan["pilot"].get("sample_format_version")==1 and
+                    plan["automation"].get("environment",{}).get("onboarding")):
+                    if permits := derive(self.scope.root.resolve(),plan["automation"]):
+                        plan["ui_read_transport"] = permits
+                        if boot := session_bootstrap(plan["automation"]):
+                            plan["ui_session_start"] = boot
+                            plan["ui_context_version"] = 1
+                from .followup_proof import approval as followup_policy
+                if followup_policy(plan):
+                    plan["object_reuse_version"] = 2
+                    plan["followup_guard"] = 1
+                    if plan.get("ui_context_version")==1:
+                        setup = plan["automation"]["environment"]["onboarding"]
+                        requests = setup.get("requests", {})
+                        check = "POST " + plan["ui_session_start"]["path"] + " "
+                        if any(type(requests.get(check + code)) is int and requests[check + code] > 0
+                               for code in ("401", "403")):
+                            plan["public_start_version"] = 1
+                    if plan.get("draft_trace_version")==2:
+                        plan["draft_trace_version"]=3
+                    plan["followup"] = followup_policy(plan)
+                    if plan.get("public_start_version") == 1 and plan["followup"]["identity"]:
+                        plan["peer_identity_version"] = 1
                 from .editor_contract import editor_policy
 
                 if sample := editor_policy(plan, self.state["request"]):
@@ -1148,6 +1224,12 @@ class Job:
             )
 
     async def native(self):
+        task=getattr(getattr(self,"controller",None),"native_task",None)
+        if task and task is not asyncio.current_task():
+            await self.controller.join_native()
+            return
+        if getattr(self,"_native_done",False):
+            return
         from .native_activity import observing
 
         runners = self.project.get("runners", {})
@@ -1177,6 +1259,12 @@ class Job:
                 with observing(self, runner, len(self.state["native"]) + 1, len(runners)):
                     report=await self.thread(native.execute,*inputs)
                 item.update(report=report, state="completed", report_ref="native.json")
+                if report.get("pytest_recovery"):
+                    self.gap(
+                        runner,
+                        "原生测试因线程或进程资源耗尽中断。已按原清单分批回放，跨批次的会话状态未验证。",
+                        kind="environment",
+                    )
                 if not report["complete"]:
                     from .go_accounting import gaps as go_gaps
 
@@ -1231,6 +1319,7 @@ class Job:
                     elif (
                         not errors
                         and not issues
+                        and not report.get("pytest_recovery")
                         and not report.get("phpunit_partial")
                         and not report.get("phpunit_driver_warning")
                         and not suite.get("issues")
@@ -1246,7 +1335,11 @@ class Job:
                 from .test_tools import Unavailable
                 from .local_suites import NotReady
                 from .runtime_observation import SuiteInterrupted
-                if isinstance(exc, SuiteInterrupted):
+                from .native_progress import TaskPressure
+                if isinstance(exc, TaskPressure):
+                    item.update(interruption="task_pressure", task_pressure=exc.evidence)
+                    self.gap(runner,str(exc),kind="environment")
+                elif isinstance(exc, SuiteInterrupted):
                     item.update(interruption="process_killed", termination=exc.evidence)
                     self.gap(runner, str(exc), kind="environment" if
                              exc.evidence["resources"].get("oom_kill_delta") else "execution")
@@ -1278,6 +1371,8 @@ class Job:
                     self.gap(runner, reason(exc))
             self.state["native"].append(item)
             save(self.state)
+        if self.state.get("native_start"):
+            self.state["native_finished"]=now()
         store.write_json(
             self.directory / "native.json", {"tasks": self.state["native"]}
         )
@@ -1339,6 +1434,10 @@ class Job:
             save(self.state)
 
     async def business(self):
+        native_ui = (self.state.get("plan",{}).get("pilot") or {}).get("native_version")==1
+        if self.state.get("automation",{}).get("harness"):
+            await self.controller.execute()
+            return
         if self.auto and self.state["plan"]["automation"].get("command", {}).get(
             "contract"
         ):
@@ -1420,7 +1519,7 @@ class Job:
                 except Exception as exc:
                     self.gap("visibility",type(exc).__name__,kind="execution")
             if (self.auto and not asyncio.current_task().cancelling()
-                and self.state.get("plan",{}).get("automation",{}).get("continuation")):
+                and not native_ui and self.state.get("plan",{}).get("automation",{}).get("continuation")):
                 from . import continuation
                 try:
                     await continuation.run(self,lambda:save(self.state))
@@ -1448,22 +1547,28 @@ class Job:
                     await query_trials.run(self, lambda: save(self.state))
             except Exception as exc:
                 self.gap("queries", type(exc).__name__, kind="execution")
+            if native_ui and not asyncio.current_task().cancelling():
+                from . import native_actions
+                try:
+                    await native_actions.run(self,lambda:save(self.state))
+                except Exception as exc:
+                    self.gap("service",type(exc).__name__,kind="execution")
             try:
-                if (self.auto and self.state.get("plan", {}).get("surface")
+                if (not native_ui and self.auto and self.state.get("plan", {}).get("surface")
                         and not asyncio.current_task().cancelling()):
                     from . import surfaces
                     await surfaces.run(self, lambda: save(self.state))
             except Exception as exc:
                 self.gap("surface", type(exc).__name__, kind="execution")
             try:
-                if (self.auto and self.state.get("plan",{}).get("children")
+                if (not native_ui and self.auto and self.state.get("plan",{}).get("children")
                         and not asyncio.current_task().cancelling()):
                     from . import child_flow
                     await child_flow.run(self, lambda: save(self.state))
             except Exception as exc:
                 self.gap("children",type(exc).__name__,kind="execution")
             try:
-                if (self.auto and self.state.get("plan", {}).get("collaboration")
+                if (not native_ui and self.auto and self.state.get("plan", {}).get("collaboration")
                         and not asyncio.current_task().cancelling()):
                     from . import collaboration
                     await collaboration.run(self, lambda: save(self.state))
@@ -1483,6 +1588,12 @@ class Job:
 
                 try:
                     await pilot.run(self, lambda: save(self.state))
+                    if self.state["plan"].get("followup"):
+                        from . import followup
+                        try:
+                            await followup.run(self, lambda: save(self.state))
+                        except Exception as exc:
+                            self.gap("followup",type(exc).__name__+" "+failure_frame(exc),kind="coverage")
                 except Exception as exc:
                     self.gap(
                         "pilot",
@@ -1496,12 +1607,17 @@ class Job:
                     from . import editor_sample
 
                     try:
-                        await editor_sample.run(self, lambda: save(self.state))
+                        if native_ui:
+                            from . import native_actions
+                            await native_actions.run(self,lambda:save(self.state),editor=True)
+                        else:
+                            await editor_sample.run(self, lambda: save(self.state))
                     except Exception:
                         self.gap("private_editor", "私有编辑器观察未完成，保留已有记录", kind="coverage")
 
     async def frozen_business(self):
-        if self.auto:
+        native_ui = (self.state.get("plan",{}).get("pilot") or {}).get("native_version")==1
+        if self.auto and not native_ui:
             try:
                 await self.adapt()
             except Exception as exc:
@@ -1535,7 +1651,13 @@ class Job:
 
             async def witness(executor, contract, actions, row):
                 if self.state["plan"].get("feedback_version"):
-                    await supervise(self, executor, contract, actions, row)
+                    if native_ui:
+                        from .native_actions import Actions
+                        await Actions(self,lambda:save(self.state),
+                            {"readback":lambda:supervise(self,executor,contract,actions,row)},
+                            "readback").run(immediate=True)
+                    else:
+                        await supervise(self, executor, contract, actions, row)
                 save(self.state)
 
             run = self.service.start(
@@ -1728,15 +1850,27 @@ class Job:
                     and self.state["digest"] == digest(self.state["plan"]),
                     self.state.get("coverage", []),
                 )
+                if (auto.get("harness") or {}).get("version") in (6,7):
+                    from . import harness_proof
+
+                    verified = await self.thread(harness_proof.verify, self.state)
+                    ledger["journeys"] = {
+                        key: verified[key] for key in ("summary", "links", "coverage")
+                        if key in verified
+                    }
                 for r in ledger["rows"]:
                     if r["required"] and r["status"] not in ("pass", "fail"):
                         self.gap(
                             r["id"], "必验要求未完成 " + r["status"], kind="obligation"
                         )
-        if self.state["plan"].get("draft_trace_version") in (1,2):
+        plan = self.state["plan"]
+        if "draft_trace_version" in plan:
             from .draft_trace import draft_evidence
 
-            self.state["draft_trace"]=draft_evidence(self.state,self.state["plan"])
+            version = plan["draft_trace_version"]
+            if type(version) is not int or version not in (1, 2, 3):
+                raise ValueError("无法按未知版本归档业务草案")
+            self.state["draft_trace"] = draft_evidence(self.state, plan)
         view = await asyncio.to_thread(
             bridge.decide,
             self.state,
@@ -1810,6 +1944,12 @@ class Job:
             and any(r["verdict"] in ("unclear", "blocked") for r in self.run.results)
         ):
             item["status"] = "blocked"
+        if name == "native" and s.get("native_start") and any(
+            x.get("state")!="completed" or not x.get("report",{}).get("complete") for x in s["native"]
+        ) and item["status"]!="failed":
+            item["status"]="blocked"
+        if name=="native" and s.get("native_start") and s.get("native_finished"):
+            item.update(parallel_started=s["native_start"]["started"], parallel_finished=s["native_finished"])
         if name == "native" and not self.project:
             item["status"] = "skipped" if not self.req.repository else "blocked"
         if (
@@ -1959,6 +2099,10 @@ class Job:
             )
             self.gap(stage["name"] if stage else "workflow", message)
         finally:
+            worker=getattr(getattr(self,"controller",None),"native_task",None)
+            if worker and not worker.done():
+                worker.cancel()
+                await asyncio.gather(worker,return_exceptions=True)
             if self.sandbox:
                 try:
                     s["diagnostics"] = await self.thread(self.sandbox.diagnostics)

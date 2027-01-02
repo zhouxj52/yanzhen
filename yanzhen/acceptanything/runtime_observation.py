@@ -53,6 +53,25 @@ def memory_events(container, *, runner=None):
     return None
 
 
+def memory_usage(container, *, runner=None):
+    """The peak covers the entire worker lifetime, including workspace setup."""
+    try:
+        out = (runner or docker)(
+            "exec", container, "cat", "/sys/fs/cgroup/memory.max",
+            "/sys/fs/cgroup/memory.peak", capture=True, check=False, timeout=10,
+        )
+        if out is None or out.returncode:
+            return None
+        values = out.stdout.splitlines()
+        if len(values) != 2 or not all(
+            v.isdigit() and 0 < len(v) <= 20 and int(v) > 0 for v in values
+        ):
+            return None
+        return dict(limit_bytes=int(values[0]), peak_bytes=int(values[1]))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
 def compare(before, after):
     if not before or not after or "oom_kill" not in before or set(before) != set(after):
         return {"source": "cgroup-v2", "state": "unavailable"}

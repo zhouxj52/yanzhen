@@ -44,6 +44,7 @@ function showPlan(data) {
   $('edit').hidden = true;
   $('demo').hidden = true;
   $('review').hidden = false;
+  WB.reveal($('review'));
   $('result').hidden = true;
   $('start').hidden = false;
   $('revise').hidden = false;
@@ -97,6 +98,7 @@ async function edit() {
   if (!info.entries.length) { notice('未识别到 Flask 应用或 create_app 工厂。可在工作台关联已启动的服务地址。'); return; }
   for(const name of info.entries) $('entry').add(new Option(name,name));
   $('edit').hidden=false;
+  WB.reveal($('edit'));
   notice('');
   if(parent) {
     const p=(await api('/plans/'+parent)).plan;
@@ -173,7 +175,8 @@ async function init() {
     $('history').hidden=false;
     const rows=await api('/history');
     for(const row of rows){const a=document.createElement('a');a.href='?plan='+row.id;a.textContent=row.requirement+' · '+title(row.state);const p=document.createElement('p');p.append(a);$('items').append(p);}
-    if(!rows.length)notice('还没有源码验收记录。');
+    if(!rows.length)$('items').textContent='还没有源码验收记录。';
+    WB.reveal($('history'));
   }
 }
 init().catch(e=>notice(e.message));

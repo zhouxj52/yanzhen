@@ -11,6 +11,35 @@ from ..verifyagent.source_runner import docker
 from .native_activity import publish
 
 
+class TaskPressure(ValueError):
+    def __init__(self, count, events):
+        self.evidence = dict(source="cgroup-v2", completed=count, events=events)
+        super().__init__(
+            f"隔离环境无法再创建线程或进程，内核已拒绝 {events} 次。中断前收到 {count} 条完成事件，未计入项目缺陷"
+        )
+
+
+def task_pressure(container):
+    try:
+        sample = docker(
+            "exec",
+            container,
+            "head",
+            "-c",
+            "128",
+            "/sys/fs/cgroup/pids.events",
+            capture=True,
+            check=False,
+            timeout=6,
+        )
+        if sample.returncode:
+            return None
+        match = re.fullmatch(rb"max ([0-9]{1,19})\n?", sample.stdout)
+        return int(match[1]) if match else None
+    except (ValueError, OSError, subprocess.TimeoutExpired, AttributeError):
+        return None
+
+
 def completed(container):
     # Read a bounded ordinary file. A missing heartbeat is not evidence of success.
     try:
@@ -19,7 +48,7 @@ def completed(container):
             container,
             "sh",
             "-c",
-            "p=/tmp/yz-progress; test -f $p && test ! -L $p && head -c 32 $p",
+            "p=/tmp/yz-progress; test -f $p && test ! -L $p && exec head -c 32 $p",
             capture=True,
             check=False,
             timeout=6,
@@ -40,7 +69,7 @@ def milestone(container):
             container,
             "sh",
             "-c",
-            "p=/tmp/yz-milestones.json; test -f $p && test ! -L $p && head -c 1025 $p",
+            "p=/tmp/yz-milestones.json; test -f $p && test ! -L $p && exec head -c 1025 $p",
             capture=True,
             check=False,
             timeout=6,
@@ -78,6 +107,12 @@ def supervise(process, container, *, idle, interval=15, track=False):
         except subprocess.TimeoutExpired:
             observed = completed(container)
             signal = milestone(container) if track else None
+            if signal and (observed is None or observed < signal["completed"]):
+                observed = signal["completed"]
+            if track:
+                refused = task_pressure(container)
+                if refused:
+                    raise TaskPressure(max(count, observed or 0), refused)
             now = time.monotonic()
             if (
                 signal
@@ -105,6 +140,11 @@ def supervise(process, container, *, idle, interval=15, track=False):
             signal = milestone(container)
             if signal:
                 process.observations = signal
+            refused = task_pressure(container)
+            if refused:
+                raise TaskPressure(
+                    max(count, (signal or {}).get("completed", 0)), refused
+                )
         return process
 
 
@@ -128,7 +168,7 @@ def execute(container, *args, **kwargs):
                 proc.wait()
 
 
-def go_milestones(stream, seen):
+def go_milestones(stream, seen, lifetimes=None):
     """Read only complete Go events. Partial lines must be re-read on the next tick."""
     advanced = False
     while True:
@@ -141,11 +181,7 @@ def go_milestones(stream, seen):
             row = json.loads(line)
         except (ValueError, RecursionError):
             continue
-        if not isinstance(row, dict) or row.get("Action") not in (
-            "pass",
-            "skip",
-            "fail",
-        ):
+        if not isinstance(row, dict):
             continue
         pkg, name = row.get("Package"), row.get("Test")
         if (
@@ -154,8 +190,15 @@ def go_milestones(stream, seen):
             or (name is not None and (not isinstance(name, str) or not name))
         ):
             continue
-        if (pkg, name) not in seen:
-            seen.add((pkg, name))
+        key = (pkg, name)
+        if lifetimes is not None and name is not None:
+            count = lifetimes.get(key, 1)
+            identity = (pkg, (name, count))
+            if row.get("Action") == "run" and identity in seen:
+                lifetimes[key] = count + 1
+            key = identity
+        if row.get("Action") in ("pass", "skip", "fail") and key not in seen:
+            seen.add(key)
             advanced = True
 
 
@@ -189,22 +232,31 @@ def go_memory_sample(container):
     """
     try:
         result = docker(
-            "exec", container, "sh", "-ec",
+            "exec",
+            container,
+            "sh",
+            "-ec",
             "cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak; "
             "df -kP /tmp | awk 'NR==2 {print $3}'",
-            capture=True, check=False, timeout=8,
+            capture=True,
+            check=False,
+            timeout=8,
         )
         if result.returncode or not re.fullmatch(
             rb"[0-9]{1,19}\n[0-9]{1,19}\n[0-9]{1,16}\n?", result.stdout
         ):
             return None
         current, peak, used_kib = map(int, result.stdout.splitlines())
-        return dict(current_bytes=current, peak_bytes=peak, tmp_used_bytes=used_kib * 1024)
+        return dict(
+            current_bytes=current, peak_bytes=peak, tmp_used_bytes=used_kib * 1024
+        )
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
 
 
-def go_execute(container, common, command, image, *, budget=None, idle=600, interval=15):
+def go_execute(
+    container, common, command, image, *, budget=None, idle=600, interval=15
+):
     """Renew on a new compilation high-water mark or terminal records only. Preserve stdout, exit status and all skipped cases."""
     import hashlib
     import tempfile
@@ -266,10 +318,13 @@ def go_execute(container, common, command, image, *, budget=None, idle=600, inte
         ) as proc,
     ):
         if budget is not None:
-            reader = threading.Thread(target=drain_stderr, args=(proc.stderr,), daemon=True)
+            reader = threading.Thread(
+                target=drain_stderr, args=(proc.stderr,), daemon=True
+            )
             reader.start()
         previous = started = time.monotonic()
         seen = set()
+        lifetimes = {}
         compiled = 0
         try:
             while True:
@@ -277,7 +332,7 @@ def go_execute(container, common, command, image, *, budget=None, idle=600, inte
                     proc.wait(timeout=interval)
                 except subprocess.TimeoutExpired:
                     units = go_compile_units(container)
-                    advanced = go_milestones(stream, seen)
+                    advanced = go_milestones(stream, seen, lifetimes)
                     tests = sum(name is not None for _, name in seen)
                     publish(
                         "go_events",

@@ -410,7 +410,17 @@ def build_issue(raw, code, resources):
 
 def execute(project, runner, external=(), assets=None, wheel_material=None):
     args = project, runner, external, assets, wheel_material
-    report = _execute(*args)
+    from .native_progress import TaskPressure
+
+    try:
+        report = _execute(*args)
+    except TaskPressure as exc:
+        if runner != "pytest" or not exc.evidence.get("collection"):
+            raise
+        from .pytest_recovery import recover
+
+        # Each replay gets its own workspace after the previous one has closed.
+        return recover(exc, lambda interval: _execute(*args, pytest_interval=interval))
     if runner.startswith("phpunit-") and report.get("format") == "phpunit-partial":
         from .laravel_tests import supplement
 
@@ -420,7 +430,7 @@ def execute(project, runner, external=(), assets=None, wheel_material=None):
     return report
 
 
-def _execute(project, runner, external=(), assets=None, wheel_material=None, *, php_suite=None):
+def _execute(project, runner, external=(), assets=None, wheel_material=None, *, php_suite=None, pytest_interval=None):
     image = project["runners"][runner]
     task = runner
     nested = project.get("nested_tests", {}).get(task)
@@ -556,6 +566,7 @@ def _execute(project, runner, external=(), assets=None, wheel_material=None, *, 
         database = isolated_pytest(project, providers) if providers else isolated_database(
             project,source/subdir,bind_db, **({"php_profile":php_profile} if php_profile else {}))
         go_budget = {} if runner == "go-test" else None
+        pytest_budget = {} if runner == "pytest" else None
         with local_suites.start(source, project, task) as trial, build_cache.prepare(source / subdir, enabled=runner.startswith("npm-build")) as (mount, web_assets), database as db, workspace(
             source,
             image,
@@ -563,8 +574,10 @@ def _execute(project, runner, external=(), assets=None, wheel_material=None, *, 
             **({"loopback":trial["container"], "shared":trial["shared"]} if trial else {}),
             go_compile=runner == "go-test",
             **({"go_budget": go_budget} if go_budget is not None else {}),
+            **({"pytest_budget": pytest_budget} if pytest_budget is not None else {}),
             **({"php_events": True} if pest_events else {}),
-            long_tests=django or bool(providers) or bool(php_profile) or runner=="go-test"
+            **({"vitest_events": True} if runner=="vitest" else {}),
+            long_tests=runner in {"pytest", "vitest"} or django or bool(providers) or bool(php_profile) or runner=="go-test"
             or isinstance(node_suite, dict)
             or bool(nested and nested.get("workspace"))
             or runner.startswith("npm-build"),
@@ -574,7 +587,7 @@ def _execute(project, runner, external=(), assets=None, wheel_material=None, *, 
             node_compile=runner.startswith("npm-build")
             or nested is not None
             or node_suite is not None,
-            compile_tools=mixed or bool(providers) or node_suite is not None
+            compile_tools=runner in {"pytest","wheel"} or mixed or bool(providers) or node_suite is not None
             or runner.startswith("npm-build")
             or php
             or django
@@ -909,6 +922,13 @@ def _execute(project, runner, external=(), assets=None, wheel_material=None, *, 
                 )
             elif php:
                 binary = "phpunit"
+                if not (php_profile or db or trial) and cwd == ".":
+                    from .php_test_service import php_test_peer, launch
+
+                    peer = php_test_peer(source, project["php_suites"][runner])
+                    if peer:
+                        preparation.append(launch(docker, container, peer))
+                        extra_files["php_test_peer"] = "php-test-peer/v1"
                 if laravel:
                     common, receipt = laravel_tests.prepare(
                         common, php_profile, db, docker, image=image
@@ -991,6 +1011,7 @@ def _execute(project, runner, external=(), assets=None, wheel_material=None, *, 
                         "run",
                         "--maxWorkers=2",
                         "--reporter=junit",
+                        "--reporter=/runner/vitest-progress.mjs",
                         "--outputFile=/tmp/result.xml",
                     ]
             elif runner == "mocha":
@@ -1056,10 +1077,11 @@ def _execute(project, runner, external=(), assets=None, wheel_material=None, *, 
                     )
                 from .python_package import bound_plugins, pytest_options
 
+                from .harness_build import declared as generated_module
                 plugins = None if django else bound_plugins(project, source)
                 if (
                     not django
-                    and ((source / "src").is_dir() or (plugins and plugins["local"]))
+                    and ((source / "src").is_dir() or (plugins and plugins["local"]) or generated_module(source))
                     and "wheel" in project["runners"]
                 ):
                     # Several src-layout packages resolve their version via distribution metadata.
@@ -1084,6 +1106,18 @@ def _execute(project, runner, external=(), assets=None, wheel_material=None, *, 
                 if plugins:
                     options = pytest_options(docker, common, plugins, project.get("pytest_options", []), preparation)
                     project = {**project, "pytest_options": options}
+                    if plugins["local"]:
+                        # Only forward checked-in modules whose installed entry
+                        # points matched the frozen source. Never enable ambient autoload.
+                        child = ",".join(plugins["local"][k] for k in sorted(plugins["local"]))
+                        common = ("exec", "-e", "YZ_PYTEST_CHILD_MODULES=" + child, *common[1:])
+                        extra_files["child_pytest_modules"] = child.split(",")
+                # A dynamic version module is generated inside the wheel. A
+                # regular package in the source tree would hide this installed
+                # version. Prefer the complete wheel on its declared build path.
+                if not django and generated_module(source) and "wheel" in project["runners"]:
+                    require(ready.returncode == 0, "离线打包未生成声明的版本模块")
+                    paths.append("/tmp/installed")
                 paths.extend(("/tmp/project", "/tmp/project/src", "/tmp/installed"))
                 common = (
                     "exec",
@@ -1163,11 +1197,11 @@ def _execute(project, runner, external=(), assets=None, wheel_material=None, *, 
                         "--test-reporter-destination=/tmp/result.xml",
                         *(node_suite or ["./" + f for f in entries]),
                     )
-            from .runtime_observation import SuiteInterrupted, memory_events, compare
+            from .runtime_observation import SuiteInterrupted, memory_events, memory_usage, compare
 
             run_suite = docker
-            suite_before = memory_events(container) if django or php_profile or isinstance(node_suite, dict) else None
-            if django or pest_events or providers:
+            suite_before = memory_events(container) if direct or php_profile or isinstance(node_suite, dict) else None
+            if runner in {"pytest", "vitest"} or django or pest_events or providers:
                 from functools import partial
                 from .native_progress import execute as supervised
                 run_suite = partial(supervised, container)
@@ -1201,16 +1235,48 @@ def _execute(project, runner, external=(), assets=None, wheel_material=None, *, 
                 if providers:
                     from .native_services import pytest_environment, pytest_report_text
                     common = ("exec", *pytest_environment(db, container, image), *common[1:])
-                proc = run_suite(
-                    *common,
-                    "sh",
-                    "-c",
-                    '"$@" >/tmp/pytest.log 2>&1',
-                    "test",
-                    *command,
-                    timeout=720 if django or providers else 90,
-                    check=False,
-                )
+                suite_before = memory_events(container, runner=docker)
+                from . import pytest_recovery
+                from .native_progress import TaskPressure
+
+                if pytest_interval:
+                    bounds = ",".join(map(str, pytest_interval))
+                    common = ("exec", "-e", "YZ_PYTEST_INTERVAL=" + bounds, *common[1:])
+                try:
+                    proc = run_suite(
+                        *common,
+                        "sh",
+                        "-c",
+                        '"$@" >/tmp/pytest.log 2>&1',
+                        "test",
+                        *command,
+                        timeout=720 if django or providers else 180,
+                        check=False,
+                    )
+                except TaskPressure as exc:
+                    if not django and not providers:
+                        manifest = pytest_recovery.collection(container, docker)
+                        if manifest:
+                            exc.evidence.update(collection=manifest, source_sha256=project["source_sha256"])
+                    raise
+                # A killed worker may never write JUnit. Record the cgroup
+                # before touching any project artifacts or removing the worker.
+                resources = compare(suite_before, memory_events(container, runner=docker))
+                if pytest_budget:
+                    extra_files["pytest_execution"] = dict(
+                        protocol="pytest-resources/v1", budget=pytest_budget,
+                        usage=memory_usage(container, runner=docker), resources=resources,
+                    )
+                if proc.returncode in {137, -9} or resources.get("oom_kill_delta"):
+                    from .native_progress import completed
+                    interrupted = SuiteInterrupted(proc.returncode, resources, completed(container))
+                    if pytest_budget:
+                        interrupted.evidence["pytest_execution"] = extra_files["pytest_execution"]
+                    raise interrupted
+                if pytest_interval:
+                    extra_files["interval_ids"] = pytest_recovery.read_ids(
+                        container, docker, *pytest_interval[:2]
+                    )
                 events = docker(
                     "exec",
                     container,
@@ -1375,6 +1441,11 @@ def go_report(raw, code, command, image, *, resources=None, timeout=None):
     opened = set()
     started = {}
     active_parent = {}
+    # The same test may run sequentially in several configurations. Preserve
+    # every started lifetime. A duplicate terminal by itself remains invalid.
+    occurrences = {}
+    def current(pkg, name):
+        return (pkg, name, occurrences.get((pkg, name), 1))
     diagnostic = set()
     packages = {}
     package_failures = set()
@@ -1432,7 +1503,7 @@ def go_report(raw, code, command, image, *, resources=None, timeout=None):
                     display = display[:138] + "…" + hashlib.sha256(pkg.encode()).hexdigest()[:20]
                 public_names[pkg] = display
             observed.add(pkg)
-            key = (pkg, name)
+            key = current(pkg, name)
             if action in ("pause","cont") and key not in opened:
                 valid = False
             # Terminal-only importers can group package and test summaries in
@@ -1442,16 +1513,19 @@ def go_report(raw, code, command, image, *, resources=None, timeout=None):
             ):
                 valid = False
             if action == "run" and name:
-                if key in opened or key in closed:
+                if key in opened or (key in closed and key not in started):
                     valid = False
                     continue
+                if key in closed:
+                    occurrences[pkg, name] = key[2] + 1
+                    key = current(pkg, name)
                 # Slash-delimited inputs may themselves contain slashes. A
                 # completed sibling cannot be a parent of a subsequently run case.
                 parent = name
                 while "/" in parent:
                     parent = parent.rsplit("/", 1)[0]
-                    if (pkg, parent) in opened:
-                        active_parent[key] = (pkg, parent)
+                    if current(pkg, parent) in opened:
+                        active_parent[key] = current(pkg, parent)
                         break
                 opened.add(key)
                 started[key] = number
@@ -1459,7 +1533,7 @@ def go_report(raw, code, command, image, *, resources=None, timeout=None):
             valid = False
             continue
         if action == "output" and isinstance(row.get("Output"), str):
-            key = (pkg, name)
+            key = current(pkg, name)
             value = row["Output"]
             fingerprints.setdefault(key, hashlib.sha256()).update(value.encode())
             if match := re.fullmatch(
@@ -1506,7 +1580,7 @@ def go_report(raw, code, command, image, *, resources=None, timeout=None):
                 r"\bset ([A-Z][A-Z_0-9]{1,99})=1 to run\b", row.get("Output", ""), re.I
             )
         ):
-            opt_in[pkg, row.get("Test")] = "需显式启用 " + m[1]
+            opt_in[key] = "需显式启用 " + m[1]
         if action not in ("skip", "fail", "pass"):
             continue
         if not name:
@@ -1529,11 +1603,14 @@ def go_report(raw, code, command, image, *, resources=None, timeout=None):
                     status={"pass": "passed", "fail": "failed", "skip": "skipped"}[
                         action
                     ],
-                    detail=opt_in.get((pkg, row["Test"]), "")
+                    detail=opt_in.get(key, "")
                     if action == "skip"
                     else "",
                 )
             )
+            if key[2] > 1:
+                tests[-1]["occurrence"] = key[2]
+                tests[-1]["previous_terminal"] = closed[pkg, name, key[2] - 1]["id"]
             closed[key] = tests[-1]
             if action == "fail":
                 if key in fingerprints:
@@ -1548,8 +1625,8 @@ def go_report(raw, code, command, image, *, resources=None, timeout=None):
                         raw_status="failed", status="error", detail=causes[key]
                     )
     children = {}
-    for pkg, name in closed:
-        key = (pkg, name)
+    for key in closed:
+        pkg, name, _ = key
         if key in started:
             if key in active_parent:
                 children.setdefault(active_parent[key], []).append(closed[key])
@@ -1559,10 +1636,10 @@ def go_report(raw, code, command, image, *, resources=None, timeout=None):
         parent = name
         while "/" in parent:
             parent = parent.rsplit("/", 1)[0]
-            if (pkg, parent) in closed and int(closed[pkg, parent]["id"][3:]) > int(
+            if (pkg, parent, 1) in closed and int(closed[pkg, parent, 1]["id"][3:]) > int(
                 closed[key]["id"][3:]
             ):
-                children.setdefault((pkg, parent), []).append(closed[pkg, name])
+                children.setdefault((pkg, parent, 1), []).append(closed[key])
                 break
     parents = []
     index = {t["id"]: i for i, t in enumerate(tests)}
@@ -1590,7 +1667,7 @@ def go_report(raw, code, command, image, *, resources=None, timeout=None):
     # A passing/failed test in that package contradicts its terminal event.
     if not package_failures <= failed_packages or any(
         pkg in skipped_packages and entry["status"] != "skipped"
-        for (pkg, _), entry in closed.items()
+        for (pkg, _, _), entry in closed.items()
     ):
         valid = False
     stream_valid = valid
@@ -1600,9 +1677,9 @@ def go_report(raw, code, command, image, *, resources=None, timeout=None):
             suite=public_names[pkg],
             status="error",
             raw_status="failed",
-            detail=causes.get((pkg, None), "包级执行失败，缺少对应的失败用例"),
-            output_sha256=fingerprints[pkg, None].hexdigest()
-            if (pkg, None) in fingerprints
+            detail=causes.get((pkg, None, 1), "包级执行失败，缺少对应的失败用例"),
+            output_sha256=fingerprints[pkg, None, 1].hexdigest()
+            if (pkg, None, 1) in fingerprints
             else None,
         )
         for pkg, terminal in packages.items()
@@ -1640,7 +1717,7 @@ def go_report(raw, code, command, image, *, resources=None, timeout=None):
         if key in closed:
             starts.append([number, closed[key]["id"]])
         else:
-            pkg, name = key
+            pkg, name, _ = key
             starts.append([number, dict(
                 suite=public_names[pkg], name=redact(name)[:220],
                 identity_sha256=hashlib.sha256(json.dumps([pkg, name]).encode()).hexdigest(),
@@ -1782,26 +1859,31 @@ def checked_junit(raw, events, summary, exit_code):
     skipped = len(suite.findall("testcase/skipped"))
     passed = rows - failures - errors - skipped
     line = summary.decode(errors="replace").strip().splitlines()[-1:] or [""]
-    counters = {
-        k.rstrip("s"): int(n)
-        for n, k in re.findall(
-            r"\b(\d+) (failed|errors?|skipped|passed|subtests? passed)\b", line[0]
-        )
-    }
+    # pytest may omit successful subtests under -q. They must still be
+    # independently present in both the event stream and the XML total.
+    xfailed = len(suite.findall("testcase/skipped[@type='pytest.xfail']"))
+    pairs = re.findall(
+        r"\b(\d+) (failed|errors?|skipped|passed|xfailed|xpassed|subtests? passed)\b", line[0]
+    )
+    counters = {k.replace("subtests ", "subtest ").rstrip("s"): int(n) for n,k in pairs}
+    quiet_subtests = "subtest passed" not in counters
+    require(len(counters)==len(pairs) and counters, "pytest 汇总为空或存在重复计数")
     require(
         int(suite.attrib["tests"]) == expected
         and exit_code == int(bool(failures or errors))
         and counters.get("failed", 0) == failures
         and counters.get("error", 0) == errors
-        and counters.get("skipped", 0) == skipped
-        and counters.get("passed", 0) == passed
-        and counters.get("subtests passed", counters.get("subtest passed"))
-        == counts["passed"],
+        and counters.get("skipped", 0) + xfailed == skipped
+        and counters.get("xfailed", 0) == xfailed
+        and counters.get("passed", 0) + counters.get("xpassed",0) == passed
+        and (not quiet_subtests or re.search(r"\bin [0-9.]+s\b",line[0]))
+        and counters.get("subtest passed", counts["passed"]) == counts["passed"],
         "pytest 主测试、子测试事件与汇总不一致",
     )
     out = junit(raw, passed_subtests=counts["passed"])
     out.update(
         subtests=counts,
+        pytest_counters=counters,
         subtest_events_sha256=hashlib.sha256(events).hexdigest(),
         junit_total=expected,
     )

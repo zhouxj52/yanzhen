@@ -1253,3 +1253,36 @@ def test_rest_hyperlink_index_does_not_replace_browser_workflows():
     ]
     assert separate_links(index + forms, base) == (forms, ["/api/orders/"])
     assert separate_links(index + forms, base + "orders/") == (index + forms, [])
+
+
+def test_authored_multiline_operation_notes_bind_whole_method(tmp_path):
+    from copy import deepcopy
+    import yaml
+
+    spec = api_doc()
+    route = spec["paths"]["/api/entries"]
+    route["get"]["description"] = "LIST_TEXT"
+    route["post"]["description"] = "CREATE_TEXT"
+    file = tmp_path / "openapi.yaml"
+    text = yaml.safe_dump(json.loads(json.dumps(spec)),sort_keys=False).replace(
+        "LIST_TEXT","|-\n        List entries.\n        Only the caller's entries are visible."
+    ).replace("CREATE_TEXT",">-\n        Create an entry.\n        The caller must sign in.")
+    file.write_text(text)
+    option, = api.declarations(Scope(tmp_path))
+    notes = option["operation_notes"]
+    assert set(notes) == {"get","post"}
+    assert "Only the caller" in notes["get"]["quote"]
+    assert "sign in" in notes["post"]["quote"]
+    REVIEW["verify_creation_option"](option,tmp_path)
+    for key in ("end","method_line","quote"):
+        changed = deepcopy(option)
+        candidate = changed["operation_notes"]["post"]
+        if key == "end":
+            candidate["end"] -= 1
+            candidate["quote"] = candidate["quote"].splitlines()[0]
+        elif key=="method_line":
+            candidate[key]=notes["get"][key]
+        else:
+            candidate[key]=candidate[key].replace("must","need not")
+        with pytest.raises(ValueError):
+            REVIEW["verify_creation_option"](changed,tmp_path)

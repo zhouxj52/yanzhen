@@ -371,7 +371,7 @@ async def run(job, save):
         "receipts": [],
         "basis": "observation",
     }
-    model = ModelClient("openjiuwen", max_calls=0)
+    model = getattr(job, "native_actions", None) or ModelClient("openjiuwen", max_calls=0)
     save()
     try:
         await navigate(job, ledger, model, save)

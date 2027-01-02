@@ -26,6 +26,9 @@ TEST_GROUPS = {"test", "tests", "testing", "ci", "dev", "development"}
 # Only fixture providers are eligible. The installed distribution must also
 # advertise a pytest11 entry point. No autoload, retry or result plugins.
 PROVIDERS = set(FIXTURE_PROVIDERS) | {
+    "pytest-codspeed",
+    "pytest-html",
+    "pytest-metadata",
     "pytest-localserver",
     "pytest-redis",
     "pytest-snapshot",
@@ -309,7 +312,7 @@ class Package:
         }
 
 
-def resolve(root, *, runtime=False, build=False):
+def resolve(root, *, runtime=False, build=False, pins=None):
     """Keep runtime and testing independent; never discard a required runtime pin."""
     from .restoration import poetry
 
@@ -375,14 +378,31 @@ def resolve(root, *, runtime=False, build=False):
                 ["requirements.txt"] if (root / "requirements.txt").is_file() else []
             )
         _include(root, lock, files)
-        lines = list(_declared(project.get("dependencies", []))) + lock.lines
+        requirements = project.get("dependencies", [])
+        if pins is not None:
+            from .harness_env import pinned
+            require(isinstance(requirements, list), "项目依赖声明无效")
+            index = []
+            for item in requirements:
+                if Requirement(item).url:
+                    pins.append(pinned(item))
+                else:
+                    index.append(item)
+            requirements = index
+        lines = list(_declared(requirements)) + lock.lines
         if not runtime:
             lines += list(
                 _declared(list(_groups(project.get("optional-dependencies", {}))))
             )
             lines += list(_declared(list(_groups(spec.get("dependency-groups", {})))))
         lines += list(_declared(spec.get("build-system", {}).get("requires", [])))
-    require(lines, "没有静态 Python 依赖声明")
+    # A declared empty PEP 621 list is different from missing metadata.
+    empty_runtime = (
+        project.get("dependencies") == []
+        and "dependencies" not in project.get("dynamic", [])
+        and not spec.get("tool", {}).get("poetry")
+    )
+    require(lines or pins or empty_runtime, "没有静态 Python 依赖声明")
     if not runtime:
         names = {canonicalize_name(Requirement(v).name) for v in lines}
         if "pytest" not in names:
@@ -390,7 +410,7 @@ def resolve(root, *, runtime=False, build=False):
         if "pytest-asyncio" not in names and async_tests(root):
             lines.append("pytest-asyncio")
     return Package(
-        ("\n".join(dict.fromkeys(lines)) + "\n").encode(),
+        ("\n".join(dict.fromkeys(lines)) + ("\n" if lines else "")).encode(),
         lock.sources,
         requires,
         version,
@@ -517,7 +537,16 @@ def requested_plugins(root, manifest):
     """Allow only explicit local aliases bound to checked-in modules and fixture providers."""
     spec = metadata(root)
     mapping = spec.get("project", {}).get("entry-points", {}).get("pytest11", {})
+    # Autoload is disabled in the isolated worker. Normal pytest installs
+    # still activate the project's own entry points without a conftest.
+    require(isinstance(mapping, dict), "pytest11 声明格式不正确")
     aliases = {}
+    for name, module in mapping.items():
+        require(isinstance(name, str) and re.fullmatch(r"[A-Za-z_]\w*(?:[.-]\w+)*", name, re.ASCII)
+                and name != "yz_subtests" and isinstance(module, str)
+                and module != "yz_subtests" and local_module(root, module),
+                "pytest11 插件入口缺少可核对的项目内模块")
+        aliases[name] = module
     conf = root / "conftest.py"
     if mapping and local_file(root, Path("conftest.py")):
         try:
@@ -544,25 +573,23 @@ def requested_plugins(root, manifest):
                     and all(isinstance(alias, str) for alias in items),
                     "pytest_plugins 必须是模块名或模块名列表",
                 )
-                for alias in items:
-                    if alias in mapping:
-                        target = mapping[alias]
-                        require(
-                            re.fullmatch(r"[A-Za-z_]\w*(?:[.-]\w+)*", alias, re.ASCII)
-                            and isinstance(target, str)
-                            and local_module(root, target)
-                            and alias != "yz_subtests",
-                            "pytest11 插件入口缺少可核对的项目内模块",
-                        )
-                        aliases[alias] = target
         except (SyntaxError, RecursionError, ValueError):
             raise ValueError("无法核对 pytest 插件声明或本地 pytest11 入口") from None
+    permitted = PROVIDERS
+    # Runtime frameworks also depend on AnyIO. Its pytest entry point
+    # should be loaded only for suites actually declaring its configuration.
+    pytest_config = spec.get("tool", {}).get("pytest", {})
+    if isinstance(pytest_config,dict) and any(
+        isinstance(table,dict) and "anyio_mode" in table
+        for table in (pytest_config,pytest_config.get("ini_options"))
+    ):
+        permitted = PROVIDERS | {"anyio"}
     providers = sorted(
         {
             canonicalize_name(Requirement(line).name)
             for line in manifest.decode().splitlines()
         }
-        & PROVIDERS
+        & permitted
     )
     required = sorted(
         {
@@ -570,8 +597,13 @@ def requested_plugins(root, manifest):
             for line in manifest.decode().splitlines()
             if not (req := Requirement(line)).marker
         }
-        & PROVIDERS
+        & permitted
     )
+    # pytest-html calls the hooks supplied by the metadata plugin. Autoload stays off.
+    if "pytest-html" in providers and "pytest-metadata" not in providers:
+        providers=sorted([*providers,"pytest-metadata"])
+    if "pytest-html" in required and "pytest-metadata" not in required:
+        required=sorted([*required,"pytest-metadata"])
     return {"local": aliases, "providers": providers, "required": required}
 
 
@@ -746,7 +778,7 @@ def detect_plugins(source):
     ):
         return None
     try:
-        package = resolve(source)
+        package = resolve(source, pins=[])
     except ValueError:
         # Custom images can support projects with no static dependency list.
         # Never let unknown dependencies suppress a declared local entry point.

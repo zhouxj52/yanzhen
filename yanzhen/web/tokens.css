@@ -1,0 +1,34 @@
+:root {
+  --bg-canvas: #fff;
+  --bg-subtle: #f6f7f9;
+  --bg-active: #eceff4;
+  --border-subtle: #e3e6ec;
+  --border-strong: #c8cfd9;
+  --text-primary: #161a22;
+  --text-secondary: #555e6d;
+  --text-muted: #7a8394;
+  --action-primary: #181d27;
+  --accent-ink: #2b4499;
+  --status-pass: #166534;
+  --status-fail: #b42318;
+  --status-warn: #935610;
+  --status-neutral: #475467;
+  --pass-bg: #ecfdf3;
+  --fail-bg: #fef3f2;
+  --warn-bg: #fffaeb;
+  --neutral-bg: #f2f4f7;
+  --sans: -apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei UI",sans-serif;
+  --mono: ui-monospace,"SFMono-Regular",Menlo,Monaco,Consolas,monospace;
+  --small: 12.5px;
+  --ease-out: cubic-bezier(.2,.8,.2,1);
+  --snap: 130ms;
+  --enter: 205ms;
+  --radius: 6px;
+  --panel-radius: 8px;
+  --rule: 1px solid var(--border-subtle);
+  --shadow: 0 12px 32px rgba(16,24,40,.10);
+  --gutter: clamp(16px,3vw,44px);
+}
+@media(prefers-reduced-motion:reduce) {
+  *,*::before,*::after {transition:none!important; animation:none!important; scroll-behavior:auto!important}
+}

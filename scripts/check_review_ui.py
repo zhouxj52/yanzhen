@@ -100,7 +100,7 @@ async def check(base):
         try:
             # Real manual persistence example, edited and frozen without JSON.
             await page.goto(base+'/static/verifyagent.html?ui=review-13');await ready()
-            await page.locator('#va-try-demo').click();await page.locator('[data-example=persistence]').click()
+            await page.locator('#va-demo-picker').wait_for(state='visible');await page.locator('[data-example=persistence]').click()
             await page.locator('#va-url').fill(os.environ['YZ_VERIFY_ALLOWED_ORIGINS']+'/app/persistence_bug/')
             await page.locator('#va-authorized').check();await page.locator('#va-draft').click();await state(1)
             await page.locator('#va-confirm').check();await page.locator('#va-freeze').click()
@@ -184,7 +184,7 @@ async def check(base):
             else:raise AssertionError('Real edited fixture did not complete')
             assert await page.locator('.va-verdict.fail').count()>0
             # Two real HTTP clarification rounds, official SDK, explicit mock model.
-            await page.locator('#va-new').click();await page.locator('#va-own-project').click()
+            await page.locator('#va-new').click();await page.locator('#va-url').wait_for(state='visible')
             origin=os.environ['YZ_VERIFY_ALLOWED_ORIGINS']
             await page.locator('#va-url').fill(origin+'/app/healthy/')
             await page.locator('#va-requirements').fill(SAVE_REQUIREMENT)

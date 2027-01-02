@@ -49,9 +49,15 @@ def build(output: Path):
         "server.py": ROOT / mcp / "server.py",
         "README.md": ROOT / mcp / "README.md",
     }
-    for name, keys in FILES.items():
+    # Freeze the offline review modules with both clients. Never load Python
+    # dependencies from the supplied proof ZIP or a target repository.
+    for module in ("native_trace.py","native_proof.py", "followup_proof.py", "harness_fixtures.py", "harness_inputs.py", "harness_scope.py", "harness_goals.py", "harness_proof.py", "harness_predicates.py", "harness_witness.py", "harness_setup.py", "harness_normalize.py", "harness_support.py", "harness_rejection.py"):
+        sources["skills/yanzhen-acceptance-review"]["scripts/_journey_review/" + module] = (
+            ROOT / "yanzhen" / "acceptanything" / module
+        )
+    for name, entries in sources.items():
         if name.startswith("skills/"):
-            sources[mcp].update({name + "/" + k: ROOT / name / k for k in keys})
+            sources[mcp].update({name + "/" + k: path for k, path in entries.items()})
     for name, entries in sources.items():
         base = ROOT / name
         package = output / (base.name + ".zip")

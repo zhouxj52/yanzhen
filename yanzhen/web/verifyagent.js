@@ -117,9 +117,7 @@ async function api(path, body) {
 function error(err) {
   $("#va-error").hidden = false;
   $("#va-error").textContent = err.message;
-  if (!$("#va-workspace").hidden)
-    $("#va-error").scrollIntoView({ block: "center", behavior: "smooth" });
-  else $("#va-welcome-status").textContent = err.message;
+  $("#va-error").scrollIntoView({ block: "center", behavior: "smooth" });
 }
 
 function bind(selector, fn) {
@@ -143,12 +141,14 @@ function bind(selector, fn) {
 }
 
 function stages(index) {
+  const old=$(".va-stages .current");
   document.querySelectorAll(".va-stages li").forEach((element, n) => {
     element.classList.toggle("current", n === index);
     element.classList.toggle("done", n < index);
     if (n === index) element.setAttribute("aria-current", "step");
     else element.removeAttribute("aria-current");
   });
+  WB.followStep(old,$(".va-stages .current"));
 }
 
 function selectNavigation(view) {
@@ -162,19 +162,20 @@ function selectNavigation(view) {
 
 function showHistory() {
   requireSavedReview();
-  $("#va-welcome").hidden = true;
   $("#va-demo-picker").hidden = true;
   $("#va-workspace").hidden = true;
   $("#va-history-panel").hidden = false;
   $("#va-history-panel").open = true;
   selectNavigation("history");
+  WB.select("records","网站与接口记录");
   history.replaceState(null, "", location.pathname + "?view=history");
-  window.scrollTo({ top: 0, behavior: "smooth" });
+  window.scrollTo({ top: 0, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches?"instant":"smooth" });
+  WB.reveal($("#va-history-panel"));
 }
 
 function showStage(index, { scroll = true } = {}) {
-  $("#va-welcome").hidden = true;
-  $("#va-demo-picker").hidden = true;
+  $("#va-demo-picker").hidden = index !== 0;
+  $("#va-try-demo").hidden = true;
   $("#va-workspace").hidden = false;
   $("#va-history-panel").hidden = true;
   selectNavigation(state.mode === "history" ? "history" : "start");
@@ -182,10 +183,16 @@ function showStage(index, { scroll = true } = {}) {
   $("#va-review-panel").hidden = index !== 1;
   $("#va-execution-panel").hidden = index < 2;
   $("#va-result-panel").hidden = index !== 3;
-  $("#va-flow-title").textContent = ["接入项目", "确认标准", "开始验收", "查看结果"][index];
+  $("#va-flow-title").textContent = ["网站与接口验收", "确认检查清单", "执行与审批", "验收结果"][index];
+  $("#va-purpose").hidden = index !== 0;
+  if(index===0) updateSourceFields();
+  WB.select(index===0 ? "overview":"records", $("#va-flow-title").textContent);
+  if(index>0) $(".va-stages").hidden=false;
   stages(index);
-  if (scroll)
-    $("#va-workspace").scrollIntoView({ block: "start", behavior: "smooth" });
+  if (scroll) {
+    WB.reveal($(["#va-setup-panel","#va-review-panel","#va-execution-panel","#va-result-panel"][index]));
+    $("#va-workspace").scrollIntoView({ block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches?"instant":"smooth" });
+  }
 }
 
 function defaultProvider() {
@@ -229,6 +236,7 @@ function prepareNew(mode = "own") {
     preview: null,
   });
   $("#va-intake-form").reset();
+  updateZip();
   updateSourceFields();
   $("#va-source-report").hidden = true;
   $("#va-identities").value = "{}";
@@ -262,13 +270,58 @@ function prepareNew(mode = "own") {
   controls();
 }
 
+const zipInput = $("#va-zip");
+const zipTarget = $(".zip-target");
+const fileLabel=$("#file-name"),fileInfo=$("#file-info");
+const zipInstructions=[fileLabel.textContent,fileInfo.textContent];
+function updateZip(problem=""){
+  const file=zipInput.files[0];
+  if(file && !file.name.toLowerCase().endsWith(".zip"))problem="请选择 ZIP 格式的源码包。";
+  if(file && file.size>20*1024*1024)problem="文件超过 20 MB，请重新选择。";
+  zipInput.setCustomValidity(problem);
+  fileLabel.textContent=file?.name || zipInstructions[0];
+  const size=file && (file.size<1024*1024 ? Math.ceil(file.size/1024)+" KB" : (file.size/1024/1024).toFixed(2)+" MB");
+  fileInfo.textContent=problem || (file ? size+" · 尚未上传，点击可重新选择" : zipInstructions[1]);
+  fileInfo.classList.toggle("bad",!!problem);
+}
+zipInput.onchange=()=>{updateZip();controls()};
+zipTarget.addEventListener("dragover",e=>{
+  e.preventDefault();
+  if(!state.importing)zipTarget.classList.add("dragging");
+});
+zipTarget.addEventListener("dragleave",()=>zipTarget.classList.remove("dragging"));
+zipTarget.addEventListener("drop",e=>{
+  e.preventDefault();
+  zipTarget.classList.remove("dragging");
+  if(zipInput.disabled)return;
+  if(e.dataTransfer.files.length!==1){
+    zipInput.value="";
+    updateZip("请一次选择一个 ZIP 文件。");
+  }else{
+    zipInput.files=e.dataTransfer.files;
+    updateZip();
+  }
+  controls();
+});
 function sourceKind() {
   return document.querySelector('[name="project-source"]:checked')?.value || "url";
 }
 
 function updateSourceFields() {
   const kind = sourceKind();
-  $("#va-source-fields").hidden = kind === "url";
+  const importing = kind !== "url";
+  $("#va-source-fields").hidden = !importing;
+  $("#va-source-tip").hidden = !importing;
+  $("#va-connected-title").hidden = !importing;
+  $("#va-runtime").hidden = importing && !state.project;
+  $(".va-stages").hidden = importing && !state.project;
+  $("#va-import-project").classList.toggle("primary",importing);
+  $("#va-repo-link").hidden = kind !== "github";
+  if(!$("#va-setup-panel").hidden){
+    $("#va-flow-title").textContent=importing ? "导入并预检源码" : "网站与接口验收";
+    $("#va-purpose").textContent=importing ? "预检会分析文件和启动入口，业务验收需要另行执行。" : "填写测试环境和需求，确认检查清单后执行。";
+    WB.select("overview", $("#va-flow-title").textContent);
+  }
   for (const name of ["github", "zip", "directory"])
     $(`#va-${name}-fields`).hidden = kind !== name;
 }
@@ -277,6 +330,7 @@ function renderProject() {
   const p = state.project;
   const box = $("#va-source-report");
   box.hidden = !p;
+  updateSourceFields();
   if (!p) return;
   box.innerHTML = `<div class="va-source-report-heading"><strong>源码已接入 · ${esc(p.stacks.join(" / "))}</strong><a href="/api/verify/projects/${p.id}/report" download>下载预检报告</a></div>
     <p>${p.files} 个文件 · ${(p.bytes / 1024).toFixed(0)} KB · ${esc(p.provenance.commit ? "提交 " + p.provenance.commit.slice(0, 12) : "已锁定源码快照")}</p>
@@ -309,6 +363,7 @@ bind("#va-import-project", async () => {
   state.importing = true;
   state.project = null;
   $("#va-source-report").hidden = true;
+  updateSourceFields();
   controls();
   try {
     if (state.preview) {
@@ -325,6 +380,7 @@ bind("#va-import-project", async () => {
       const result = await response.json();
       if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "ZIP 导入失败，请核对文件。");
       state.project = result;
+      fileInfo.textContent="已导入，预检报告见下方。";
     } else {
       state.project = await api("/projects", {kind, location: $(`#va-${kind}`).value.trim(), ref: kind === "github" ? $("#va-github-ref").value.trim() : "", authorized: true});
     }
@@ -335,6 +391,8 @@ bind("#va-import-project", async () => {
 document.querySelectorAll('[name="project-source"]').forEach(input => input.addEventListener("change", () => {
   updateSourceFields();
   controls();
+  WB.reveal(sourceKind()==="url"?$("#va-runtime"):$("#va-"+sourceKind()+"-fields"));
+
 }));
 $("#va-source-authorized").addEventListener("change", controls);
 
@@ -409,7 +467,9 @@ async function checkConnection(payload = targetInput()) {
 function controls() {
   const busy = active() || state.drafting || state.checking || state.importing || challenges.busy || review.busy;
   challenges.syncControls();
-  $("#va-import-project").disabled = busy || !$("#va-source-authorized").checked;
+  zipInput.disabled=busy;
+  $("#va-import-project").disabled = busy || !$("#va-source-authorized").checked ||
+    (sourceKind()==="zip" && (!zipInput.files.length || !zipInput.validity.valid));
   $("#va-import-project").textContent = state.importing ? "正在建立源码快照…" : "导入并预检源码";
   const address = $("#va-url").value.trim(),
     requirements = $("#va-requirements").value.trim();
@@ -418,6 +478,7 @@ function controls() {
   $("#va-draft").disabled =
     busy ||
     !state.config ||
+    $("#va-runtime").hidden ||
     !address ||
     requirements.length < 5 ||
     !$("#va-authorized").checked ||
@@ -498,7 +559,7 @@ function bundleView(keepAnswers = []) {
   $("#va-review-requirements").textContent = b.original_requirements || b.requirements;
   $("#va-contract-state").textContent =
     `版本 ${b.version} · ${b.frozen ? "已确认并锁定标准" : "等待你审阅"} · ${b.provider === "manual" ? "人工提供或编辑的检查清单" : "AI 生成的候选清单"}`;
-  $("#va-digest").textContent = "内容校验 SHA-256 " + b.digest;
+  $("#va-digest").innerHTML = "内容校验 SHA-256 " + WB.copy(b.digest);
   $("#va-run-state").textContent = "清单已确认，点击开始执行。";
   $("#va-run-state").dataset.status = "ready";
   $("#va-ready-summary").textContent =
@@ -508,7 +569,7 @@ function bundleView(keepAnswers = []) {
 
 async function createDraft(event) {
   event?.preventDefault();
-  if (state.drafting || active()) return;
+  if (state.drafting || active() || $("#va-runtime").hidden) return;
   $("#va-error").hidden = true;
   try {
     requireSavedReview();
@@ -732,15 +793,6 @@ function filterHistory() {
   $('#va-history-count').textContent = query ? `找到 ${count} 条记录` : `最近 ${rows.length} 条记录`;
 }
 $('#va-history-search').addEventListener('input', filterHistory);
-document.querySelectorAll('[data-intake]').forEach(button => button.addEventListener('click', () => {
-  try {
-    prepareNew();
-    const radio = document.querySelector(`input[name="project-source"][value="${button.dataset.intake}"]`);
-    radio.checked = true; radio.dispatchEvent(new Event('change', {bubbles:true}));
-    showStage(0);
-  } catch (err) { error(err); }
-}));
-
 async function loadHistoryRun(id) {
   requireSavedReview();
   if (challenges.running) throw new Error('请先等待或取消当前反例挑战，再切换验收记录。');
@@ -771,12 +823,8 @@ async function loadHistoryRun(id) {
   $("#va-workspace").scrollIntoView({ block: "start", behavior: "smooth" });
 }
 
-bind("#va-own-project", () => {
-  prepareNew();
-  showStage(0);
-  $("#va-url").focus({ preventScroll: true });
-});
 bind("#va-try-demo", () => {
+  $("#va-try-demo").hidden = true;
   $("#va-demo-picker").hidden = false;
   $("#va-demo-picker").scrollIntoView({ block: "center", behavior: "smooth" });
 });
@@ -784,12 +832,12 @@ bind("#va-source-example", () => {
   location.assign("/static/source-flow.html?demo=1");
 });
 bind("#va-demo-close", () => {
+  $("#va-try-demo").hidden = false;
   $("#va-demo-picker").hidden = true;
 });
 bind("#va-new", () => {
   prepareNew();
-  $("#va-workspace").hidden = true;
-  $("#va-welcome").hidden = false;
+  showStage(0,{scroll:false});
   window.scrollTo({ top: 0, behavior: "smooth" });
 });
 bind("#va-show-history", showHistory);
@@ -1022,6 +1070,7 @@ document.querySelectorAll("[data-example]").forEach((button) =>
 
 try {
   state.config = await api("/capabilities");
+  showStage(0, {scroll:false});
   $("#va-service").textContent = "服务连接正常";
   $('#va-service').parentElement.dataset.connection = 'online';
   for (const name of ["deepseek", "qwen"])
@@ -1041,9 +1090,22 @@ try {
   await refreshHistory();
   const parameters = new URLSearchParams(location.search);
   const requestedRun = parameters.get("run");
+  const supplied=WB.handoff("site");
+  if(supplied && !requestedRun){
+    $("#va-url").value=supplied;
+    clearConnection();
+    if(matchMedia("(pointer:fine)").matches)$("#va-requirements").focus({preventScroll:true});
+  }
+  const source = parameters.get("source");
+  if (!requestedRun && ["zip","directory","github"].includes(source)) {
+    document.querySelector(`[name="project-source"][value="${source}"]`).checked=true;
+    updateSourceFields();
+    controls();
+  }
   if (/^[a-f0-9]{32}$/.test(requestedRun || ""))
     await loadHistoryRun(requestedRun);
   else if (parameters.get("view") === "history") showHistory();
+
   const challengeId=parameters.get('challenge');
   if (/^[a-f0-9]{32}$/.test(challengeId || '')) {
     const report=await api('/challenges/'+challengeId);

@@ -329,3 +329,32 @@ async def identity():
 
 def test_real_browser_temporary_identity_survives_fresh_context_but_not_another_actor():
     asyncio.run(identity())
+
+
+def test_unavailable_identity_keeps_only_entry_shape():
+    async def run():
+        from playwright.async_api import async_playwright
+        from pathlib import Path
+        review = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                    "skills/yanzhen-acceptance-review/scripts/review_fusion.py"))
+        async with async_playwright() as driver:
+            browser = await driver.chromium.launch(args=["--no-proxy-server"])
+            page = await browser.new_page()
+            async def serve(route):
+                await route.fulfill(content_type="text/html",body=(
+                    '<form><input type=password value="private"><button>Continue</button></form>'
+                    '<a href="/private">Policy</a>'))
+            await page.route("**/*", serve)
+            await page.goto(ORIGIN + "/?action=private")
+            view = await bootstrap.entry_observation(page, ORIGIN, await bootstrap.read_page(page))
+            assert "private" not in json.dumps(view)
+            assert view["kind"] == "password_form"
+            assert view["counts"] == dict(forms=1,passwords=1,actions=1,links=1)
+            plan = dict(automation=dict(environment=dict(onboarding=dict(
+                state="unavailable",entry_observation=view))))
+            review["verify_onboarding"](plan)
+            view["counts"]["passwords"]=0
+            with pytest.raises(ValueError):
+                review["verify_onboarding"](plan)
+            await browser.close()
+    asyncio.run(run())

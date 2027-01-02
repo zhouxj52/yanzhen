@@ -48,3 +48,6 @@ typing-inspection==0.4.4
 uvicorn==0.54.0
 filelock==3.32.7
 pyyaml==6.0.5
+
+markdown-it-py==4.4.0
+mdurl==0.1.2

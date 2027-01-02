@@ -1,10 +1,13 @@
 """Count subtest events and activity without exporting inputs or captured output."""
 
+import json
+import sys
 from collections import Counter
 from hashlib import sha256
-import json
 from pathlib import Path
-import sys
+
+# Fix the concrete guest platform before tests emulate another OS.
+GuestPath = type(Path("/tmp"))
 
 counts = Counter()
 outcomes = Counter()
@@ -21,10 +24,10 @@ PRIORITY = {None: 0, "passed": 1, "skipped": 2, "failed": 3, "error": 4}
 def publish(name, value):
     """A lost progress signal can cost a lease. It must not alter the tests."""
     try:
-        temp = Path("/tmp/" + name + ".next")
+        temp = GuestPath("/tmp/" + name + ".next")
         temp.write_text(value)
         temp.replace("/tmp/" + name)
-    except OSError:
+    except Exception:
         pass
 
 
@@ -149,13 +152,51 @@ def pytest_runtest_logreport(report):
 
 def pytest_sessionfinish(session, exitstatus):
     detach_monitor()
-    Path("/tmp/subtest-events.json").write_text(json.dumps(counts))
+    if expected_ids is not None and expected_ids == finished_ids:
+        publish("yz-interval.json",json.dumps(expected_ids))
+    GuestPath("/tmp/subtest-events.json").write_text(json.dumps(counts))
 
 
 def pytest_runtest_logfinish(nodeid, location):
     global finished, current, stage
+    if expected_ids is not None:
+        finished_ids.append(sha256(nodeid.encode("utf-8",errors="replace")).hexdigest())
     finished += 1
     outcomes[worst or "unknown"] += 1
     current = stage = None
     checkpoint()
     publish("yz-progress", str(finished))
+
+
+# Only a digest of each collected id crosses the isolation boundary.
+# A shard is enabled solely by the platform after a resource interruption.
+expected_ids = None
+finished_ids = []
+
+
+def pytest_configure(config):
+    # Nested test runners do not receive their parent's -p arguments.
+    # Pytest has already read its own environment at this point.
+    import os
+
+    modules = os.environ.pop("YZ_PYTEST_CHILD_MODULES", "")
+    if modules:
+        os.environ["PYTEST_PLUGINS"] = modules
+
+
+def pytest_collection_finish(session):
+    import os
+    global expected_ids
+    collected = [sha256(item.nodeid.encode("utf-8", errors="replace")).hexdigest()
+                 for item in session.items]
+    fingerprint = sha256("".join(collected).encode()).hexdigest()
+    publish("yz-collection.json", json.dumps({"total":len(collected),"digest":fingerprint}))
+    bounds = os.environ.pop("YZ_PYTEST_INTERVAL", None)
+    if bounds:
+        start, stop, source = bounds.split(",")
+        start, stop = int(start),int(stop)
+        if source != fingerprint or not 0 <= start < stop <= len(collected):
+            raise RuntimeError("Collected suite differs from original")
+        expected_ids = collected[start:stop]
+        session.items[:] = session.items[start:stop]
+        session.testscollected = len(session.items)
