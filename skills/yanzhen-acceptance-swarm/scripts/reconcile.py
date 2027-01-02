@@ -77,6 +77,7 @@ def observations(initial):
             "blocked",
             "executions",
             "requests",
+            "repairs",
         },
     }
     # 'pairs' summarizes the whole group; counting it again would double-count trials.

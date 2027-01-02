@@ -24628,6 +24628,16 @@ def review(path, source=None):
         and s["approval"]["approved"],
         "审批摘要不符",
     )
+    required = {
+        "policy.rego", "record.json", "gate-input.json", "gate-result.json",
+        "acceptance-result.json", "native.json",
+    }
+    if "web.zip" in f:
+        required.add("coverage.json")
+    missing = sorted(required.difference(f))
+    if missing:
+        names = "、".join(missing)
+        raise ValueError(f"冻结方案的归档缺少必要文件 {names}。请重新导出完整证据，无法复算业务结论")
     check(sha(f["policy.rego"]) == p["policy"] == POLICY, "策略已改变")
     order = (["intake", "design", "confirm", "business", "native", "verify", "gate"]
              if "execution_order" in p else

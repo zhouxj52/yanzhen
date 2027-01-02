@@ -203,6 +203,9 @@ def test_scoped_observations_keep_each_fact_separate_and_no_hidden_text(monkeypa
     result = project(
         {
             "scoped_observations": {
+                "journey_repairs": 13,
+                "journey_executions": 19,
+                "sdk_observed": 2,
                 "detail_pair_1": "consistent",
                 "detail_pair_2": "insufficient",
                 "detail_pair_3": "consistent",
@@ -222,6 +225,8 @@ def test_scoped_observations_keep_each_fact_separate_and_no_hidden_text(monkeypa
         }
     )
     assert result == {
+        "journey": {"repairs": 13, "executions": 19},
+        "sdk": {"observed": 2},
         "detail_pair": {"consistent": 2, "insufficient": 1},
         "server_table": {"returned": 1},
         "record_fields": {"matched": 1},
@@ -242,6 +247,9 @@ def test_scoped_observations_keep_each_fact_separate_and_no_hidden_text(monkeypa
     validate = runpy.run_path(str(SWARM / "workflow.py"))["valid_receipt"]
     verdict = validate(dict(checked_receipt(), scoped_observations=result))
     assert verdict["scoped_observations"] == result
+    for counters in ({"repairs": -1}, {"unknown": 1}, {"requests": True}):
+        receipt = dict(checked_receipt(), scoped_observations={"journey": counters})
+        assert validate(receipt) == {}
 
 
 def checked_receipt():

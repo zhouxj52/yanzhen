@@ -245,3 +245,31 @@ def test_unplanned_job_redacts_raw_gaps(installed, tmp_path):
     assert "context-not-for-export" not in str(result) and "private-note" not in str(
         result
     )
+
+
+def test_frozen_record_reports_missing_evidence_without_a_verdict(installed, tmp_path):
+    archive = tmp_path / "incomplete.zip"
+    plan = {"input": {}, "policy": "a" * 64}
+    encoded = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
+    digest = hashlib.sha256(encoded).hexdigest()
+    state = {
+        "id": "a" * 32,
+        "input": {},
+        "plan": plan,
+        "digest": digest,
+        "approval": {"approved": True, "digest": digest},
+    }
+    data = json.dumps(state).encode()
+    manifest = {
+        "format_version": "fusion-v1",
+        "id": state["id"],
+        "digest": digest,
+        "files": {
+            "workflow.json": {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+        },
+    }
+    with zipfile.ZipFile(archive, "w") as package:
+        package.writestr("manifest.json", json.dumps(manifest))
+        package.writestr("workflow.json", data)
+    error = invoke(installed, archive, invalid=True)
+    assert "缺少必要文件" in error and "policy.rego" in error and "record.json" in error
