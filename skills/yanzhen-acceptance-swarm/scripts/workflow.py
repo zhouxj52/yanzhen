@@ -125,6 +125,20 @@ def valid_receipt(data):
     # this trust boundary before forwarding any part of an external receipt.
     observations = {}
     for family, states in scoped.items():
+        if family in ("journey", "sdk"):
+            metrics = (
+                (
+                    "total", "pass", "fail", "review", "pending", "blocked",
+                    "executions", "requests", "repairs",
+                )
+                if family == "journey"
+                else ("observed", "constructed", "consistent", "difference", "unresolved")
+            )
+            values = bounded_counts(states, metrics)
+            if values is None or "other" in values:
+                return {}
+            observations[family] = values
+            continue
         if family not in (
             "command",
             "publication",

@@ -75,6 +75,9 @@ class BrowserSession:
 
 
 _live = {}
+# The task owner and the browser each consult a separate binding. A verified
+# renewal must advance both, without accepting arbitrary changes by either.
+_owners = {}
 
 
 _headers = {}
@@ -107,6 +110,7 @@ def bind(target, sessions, headers=None):
             for actor, row in headers.items()
             if actor in sessions
         }
+    _owners[target.id] = sessions
     _live[target.id] = (
         target.base_url,
         {
@@ -179,5 +183,69 @@ def api_headers(target, actor):
 
 
 def expire(identifier):
+    _owners.pop(identifier,None)
     _headers.pop(identifier, None)
     _live.pop(identifier, None)
+
+
+def rotate_browser_session(target, actor, previous, current, changed):
+    """Adopt replacements for an existing cookie from this member's renewed session.
+
+    Only the session in the current job is updated. The sealed registration
+    and independent API credential stay unchanged. No value is journalled.
+    """
+    from .projects import MANAGED_ORIGINS
+
+    old = _session(target, actor)
+    if (
+        actor != "member"
+        or not isinstance(old, BrowserSession)
+        or target.base_url.rstrip("/") not in MANAGED_ORIGINS
+        or list(old.records) != previous
+    ):
+        return False
+    safe = BrowserSession.capture(current)
+    output = []
+    for source in old.records:
+        matches = [
+            item for item in safe.records
+            if item["name"] == source["name"] and item["path"] == source["path"]
+            and item["domain"] == source["domain"] and item.get("httpOnly") is True
+            and source.get("httpOnly") is True
+            and item.get("sameSite") == source.get("sameSite")
+            and (item["name"], item["value"]) in changed
+        ]
+        output.append(matches[0] if len(matches) == 1 else source)
+    if tuple(output) == old.records:
+        return False
+    owner = _owners.get(target.id)
+    if type(owner) is not dict or owner.get(actor) is not old:
+        return False
+    replacement = BrowserSession(tuple(output), old.bearer, old.storage_binding)
+    owner[actor] = replacement
+    _live[target.id][1][actor] = replacement
+    return True
+
+
+def bound_member(target):
+    """The job and the session registry must still share this exact identity."""
+    from .projects import MANAGED_ORIGINS
+
+    if target.base_url.rstrip("/") not in MANAGED_ORIGINS or target.namespace_header:
+        return None
+    owner = _owners.get(target.id)
+    if type(owner) is not dict or not isinstance(owner.get("member"), BrowserSession):
+        return None
+    current = _session(target, "member")
+    return current if current is owner["member"] else None
+
+
+def advance_member(target, prior, bearer):
+    """Compare-and-swap only. No change to identity, cookies or browser storage."""
+    if (not prior or prior is not bound_member(target) or prior.storage_binding
+            or not prior.bearer or not re.fullmatch(r"Bearer [a-zA-Z0-9_.~-]+", bearer)):
+        return False
+    replacement = BrowserSession(prior.records, bearer)
+    _owners[target.id]["member"] = replacement
+    _live[target.id][1]["member"] = replacement
+    return True

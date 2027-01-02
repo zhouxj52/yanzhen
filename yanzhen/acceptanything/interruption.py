@@ -37,6 +37,7 @@ def unresolved(state):
     for key in (
         "automation",
         "pilot",
+        "followup",
         "transfer_results",
         "scenario_execution",
         "visibility_results",

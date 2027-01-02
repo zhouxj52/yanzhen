@@ -199,7 +199,27 @@ def draft_evidence(s, p):
             )
 
     version = p.get("draft_trace_version", 1)
-    if version == 2 and pilot.get("parent") == parent:
+    if version == 3:
+        report = s.get("followup") or {}
+        if report.get("parent") == parent and report.get("digest") == digest(
+            {k: v for k, v in report.items() if k != "digest"}
+        ):
+            for n, task in enumerate(report.get("tasks", []), 1):
+                src = task["source"]
+                for event in task["events"]:
+                    # Locating a borrowed fixture is setup, not a result for this goal.
+                    if event["action"] == "locate" and "prepared_by" in src:
+                        continue
+                    if event["state"] != "observed":
+                        continue
+                    attach(
+                        src["goal"],
+                        "followup_" + event["action"],
+                        n,
+                        True,
+                        event["action"] in ("locate", "peer", "page", "read_after"),
+                    )
+    if version in (2, 3) and pilot.get("parent") == parent:
         for i, trial in enumerate(pilot.get("replays", []), 1):
             goal = replay_writer(pilot, trial)
             if goal:

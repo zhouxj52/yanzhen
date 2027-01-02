@@ -12,8 +12,10 @@ SKILLS = Path(__file__).resolve().parents[2]
 
 def invoke(skill, script, args):
     path = SKILLS / skill / "scripts" / script
+    # Only the installed reviewer may need PyYAML from the trusted environment.
+    flags = ["-I"] if skill == "yanzhen-acceptance-review" else ["-I", "-S"]
     result = subprocess.run(
-        [sys.executable, "-I", "-S", str(path), *args], capture_output=True, check=True
+        [sys.executable, *flags, str(path), *args], capture_output=True, check=True
     )
     return json.loads(result.stdout)
 
@@ -64,9 +66,29 @@ def observations(initial):
         "blocked",
         "error",
     }
+    totals = {
+        "sdk": {"observed", "constructed", "consistent", "difference", "unresolved"},
+        "journey": {
+            "total",
+            "pass",
+            "fail",
+            "review",
+            "pending",
+            "blocked",
+            "executions",
+            "requests",
+            "repairs",
+        },
+    }
     # 'pairs' summarizes the whole group; counting it again would double-count trials.
     for key, state in initial.get("scoped_observations", {}).items():
         if key == "pairs":
+            continue
+        family, _, metric = key.partition("_")
+        if family in totals and metric in totals[family]:
+            if type(state) is not int or state < 0:
+                raise ValueError("复核计数无效")
+            counters.setdefault(family, {})[metric] = state
             continue
         name = re.sub(r"(?:_[1-9][0-9]*){1,2}$", "", key)
         name = name if name in families else "other"

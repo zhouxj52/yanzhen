@@ -559,7 +559,7 @@ async def run(job, save):
     entry = grammar.editor_entry(state)
     if not entry:
         return
-    model = ModelClient("openjiuwen", max_calls=1)
+    model = getattr(job, "native_actions", None) or ModelClient("openjiuwen", max_calls=1)
     row = state["editor_report"] = {
         "parent": state["digest"],
         "basis": "observation",

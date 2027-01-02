@@ -309,6 +309,7 @@ def test_incomplete_phpunit_reaches_workflow_and_policy(project, monkeypatch):
     workers(project, monkeypatch, first="passed")
     report = native.execute(p, key)
     job = object.__new__(workflow.Job)
+    job.trusted_profile = None
     job.auto = False
     job.directory = project / "results"
     job.directory.mkdir()

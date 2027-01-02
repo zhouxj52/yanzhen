@@ -371,3 +371,176 @@ def test_planning_authority_is_rederived_and_never_implicitly_enabled():
             pilot.Explorer(
                 target, d, dict(policy, pathway_version=attack), None, None, None
             )
+
+
+def test_collections_bound_to_observed_identity_only():
+    d={"collections":{"candidates":[{"path":"/entries","secret":"not-shared"},{"path":"/unobserved"}],
+                      "probes":[{"actor":"writer","resource":1,"observed_collection":True},
+                                {"actor":"unknown","resource":2,"observed_collection":True},
+                                {"actor":"writer","resource":2,"observed_collection":False}]}}
+    p={"progress_version":1,"actors":["writer","anonymous"]}
+    q=bp.pathway_input(p,d,[],[],[],[])
+    assert q["observed_collections"]==[{"actor":"writer","path":"/entries","resource":1,"observed":"GET"}]
+    assert "not-shared" not in str(q)
+    assert q==review["pathway_input"](p,d,[],[],[],[])
+    p.pop("progress_version")
+    assert "observed_collections" not in bp.pathway_input(p,d,[],[],[],[])
+
+
+@pytest.mark.parametrize("grounded", [True, False])
+def test_followup_requires_separate_confirmed_object(isolated, monkeypatch, grounded):
+    site = runpy.run_path("tests/test_pilot.py")["site"]
+    original = pilot.Explorer.__init__
+    result={}
+    def initialize(agent,target,discovery,policy,model,lease,save):
+        flow=dict(title="对象回读",roles=["用户"],steps=["新建第一条","新建第二条"],expected="两项可独立访问",
+                  preconditions=["已登录"],counterexample="第二项覆盖第一项")
+        discovery.update(draft_version=2,blueprints=[{"id":"A","refs":["spec"],"flow":flow}])
+        if grounded:
+            discovery.update(outline_prompt=dict(version=1), obligations=[
+                dict(id="spec", text="两个对象分别读回")])
+        policy=pilot.mandate(discovery,target,detailed=True,pathways=True)
+        original(agent,target,discovery,policy,model,lease,save)
+        result.update(policy=policy,d=discovery)
+    async def flaky(agent):
+        raise TimeoutError("No stable DOM")
+    original_run=pilot.Explorer.run
+    async def run(agent,j):
+        j.update(prior_trials=[],scoped=[])
+        p={"automation":{"discovery":agent.discovery},"pilot":agent.policy}
+        j["parent"]=digest(p)
+        s=dict(plan=p,digest=digest(p),pilot=j)
+        agent.planner=bp.Planner(s,lambda:None,lambda:None)
+        await original_run(agent,j)
+        agent.planner.finish()
+    class Model:
+        def __init__(self):
+            self.calls=[]
+            self.max_calls=0
+        async def complete(self,task,data,schema):
+            n=len(self.calls)
+            self.calls.append({"outcome":"completed"})
+            if n>=4:
+                return schema(goal=0,choice=0,purpose="回读结束",state="no_progress",evidence="已核对集合",
+                              alternatives=[],next_requirement="缺少界面状态",defer=[],selections=[])
+            kind=("create_api","read_api")[n%2]
+            choice=next(int(i) for i,a in data["choices"].items() if a["kind"]==kind and a["path"]=="/records")
+            assert all(a["kind"]!="create_api" for a in data["choices"].values()) if n%2 else True
+            return schema(goal=1,choice=choice,purpose="复核记录",state="continue",evidence="可访问集合",
+                          alternatives=[],next_requirement="",defer=[],selections=[])
+    monkeypatch.setattr(pilot.Explorer,"__init__",initialize)
+    monkeypatch.setattr(pilot.Explorer,"ui_snapshot",flaky)
+    monkeypatch.setattr(pilot.Explorer,"run",run)
+    log,values=asyncio.run(site(Model(),api=True))
+    assert len(set(values))==2,[(s.get("reason"), s["status"]) for s in log["steps"]]
+    assert log["steps"][2]["additional_sample"]==["R1"]
+    assert log["steps"][3]["api_counts"]=={"R1":1,"R2":1}
+    review["verify_pilot_inputs"](result["policy"],result["d"],log)
+    if grounded:
+        wrong = deepcopy(result["d"])
+        wrong["obligations"][0]["text"] = "两个对象合并"
+        with pytest.raises(ValueError):
+            review["verify_pilot_inputs"](result["policy"],wrong,log)
+    log["steps"][2]["additional_sample"]=["R2"]
+    with pytest.raises(ValueError):
+        review["verify_pilot_inputs"](result["policy"],result["d"],log)
+
+
+def test_no_progress_is_local_to_a_goal_and_preserves_role_steps():
+    from types import SimpleNamespace
+    p=state()["plan"]
+    d=p["automation"]["discovery"]
+    flow=d["blueprints"][0]["flow"]
+    flow.update(roles=["作者","查看者"],steps=["创建","切换身份","读回"])
+    for i,row in enumerate(d["blueprints"]):
+        row["flow"]=dict(flow,expected=f"不同结果{i}")
+    async def run():
+        log=[]
+        class Tool:
+            async def close(self):pass
+        class Isolated:
+            discovery=d
+            policy={**p["pilot"],"progress_version":1,"request_scope":"test"}
+            tool=Tool()
+            model=SimpleNamespace(calls=[])
+            async def explore(self,group,j):
+                assert len(group)==1
+                assert group[0]["roles"]==flow["roles"] and group[0]["steps"]==flow["steps"]
+                log.append(group[0]["id"])
+                if len(log)==1:return "no_progress"
+                if len(log)==2:raise RuntimeError("lost connection")
+                return "model_stop"
+            async def replay(self,j):pass
+        j={"steps":[],"batches":[]}
+        await pilot.Explorer.run(Isolated(),j)
+        assert log==["1","2","3"]
+        assert [b["stop"] for b in j["batches"]]==["no_progress","interrupted","model_stop"]
+        assert [b["without_business"] for b in j["batches"]]==[["1"],["2"],["3"]]
+    asyncio.run(run())
+
+
+def test_original_basis_is_attached_to_plan_and_review_by_local_number():
+    d = dict(obligations=[
+        dict(id="b", text="内容归到写作当天"),
+        dict(id="a", text="可查阅历史记录"),
+        dict(id="private", text="无关材料"),
+    ])
+    group = [dict(id="first", refs=["a", "b"], title="时间线"),
+             dict(id="second", refs=["b"], title="归档")]
+    old = bp.pathway_input(dict(actors=[]), d, group, [], [], [])
+    assert "source_text" not in old
+    p = dict(actors=[], grounding_version=1)
+    msg = bp.pathway_input(p, d, group, [], [], [])
+    assert msg["source_text"] == {"1": "可查阅历史记录", "2": "内容归到写作当天"}
+    assert msg["source_refs"] == {"1": [1, 2], "2": [2]}
+    assert review["pathway_input"](p, d, group, [], [], []) == msg
+    for change in (dict(conflict=True), dict(origin="withheld"), dict(text="")):
+        variant = deepcopy(d)
+        variant["obligations"][0].update(change)
+        with pytest.raises(ValueError):
+            bp.pathway_input(p, variant, group, [], [], [])
+
+
+def test_following_batch_knows_member_reads_even_when_page_never_settled():
+    policy = dict(actors=["member","anonymous"], sample_role_version=1, progress_version=1, result_view_version=1)
+    d = dict(collections=dict(
+        candidates=[dict(path="/api/notes", options={"text": {}})],
+        probes=[dict(actor="member", resource=1, observed_collection=True, status=200)]
+    ))
+    action = dict(kind="read_api",path="/api/notes",resource=1)
+    item = dict(actor="member", action=action, status="executed", http=200, before=dict(browser_error="requests_unsettled"),
+        after=dict(records=[dict(position=2, times=dict(createdAt="time-must-not-leak"))]),
+        api_counts=dict(R1=1,R2=0))
+    steps=[dict(item,status="blocked"),dict(item,http=403),dict(item,actor="anonymous"),item]
+    msg = bp.active_channels(policy,d,steps)
+    assert msg==review["active_channels"](policy,d,steps)
+    assert 'time-must-not-leak' not in json.dumps(msg)
+    assert msg["verified_channels"]==[dict(actor="member", collection="/api/notes", resource=1, readable=True,
+        observed=[dict(step=4,action="read_api",status=200,unique_markers=1,available_times=["createdAt"],positions=[2])])]
+    assert bp.active_channels(policy,{},steps)=={}
+
+
+def test_execution_recreates_versioned_planning_authority():
+    from yanzhen.verifyagent.projects import MANAGED_ORIGINS
+    target=Target(name="临时隔离部署",base_url="http://127.0.0.1:36116/",authorized=True,environment="test")
+    auto=state()["plan"]["automation"]
+    d=auto["discovery"]
+    origin=target.base_url.rstrip("/")
+    MANAGED_ORIGINS.add(origin)
+    try:
+        policy=pilot.mandate(d,target,detailed=True,pathways=True)
+        assert policy["sample_role_version"]==1
+        def load(cfg):
+            return pilot.Explorer(target,d,cfg,None,lambda:None,lambda:None)
+        load(policy)
+        previous=policy.copy()
+        previous.pop("sample_role_version")
+        load(previous)
+        with pytest.raises(ValueError):
+            load(dict(policy,sample_role_version=True))
+        with pytest.raises(ValueError):
+            load(dict(policy,sample_role_version=2))
+        with pytest.raises(ValueError):
+            load(dict(policy,progress_version=0))
+    finally:
+        MANAGED_ORIGINS.remove(origin)

@@ -731,7 +731,7 @@ async def run(job, save):
     plan = s["plan"]
     validate_lease(job)
     require("surface_report" not in s, "禁止重放既有页面核对")
-    model = ModelClient("openjiuwen", max_calls=0)
+    model = getattr(job, "native_actions", None) or ModelClient("openjiuwen", max_calls=0)
     j = s["surface_report"] = {
         "parent": s["digest"],
         "mode": "read_only",

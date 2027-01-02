@@ -106,11 +106,21 @@ def removable_container():
     try:
         yield name
     finally:
-        removal = docker("rm", "-f", "-v", name, check=False)
-        if removal.returncode:
-            remaining = docker("ps", "-aq", "--filter", f"name=^/{name}$", capture=True)
-            if remaining.stdout.strip():
-                raise ValueError("隔离容器清理失败：" + name)
+        # A lost removal acknowledgement does not imply a failed execution.
+        # The generated exact name cannot match another run. Never replay the body.
+        for timeout in (25, 75):
+            try:
+                removal = docker("rm", "-f", "-v", name, check=False, timeout=timeout)
+                if removal.returncode == 0:
+                    break
+            except ValueError as exc:
+                if "超时" not in str(exc):
+                    raise
+            remaining = docker("ps", "-aq", "--filter", f"name=^/{name}$", capture=True, timeout=45)
+            if not remaining.stdout.strip():
+                break
+        else:
+            raise ValueError("隔离容器清理失败：" + name)
 
 
 def engine_memory():
@@ -124,6 +134,25 @@ def engine_memory():
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
     return total
+
+
+def pytest_memory(total):
+    """The worker also pays for its tmpfs, helpers and collected test objects."""
+    # Use the daemon's capacity, not the client's. Reserve space for parallel
+    # services and the guest OS. Preserve the previous allowance on small VMs
+    # only when it still leaves at least a quarter for other processes.
+    mib = total >> 20 if total is not None else None
+    limit = 2750 if mib is None else min(6656, mib * 3 // 4, max(2750, mib * 55 // 100))
+    if limit < 6:
+        raise ValueError("Docker 内存不足以创建 pytest 隔离工作区")
+    return {"engine_bytes": total, "memory_mib": limit, "tmpfs_mib": 1800}
+
+
+def pytest_tasks(budget):
+    """Share the worker memory budget across processes and threads.
+    This is a simultaneous resource allowance, never a test count cutoff.
+    """
+    return max(256, budget["memory_mib"] // 2) if budget else 256
 
 
 def production_webpack_memory():
@@ -172,7 +201,14 @@ def stage_project(name, timeout):
 
 
 @contextmanager
-def workspace(source, image, *, compile_tools=False, pytest_events=None, go_compile=False, node_compile=False, long_tests=False, large_build=False, private_network=None, build_cache=None, watch_build=False, php_events=False, loopback=None, shared=(), webpack_budget=None, go_budget=None):
+def workspace(source, image, *, compile_tools=False, pytest_events=None, go_compile=False, node_compile=False, long_tests=False, large_build=False, private_network=None, build_cache=None, watch_build=False, php_events=False, loopback=None, shared=(), webpack_budget=None, go_budget=None, pytest_budget=None, vitest_events=False):
+    if pytest_budget is not None:
+        if (type(pytest_budget) is not dict or pytest_budget or not (compile_tools and long_tests and pytest_events)
+                or node_compile or go_compile or php_events or large_build or watch_build
+                or loopback is not None or shared or build_cache is not None
+                or go_budget is not None or webpack_budget is not None):
+            raise ValueError("pytest 自测预算仅限原生 Python 测试工作区")
+        pytest_budget.update(pytest_memory(engine_memory()))
     if go_budget is not None:
         from .go_budget import plan
         if (type(go_budget) is not dict or go_budget or not (compile_tools and go_compile and long_tests)
@@ -202,6 +238,11 @@ def workspace(source, image, *, compile_tools=False, pytest_events=None, go_comp
                 replacements.update({"--memory=384m":"--memory=3500m","/tmp:rw,nosuid,nodev,size=128m,mode=1777":"/tmp:rw,exec,nosuid,nodev,size=2000m,mode=1777"})
             if go_compile or large_build:
                 replacements.update({"--memory=384m":"--memory=5000m","/tmp:rw,nosuid,nodev,size=128m,mode=1777":"/tmp:rw,exec,nosuid,nodev,size=3800m,mode=1777"})
+            if pytest_budget:
+                replacements["--memory=384m"] = f"--memory={pytest_budget['memory_mib']}m"
+                replacements["/tmp:rw,nosuid,nodev,size=128m,mode=1777"] = (
+                    f"/tmp:rw,exec,nosuid,nodev,size={pytest_budget['tmpfs_mib']}m,mode=1777"
+                )
             if go_budget:
                 replacements["--memory=384m"] = f"--memory={go_budget['memory_mib']}m"
                 replacements["/tmp:rw,nosuid,nodev,size=128m,mode=1777"] = (
@@ -217,9 +258,17 @@ def workspace(source, image, *, compile_tools=False, pytest_events=None, go_comp
             limits = [arg for arg in limits if arg != "--tmpfs" and not arg.startswith("/tmp:")]
             limits.extend(["--mount", "type=volume,destination=/tmp"])
         extras = []
+        if vitest_events:
+            from ..settings import ROOT
+            if not (long_tests and compile_tools) or pytest_events or php_events or go_compile:
+                raise ValueError("前端进度仅适用于独立的测试执行器")
+            events = ROOT / "scripts/fusion-runner/vitest-progress.mjs"
+            if not events.is_file() or events.is_symlink():
+                raise ValueError("前端测试进度组件缺失")
+            extras.extend(["--mount", f"type=bind,source={events.resolve()},target=/runner/vitest-progress.mjs,readonly"])
         if pytest_events:
             # pytest fixtures can create temporary helper executables in this offline container.
-            limits = ["--pids-limit=256" if arg.startswith("--pids-limit=") else
+            limits = [f"--pids-limit={pytest_tasks(pytest_budget)}" if arg.startswith("--pids-limit=") else
                       arg.replace("/tmp:rw,nosuid", "/tmp:rw,exec,nosuid") for arg in limits]
             extras = ["--mount", f"type=bind,source={pytest_events.resolve()},target=/runner/yz_subtests.py,readonly"]
         if watch_build and node_compile and large_build and compile_tools:
@@ -262,7 +311,7 @@ def workspace(source, image, *, compile_tools=False, pytest_events=None, go_comp
                 raise ValueError("自测仅允许内部专用网络")
             network = "--network=" + private_network
         # An idle runner expires on its own, including after an abrupt host exit.
-        if long_tests and (php_events or pytest_events or go_compile or (watch_build and node_compile)):
+        if long_tests and (vitest_events or php_events or pytest_events or go_compile or (watch_build and node_compile)):
             # The runner can disappear with the host. Count only terminal PHPUnit
             # events inside the isolated guest. No event contents are exported.
             poll_php = (

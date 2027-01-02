@@ -379,6 +379,7 @@ def test_mixed_native_workflow_projection_and_policy(monkeypatch, tmp_path):
     }
     report["accounting_sha256"] = go_accounting.commitment(report)
     job = object.__new__(workflow.Job)
+    job.trusted_profile = None
     job.auto = False
     job.directory = tmp_path
     job.project = {"runners": {"go-test": "pinned"}, "source_sha256": "a" * 64}
@@ -574,3 +575,28 @@ def test_conflicting_package_signals_remain_incomplete(stream):
     assert not r["complete"] and r["metrics"]["tests.failed"] == 0
     assert not r["event_index"]["stream_valid"]
     assert REVIEW["verify_go_events"](r) == r["accounting"]
+
+
+def test_repeated_go_suite_preserves_each_session_and_child():
+    events = [("pkg","start",None)]
+    for status in ["pass","skip","pass"]:
+        events.extend([("pkg","run","TestA"),("pkg","run","TestA/B"),("pkg","pause","TestA/B"),
+                       ("pkg","cont","TestA/B"),("pkg",status,"TestA/B"),("pkg","pass","TestA")])
+    events.append(("pkg","pass",None))
+    data=run_report(raw(*events),code=0)
+    assert data["events_consistent"] and len(data["parents"])==3
+    assert [x["status"] for x in data["tests"]] == ["passed","skipped","passed"]
+    assert [x.get("occurrence",1) for x in data["tests"]] == [1,2,3]
+    assert data["parents"][-1]["children"] == ["go-5"]
+    assert REVIEW["verify_go_events"](data) == data["accounting"]
+    data["tests"][-1]["previous_terminal"]="go-1"
+    data["accounting_sha256"]=go_accounting.commitment(data)
+    with pytest.raises(ValueError):
+        REVIEW["verify_go_events"](data)
+
+
+def test_repeat_without_a_new_go_run_or_without_end_is_a_conflict():
+    for middle in ("run","pass"):
+        data=run_report(raw(("pkg","run","Test"),("pkg",middle,"Test"),
+                            ("pkg","pass","Test"),("pkg","pass",None)),code=0)
+        assert not data["complete"] and not data["events_consistent"]

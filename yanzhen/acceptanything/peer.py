@@ -60,14 +60,85 @@ class PeerDesign(Strict):
     comparisons: list[Comparison]
 
 
-def registration(setup):
+async def confirm_account(origin, values, ctx, calls, evidence):
+    """Bind a new member to two authenticated reads. Keep credentials in memory only."""
+    from .followup import principal
+
+    if len(calls) != 1 or origin not in MANAGED_ORIGINS or not ctx.get("used"):
+        return None
+    rpc, bearer = next(iter(calls))
+    endpoint = ctx["account_paths"].get(rpc)
+    owner = ctx.get("owner_bearer")
+    if not endpoint or not owner or owner == bearer:
+        return None
+    rows = []
+    for credential in (owner, bearer):
+        ctx["lease"]()
+        async with httpx.AsyncClient(
+            trust_env=False, follow_redirects=False, timeout=5
+        ) as client:
+            async with client.stream(
+                "GET",
+                origin + endpoint,
+                headers={"authorization": credential, "accept": "application/json"},
+            ) as response:
+                if (
+                    response.status_code != 200
+                    or response.headers.get("content-type", "")
+                    .split(";")[0]
+                    .strip()
+                    .lower()
+                    != "application/json"
+                ):
+                    return None
+                buf = bytearray()
+                async for block in response.aiter_bytes():
+                    if len(buf) + len(block) > 1048576:
+                        return None
+                    buf.extend(block)
+        obj = response_json(buf.decode("utf-8-sig"))
+        ref = principal(obj)
+        if not ref:
+            return None
+        for key in ("user", "account", "profile"):
+            if isinstance(obj.get(key), dict):
+                obj = obj[key]
+                break
+        names = [
+            obj[k]
+            for k in ("username", "login", "account", "userName")
+            if type(obj.get(k)) is str
+        ]
+        rows.append((ref, names))
+    (first, prior), (second, current) = rows
+    if (
+        first[0] != second[0]
+        or first == second
+        or values["account"] in prior
+        or values["account"] not in current
+    ):
+        return None
+    ctx["lease"]()
+    evidence["synthetic_subject"] = digest(values["account"])
+    evidence["account_readback"] = dict(
+        owner=first[1],
+        peer=second[1],
+        identity=endpoint,
+        account=digest(values["account"]),
+        status=200,
+        rpc=rpc,
+    )
+    return bearer
+
+
+def registration(setup, *, transport=False, bound=False):
     """Compile permits solely from a successful ordinary, first-party registration."""
     require(
         setup.get("state") == "verified"
         and setup.get("actor") == "member"
         and setup.get("method", "form") == "form"
         and not setup.get("first_run")
-        and "account" in setup["comparison"][0]["signals"]
+        and ("account" in setup["comparison"][0]["signals"] or (bound and transport and setup.get("account_readback")))
         and not setup["comparison"][1]["signals"],
         "缺少独立的自助注册身份",
     )
@@ -96,6 +167,12 @@ def registration(setup):
         if key.startswith(("GET ", "HEAD ", "OPTIONS ")):
             continue
         method, path, code = key.split()
+        # Background calls are never registration permits. Disconnect all
+        # undeclared traffic and never transfer an existing identity's body.
+        if (transport and method=="POST"
+                and re.fullmatch(r"/[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)+/(?:RefreshToken|(?:Get|BatchGet|List)[A-Z][a-zA-Z0-9]*)",path)
+                and type(n) is int and n>0 and code in {"200","401","403"}):
+            continue
         require(
             method == "POST"
             and re.fullmatch(r"/[A-Za-z0-9_./-]+", path)
@@ -262,7 +339,7 @@ async def plan(job, save):
     journal["state"] = "planned" if journal["cases"] else "no_plan"
 
 
-async def replicate(job, proof):
+async def replicate(job, proof, *, transport=False):
     """An isolated browser, synthetic subject and one registration attempt. Never retry."""
     from playwright.async_api import async_playwright
 
@@ -282,8 +359,50 @@ async def replicate(job, proof):
     net = {
         "phase": "inspect",
         "entry": "/",
-        "replay_registration": registration(original),
+        "replay_registration": registration(original,transport=transport),
     }
+    continuity=None
+    if transport:
+        plan=job.state["plan"]
+        require(sb.origin in MANAGED_ORIGINS and sb.info.get("environment")=="isolated"
+                and job.state["approval"]["approved"] and job.state["approval"]["digest"]==digest(plan)
+                and plan.get("followup") and plan["automation"]["environment"]["onboarding"]==original,
+                "第二身份缺少隔离部署授权")
+        # Only an empty read or an exact payload independently observed in
+        # both the signed-in and signed-out contexts may cross identities.
+        permits={k:v for k,v in plan.get("ui_read_transport",{}).items()
+                 if v.get("empty") or v.get("get")}
+        continuity=dict(reads={k:{"empty":True} for k in permits},
+                        start=plan.get("ui_session_start"),used=False)
+        if plan.get("ui_context_version")==1:
+            from .rpc_observation import session_bootstrap
+
+            start = session_bootstrap(plan["automation"])
+            if (start and start == continuity["start"] and type(plan.get("public_start_version")) is int
+                    and plan["public_start_version"] == 1):
+                counts = original.get("requests", {})
+                continuity["signed_out"] = any(
+                    type(counts.get("POST " + start["path"] + " " + code)) is int
+                    and counts["POST " + start["path"] + " " + code] > 0
+                    for code in ("401", "403")
+                )
+            if continuity.get("signed_out"):
+                from .followup_proof import account_paths
+
+                if paths := account_paths(plan):
+                    continuity.update(account_paths=paths,owner_bearer=member.bearer,lease=job.check_lease)
+            reads = continuity["reads"]
+            for k,v in plan["ui_read_transport"].items():
+                common = set(original.get("public_reads",{}).get(k,[])).intersection(v.get("samples",[]))
+                if common:
+                    reads.setdefault(k,{}).update(actor="peer",samples=sorted(common))
+            form=net["replay_registration"]["forms"][0]
+            if (form["operation"]=="account" and form["path"]==form["definition"]
+                    and re.fullmatch(r"/[a-zA-Z0-9_/-]+",form["path"])
+                    and not form["path"].startswith("//") and REGISTER.search(form["path"])):
+                net["entry"]=form["path"]
+                proof["entry"]=net["entry"]
+        net["continuity"]=continuity
     async with asyncio.timeout(110), async_playwright() as driver:
         b = await browser(driver)
         try:
@@ -293,7 +412,7 @@ async def replicate(job, proof):
             require(
                 status == "candidate"
                 and not net["replay_registration"]["forms"]
-                and set(net.get("issued", [])) == set(registration(original)["posts"]),
+                and set(net.get("issued", [])) == set(registration(original,transport=transport)["posts"]),
                 "第二身份注册没有按原流程完成",
             )
             job.check_lease()
@@ -304,6 +423,7 @@ async def replicate(job, proof):
                 values,
                 proof,
                 read_only=True,
+                **({"continuity":continuity} if transport else {}),
                 landing=original["comparison_path"],
                 observed=net.get("bearers", ()),
             )
@@ -325,15 +445,18 @@ async def replicate(job, proof):
                 ),
                 "未能独立核实第二身份",
             )
+            proof["synthetic_subject"] = digest(values["account"])
+            if "account_readback" in proof:
+                from .followup_proof import check_member_binding
+                check_member_binding(plan,proof)
             proof.update(actor="member", state="verified")
             require(
-                registration(proof) == registration(original)
+                registration(proof,transport=transport,bound="account_readback" in proof) == registration(original,transport=transport)
                 and proof["api_session"] == original["api_session"]
                 and proof["comparison"][0]["view_sha256"]
                 != original["comparison"][0]["view_sha256"],
                 "第二身份没有独立视图",
             )
-            proof["synthetic_subject"] = digest(values["account"])
             return jar
         finally:
             await b.close()

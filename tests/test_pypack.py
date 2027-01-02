@@ -3,6 +3,7 @@
 import hashlib
 import json
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -669,6 +670,21 @@ def test_real_pytest_handles_declared_local_alias_without_autoload(tmp_path):
         assert len(xml.findall(".//error")) == int(not enabled)
         assert proc.returncode == int(not enabled)
 
+    # Project tests can launch pytest with a different cwd. The outer runner's
+    # flags do not transfer, and unrelated installed plugins must remain off.
+    runner = Path(__file__).resolve().parents[1] / "scripts" / "fusion-runner"
+    child = tmp_path / "child"
+    write(child, "test_nested.py", "def test_nested(contract_number): assert contract_number == 412\n")
+    write(source, "test_subprocess.py", "import sys, subprocess\n"
+          "def test_launch():\n"
+          "    subprocess.run([sys.executable,'-m','pytest','-q'],cwd=" + repr(str(child)) + ",check=True)\n")
+    process = subprocess.run([sys.executable, "-m", "pytest", "-q", *options, "-p", "yz_subtests",
+                              "test_subprocess.py"], cwd=source, env={**env,
+        "YZ_PYTEST_CHILD_MODULES": "puzzle.fixture_plugin",
+        "PYTHONPATH": str(runner) + os.pathsep + env["PYTHONPATH"]},
+        capture_output=True, timeout=20)
+    assert process.returncode == 0, process.stdout
+
 
 @pytest.mark.parametrize(
     ("name", "content", "expected"),
@@ -774,3 +790,12 @@ def test_declared_flask_factory_cannot_be_substituted_by_parameter(sample):
     diagnostics = []
     assert flask_entry(sample, diagnostics) is None
     assert "无参" in diagnostics[0]
+
+
+def test_project_entry_points_do_not_require_a_duplicate_conftest(sample):
+    (sample / "conftest.py").unlink()
+    requested = package.detect_plugins(sample)
+    assert requested["local"] == {"workshop": "engine.checks"}
+    write(sample, "pyproject.toml", SPEC.replace("engine.checks", "missing.hooks"))
+    with pytest.raises(ValueError,match="pytest11"):
+        package.detect_plugins(sample)

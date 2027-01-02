@@ -507,9 +507,13 @@ def build_env(*, workspace_copy=False):
     return env
 
 
-def frontend_assets(sb, rel, image, angular=None, *, vite=None, delivery=None, go_vite=None):
+def frontend_assets(sb, rel, image, angular=None, *, vite=None, delivery=None, go_vite=None, bundle=None):
     from . import build_cache
-    if go_vite:
+    if bundle:
+        spec, output = bundle
+        dest, cmd = spec["output"], build_command(sb.root, rel)
+        cmd[-1] = spec["script"]
+    elif go_vite:
         from . import go_web_assets
 
         require(rel == go_vite["workdir"] and not (angular or vite or delivery), "前端交付来源冲突")
@@ -534,6 +538,8 @@ def frontend_assets(sb, rel, image, angular=None, *, vite=None, delivery=None, g
             return False
         cmd = build_command(sb.root, rel)
     row = dict(workdir=rel, output=dest, command=cmd, image=image, state="blocked")
+    if bundle:
+        row["bundle"] = spec
     if vite:
         row.update(vite=vite)
     if delivery:
@@ -577,6 +583,9 @@ def frontend_assets(sb, rel, image, angular=None, *, vite=None, delivery=None, g
                     options+=("-e",key+"="+value)
             if options:
                 args=("exec", *options, "-e", "NUXT_TELEMETRY_DISABLED=1", *args[1:])
+            if bundle:
+                docker(*args, "sh", "-ec", 'test -d "$1" && test ! -L "$1" && mv "$1" /tmp/previous-assets',
+                       "builder", "/tmp/project/" + dest, timeout=30)
             row["phase"]="build"
             from .build_progress import Watch
             watch = Watch(handle, "/tmp/project" if rel=="." else "/tmp/project/"+rel)
@@ -613,7 +622,11 @@ def frontend_assets(sb, rel, image, angular=None, *, vite=None, delivery=None, g
                 capture=True,
                 timeout=60,
             ).stdout
-            if go_vite:
+            if bundle:
+                row["files"] = unpack(raw, output)
+                require((output/"index.html").is_file() and any(f["size"] and f["path"].endswith((".js",".mjs")) for f in row["files"]),
+                        "未生成有效入口和脚本")
+            elif go_vite:
                 row["files"], row["entries"] = go_web_assets.transfer(raw, sb.root / dest, go_vite)
             else:
                 row["files"] = unpack(raw, sb.root / dest, require_index=not vite, vite=bool(vite),template=bool(delivery))

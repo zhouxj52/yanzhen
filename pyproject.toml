@@ -18,6 +18,7 @@ dependencies = [
   "esprima==4.0.1",
   "gherkin-official==43.1.2",
   "jsonschema==4.26.0",
+  "markdown-it-py==4.4.0",
   "pydantic==2.14.1",
   "playwright==1.64.0",
   "pillow==13.0.0",

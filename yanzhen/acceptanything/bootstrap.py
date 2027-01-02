@@ -346,7 +346,33 @@ async def connect(ctx, origin, evidence, network):
             if "replay_registration" in network and req.method not in {"GET", "OPTIONS", "HEAD"}:
                 from .peer import authorize_once
 
-                authorize_once(network, req)
+                from .rpc_observation import handshake,permit
+                context=network.get("continuity")
+                if context and req.frame==page.main_frame and (read := permit(req,origin,context["reads"],"peer")):
+                    evidence.setdefault("reads",[]).append(read)
+                elif (context and context.get("signed_out") and req.frame == page.main_frame
+                      and not network.get("member") and network.get("phase") in {"inspect", "confirm"}
+                      and not network.get("issued") and not network.get("public_session")
+                      and (shape := handshake(req, origin))
+                      and context["start"] == dict(shape, actor="member")
+                      and "authorization" not in req.headers
+                      and not ({"cookie", "authorization", "proxy-authorization"} & set(await req.all_headers()))
+                      and not await ctx.cookies()
+                      and not network.get("public_session") and not network.get("member")
+                      and network.get("phase") in {"inspect","confirm"} and not network.get("issued")):
+                    # A fresh, empty context must be able to receive the site's
+                    # own signed-out response. A network error is not equivalent.
+                    network["public_session"] = req
+                    evidence.setdefault("public_starts", []).append(
+                        dict(shape, phase=network["phase"], anonymous=True)
+                    )
+                elif (context and req.frame==page.main_frame and network.get("phase")=="confirm"
+                      and network.get("member") and not context["used"] and (shape:=handshake(req,origin))
+                      and context["start"]==dict(shape,actor="member")):
+                    context["used"]=True
+                    evidence["session_start"]=shape
+                else:
+                    authorize_once(network, req)
             elif network.get("phase") == "first_run" and req.method not in {"GET", "OPTIONS", "HEAD"}:
                 from .preferences import authorizes
                 permit = network.get("setup_form")
@@ -389,6 +415,8 @@ async def connect(ctx, origin, evidence, network):
         except Exception:
             evidence["denied"] += 1
             if local(origin, req.url):
+                from .rpc_observation import remember
+                remember(evidence,network,req,origin,"deferred")
                 evidence.setdefault("blocked", {})[
                     req.method + " " + control_path(req.url)
                 ] = network["phase"]
@@ -435,6 +463,32 @@ async def connect(ctx, origin, evidence, network):
         key = response.request.method + " " + path + " " + str(response.status)
         index = evidence["requests"]
         index[key] = index.get(key, 0) + 1
+        if response.status==200 and request.method=="POST":
+            from .rpc_observation import remember, handshake
+            remember(evidence,network,request,origin,"success")
+            ctxinfo = network.get("continuity", {})
+            if (network.get("phase")=="confirm" and network.get("member") is True
+                    and "replay_registration" in network and ctxinfo.get("used")
+                    and ctxinfo.get("account_paths") and request.frame == page.main_frame):
+                from .rpc_observation import fingerprint
+                shape = fingerprint(request, origin)
+                bearer = request.headers.get("authorization", "")
+                if (shape and shape[2] and shape[0] in ctxinfo["account_paths"]
+                        and re.fullmatch(r"Bearer [a-zA-Z0-9_.~-]+", bearer)):
+                    network.setdefault("account_calls",set()).add((shape[0],bearer))
+            if ("replay_registration" not in network and network.get("phase")=="confirm"
+                    and network.get("member") is False and request.frame == page.main_frame
+                    and "authorization" not in request.headers):
+                from .rpc_observation import fingerprint
+                if shape := fingerprint(request,origin):
+                    bank=evidence.setdefault("public_reads",{}).setdefault(shape[0],[])
+                    if shape[1] not in bank:
+                        bank.append(shape[1])
+            if (network.get("phase")=="confirm" and network.get("member") is True
+                    and "replay_registration" not in network and request.frame == page.main_frame):
+                if start := handshake(request, origin):
+                    if evidence.setdefault("session_start",start) != start:
+                        evidence["session_start"] = None
 
     page.on("response", record)
     return page
@@ -542,6 +596,23 @@ async def _artisan_login(page, origin):
             matches.append((path, destination))
     if len(matches) == 1:
         return matches[0]
+
+
+async def entry_observation(page, origin, text):
+    """Record the rendered entry surface without copying HTML, form values or URLs."""
+    require(local(origin, page.url), "页面偏离本机服务")
+    counts = {}
+    for field, selector in (
+        ("forms", "form:visible"),
+        ("passwords", 'input[type=password]:visible'),
+        ("links", "a[href]:visible"),
+        ("actions", 'button:visible,input[type=submit]:visible,[role=button]:visible'),
+    ):
+        counts[field] = await page.locator(selector).count()
+    require(local(origin, page.url), "页面偏离本机服务")
+    return dict(counts=counts, body_sha256=digest(text), query_present=bool(urlsplit(page.url).query),
+                kind="password_form" if counts["passwords"] else
+                "interactive" if any(counts.values()) else "no_controls")
 
 
 async def drive(page, origin, values, evidence, network):
@@ -974,7 +1045,10 @@ async def drive(page, origin, values, evidence, network):
         if not candidate:
             if created:
                 return "candidate"
-            return "unavailable" if not evidence["steps"] else "unbound_step"
+            if not evidence["steps"]:
+                evidence["entry_observation"] = await entry_observation(page, origin, text)
+                return "unavailable"
+            return "unbound_step"
         stamp = (page.url, kind, await candidate.get_attribute("href"))
         if stamp in visited:
             return "repeated_navigation"
@@ -1032,7 +1106,7 @@ async def browser_binding(source, origin, bearers):
         return BrowserSession.capture([], bearer, storage_binding=(origin, items[0]))
 
 
-async def verify(browser, source, origin, values, evidence, *, landing="/", check_avatar=False, observed=(), read_only=False):
+async def verify(browser, source, origin, values, evidence, *, landing="/", check_avatar=False, observed=(), read_only=False, continuity=None):
     landing = landing_path(origin, origin + landing)
     evidence["comparison_path"] = landing
     jar = BrowserSession.capture(await source.cookies()).records
@@ -1053,6 +1127,8 @@ async def verify(browser, source, origin, values, evidence, *, landing="/", chec
             session = {"phase": "confirm", "member": actor == "member"}
             if read_only:
                 session["replay_registration"] = {}
+                if continuity:
+                    session["continuity"]=continuity
             page = await connect(context, origin, evidence, session)
             res = await page.goto(
                 origin + landing, wait_until="domcontentloaded", timeout=14000
@@ -1109,6 +1185,13 @@ async def verify(browser, source, origin, values, evidence, *, landing="/", chec
                 jar = BrowserSession.capture(await context.cookies()).records
                 if len(session.get("bearers", set())) == 1:
                     bearer = next(iter(session["bearers"]))
+                if read_only and continuity and session.get("account_calls"):
+                    from .peer import confirm_account
+
+                    candidate = await confirm_account(origin,values,continuity,session["account_calls"],evidence)
+                    if not candidate or (bearer and candidate != bearer):
+                        return None
+                    bearer = candidate
         finally:
             await context.close()
     member, anon = signs

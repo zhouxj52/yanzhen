@@ -99,7 +99,7 @@ async def supervise(job, executor, contract, actions, row):
         observations=[],
     )
     records.append(item)
-    model = ModelClient("openjiuwen", max_calls=0)
+    model = getattr(job, "native_actions", None) or ModelClient("openjiuwen", max_calls=0)
     try:
         # The model can only choose approved future read operations.
         choices = []

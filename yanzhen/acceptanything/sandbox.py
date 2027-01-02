@@ -600,6 +600,36 @@ def deps(root, kind, record, *, public=False, npm=None, snapshot=None, provenanc
     return image
 
 
+def build_tool_layer(base, image, tag, context):
+    """Only replay a stateless, platform-owned package install after a transport error."""
+    for retry in (False, True):
+        require(local(base) == image, "基础镜像身份已变化")
+        try:
+            result = subprocess.run(
+                ["docker", "build", "--pull=false", "--progress=plain",
+                 "--build-arg", "BASE="+base, "-t", tag, str(context)],
+                timeout=240, check=False, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            )
+        except subprocess.TimeoutExpired:
+            raise ValueError("测试工具安装超时，完成状态未确认") from None
+        except OSError:
+            raise ValueError("测试工具构建器不可用") from None
+        if result.returncode == 0:
+            require(local(base) == image, "工具安装过程中基础镜像身份已变化")
+            return
+        # Never store raw build logs, mirrors or proxy configuration.
+        transient = re.search(
+            rb"temporary error|temporar(?:ily unavailable|y failure)|"
+            rb"connection (?:timed out|reset)|i/o timeout|TLS handshake timeout|"
+            rb"unexpected EOF|network is unreachable|HTTP[^\n]{0,32}\b(?:502|503|504)\b",
+            result.stderr or b"", re.I)
+        if not transient or retry:
+            detail = "依赖下载连续出现网络异常" if transient else "测试工具镜像构建失败"
+            raise ValueError(f"{detail}（退出码 {result.returncode}）")
+        time.sleep(1)
+
+
 def terminal_deps(image, record, stack="py"):
     """Add standard POSIX CLI utilities without rebuilding project dependencies."""
     manifest = next(
@@ -619,16 +649,7 @@ def terminal_deps(image, record, stack="py"):
         require(local(base) == image, "基础镜像身份已变化")
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "Dockerfile").write_bytes(recipe)
-            call(
-                "build",
-                "--pull=false",
-                "--build-arg",
-                "BASE=" + base,
-                "-t",
-                tag,
-                tmp,
-                timeout=240,
-            )
+            build_tool_layer(base, image, tag, tmp)
             resolved = local(tag)
             require(resolved, "终端依赖准备失败")
         origin = "built"
@@ -833,6 +854,26 @@ class StartupProgress:
             changed=True
         if changed:
             return dict(stage=self.stage,**({"units":self.units} if self.stage in ("compile","migrate") else {}))
+
+
+def landing_query(query):
+    """Only passive routing selectors. Never forward credentials or nested URLs."""
+    if not query or re.fullmatch(r"(?i)(next|return_url)=(?:/|%2f)", query):
+        return True
+    fields = query.split("&")
+    parsed = {}
+    for part in fields:
+        key, sep, value = part.partition("=")
+        if not sep or key.lower() in parsed or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", value):
+            return False
+        parsed[key.lower()] = value.lower()
+    return bool(parsed) and all(
+        (key in {"action", "page", "view", "route"} and
+         value in {"login", "signin", "sign-in", "log-in", "index", "showlogin", "home"})
+        or (key in {"controller", "module"} and
+            re.fullmatch(r"(?:auth|login|session|user|account|security|authentication)(?:controller)?", value))
+        for key, value in parsed.items()
+    )
 
 
 class Sandbox:
@@ -1373,7 +1414,7 @@ class Sandbox:
                 if (path / "go.mod").is_file():
                     self.go(name, path, image(path, "go"))
                 else:
-                    if self.info.get("embedded", {}).get("workdir") == rel:
+                    if self.info.get("embedded", {}).get("workdir") == rel or getattr(self,"browser_bundle",{}).get("workdir")==rel:
                         continue
                     require(
                         not member(self.root, rel),
@@ -1598,8 +1639,8 @@ class Sandbox:
                 runners["go-test"] = terminal_deps(
                     image, self.info["dependencies"], "go"
                 )
-            except ValueError:
-                self.issues.append("自测依赖的 Git、Bash 或 SSH 工具未还原")
+            except ValueError as exc:
+                self.issues.append(f"自测依赖的 Git、Bash 或 SSH 工具未还原，{exc}")
         image = runners["go-test"]
         # Do not run a project Makefile, Dockerfile or build hooks.
         from .runtime import port_hints, go_program, go_container_root
@@ -1688,6 +1729,9 @@ class Sandbox:
 
         overlay = ini_overlay(path)
         mounts = []
+        if not embedded:
+            from . import web_bundle
+            mounts.extend(web_bundle.supply(self, path) or [])
         setup = ""
         if trial and trial.get("gateway_origin"):
             from .go_origin import bind
@@ -1753,6 +1797,9 @@ class Sandbox:
             metadata=metadata,
             arguments=extra,
         )
+        if getattr(self,"browser_bundle",None) and mounts and any("target=/source/" in m for m in mounts):
+            from ..verifyagent.schema import digest
+            self.info["services"][-1]["browser_bundle"]=digest(self.browser_bundle)
         if go_assets:
             self.info["services"][-1]["go_vite"] = go_assets
 
@@ -1849,6 +1896,9 @@ class Sandbox:
                 body = response.content.strip()
                 if response.status_code != 200 or not body:
                     return False
+                if self.info.get("bundle_missing") and not self.ui and b"<html" in body.lower() and not re.search(rb"(?i)<(?:script|a|form|input|button)\b",body):
+                    history["ui_missing"] = True
+                    return False
                 if body.startswith(b"{"):
                     try:
                         from ..verifyagent.response_json import response_json
@@ -1907,6 +1957,8 @@ class Sandbox:
                         return False
                     try:
                         dest = urlsplit(location)
+                        if not dest.path and not dest.netloc and not dest.scheme and location.startswith("?"):
+                            dest = dest._replace(path=response.request.url.path)
                     except ValueError:
                         return False
                     if (
@@ -1921,9 +1973,8 @@ class Sandbox:
                         from .setup_form import local_landing
                         if not local_landing(self, dest.path, location):
                             return False
-                    if dest.query and not re.fullmatch(
-                        r"(?i)(next|return_url)=(?:/|%2f)", dest.query
-                    ):
+                    if not landing_query(dest.query):
+                        history["redirect_blocked"] = "non_navigation_query"
                         return False
                     if combined and (
                         dest.path.startswith("/api/") or dest.path == "/openapi.json"

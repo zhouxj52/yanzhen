@@ -501,3 +501,54 @@ def test_replay_link_ui():
             assert out[6][0]["record"]["reader"]["call"] == 6
         finally:
             b.close()
+
+
+@pytest.mark.parametrize("version", [1, 2, 3, True, 4, None])
+def test_gate_writes_the_same_trace_that_the_offline_reviewer_requires(monkeypatch, version):
+    import asyncio
+    from types import SimpleNamespace
+
+    from yanzhen.acceptanything import workflow
+
+    s = state()
+    del s["draft_trace"]
+    s["automation"]["discovery"].pop("obligations")
+    p = s["plan"]
+    p["draft_trace_version"] = version
+    s["digest"] = digest(p)
+    if version == 3:
+        report = {
+            "parent": s["digest"],
+            "tasks": [
+                {
+                    "source": {"goal": "untouched", "prepared_by": "sample"},
+                    "events": [
+                        {"action": "locate", "state": "observed"},
+                        {"action": "peer", "state": "observed"},
+                        {"action": "page", "state": "blocked"},
+                    ],
+                }
+            ],
+        }
+        report["digest"] = digest(report)
+        s["followup"] = report
+    job = SimpleNamespace(
+        state=s, auto=True, sandbox=None, directory=None, bundle=None, run=None,
+        coverage=[], req=SimpleNamespace(scope_confirmed=False),
+    )
+    monkeypatch.setattr(workflow.bridge, "decide", lambda *_: {"gate": {"decision": "allow"}})
+    if type(version) is not int or version not in (1, 2, 3):
+        with pytest.raises(ValueError):
+            asyncio.run(workflow.Job.gate(job))
+        with pytest.raises(ValueError):
+            review["check_draft_trace"](s, p)
+        return
+    asyncio.run(workflow.Job.gate(job))
+    assert s["draft_trace"]["version"] == version
+    review["check_draft_trace"](s, p)
+    if version == 3:
+        row = next(v for v in s["draft_trace"]["rows"] if v["id"] == "untouched")
+        assert [x["channel"] for x in row["evidence"]] == ["followup_peer"]
+        row["evidence"].clear()
+        with pytest.raises(ValueError):
+            review["check_draft_trace"](s, p)
