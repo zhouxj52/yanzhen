@@ -26,7 +26,7 @@ async def main():
   browser=await p.chromium.launch();page=await browser.new_page(viewport={'width':1480,'height':1080});page.set_default_timeout(20000)
   page.on('pageerror',lambda e:errors.append(str(e)))
   await page.goto(URL+'/static/verifyagent.html?ui=intake-7');await page.locator('#va-service').filter(has_text='服务连接正常').wait_for()
-  await page.locator('#va-own-project').click()
+  await page.locator('#va-url').wait_for(state='visible')
   config=await (await page.request.get(URL+'/api/verify/capabilities')).json()
   initial_planner=await page.locator('#va-provider').input_value()
   if config['openjiuwen']['ready'] and config['default_planner']=='openjiuwen':
@@ -58,7 +58,7 @@ async def main():
    for name,row in manifest['files'].items():
     assert hashlib.sha256(z.read(name)).hexdigest()==row['sha256']
   await page.screenshot(path=str(OUT/'intake-source-result.png'),full_page=True)
-  await page.locator('#va-new').click();await page.locator('#va-own-project').click();await page.locator('[name=project-source][value=directory]').check();await page.locator('#va-directory').fill(str(directory));await page.locator('#va-source-authorized').check();await page.locator('#va-import-project').click();await page.locator('#va-source-report').filter(has_text='Python 静态语法检查失败').wait_for()
+  await page.locator('#va-new').click();await page.locator('#va-url').wait_for(state='visible');await page.locator('[name=project-source][value=directory]').check();await page.locator('#va-directory').fill(str(directory));await page.locator('#va-source-authorized').check();await page.locator('#va-import-project').click();await page.locator('#va-source-report').filter(has_text='Python 静态语法检查失败').wait_for()
   for width in [1480,900,390,320]:
    await page.set_viewport_size({'width':width,'height':1000})
    assert not await page.evaluate('document.documentElement.scrollWidth>innerWidth'),width

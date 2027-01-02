@@ -44,6 +44,49 @@ def history():
             continue
 
 
+def record_list(states):
+    """Relate retests and resumed work without changing the signed retest parent."""
+    rows = {}
+    for state in states:
+        req = state["input"]
+        row = dict(
+            id=state["id"],
+            created=state["created"],
+            url=req["repository"] if state.get("automation") else req["url"],
+            parent=req["parent"],
+            mode=req["mode"],
+            status=state["status"],
+        )
+        if req.get("resume_business"):
+            row.update(continued_from=req["resume_business"], continuation="business")
+        elif req.get("resume_reading"):
+            row.update(
+                continued_from=req["resume_reading"],
+                continuation="design" if req.get("resume_design") else "reading",
+            )
+        rows[row["id"]] = row
+
+    # Archives can arrive out of order, or lack an earlier run. Resolve each
+    # link once. A broken cycle must not turn into a fictitious initial run.
+    for identifier in rows:
+        current = identifier
+        path = set()
+        while current in rows and "family" not in rows[current]:
+            if current in path:
+                current = None
+                break
+            path.add(current)
+            row = rows[current]
+            previous = row.get("continued_from") or row["parent"]
+            if not previous:
+                break
+            current = previous
+        family = rows.get(current, {}).get("family", current)
+        for key in path:
+            rows[key]["family"] = family or key
+    return sorted(rows.values(), key=lambda r: r["created"], reverse=True)
+
+
 class Fusion:
     def __init__(self, service):
         self.jobs = {}
@@ -133,23 +176,7 @@ class Fusion:
 
         @routes.get("/jobs")
         def records():
-            rows = []
-            for s in history():
-                rows.append(
-                    dict(
-                        id=s["id"],
-                        created=s["created"],
-                        url=(
-                            s["input"]["repository"]
-                            if s.get("automation")
-                            else s["input"]["url"]
-                        ),
-                        parent=s["input"]["parent"],
-                        mode=s["input"]["mode"],
-                        status=s["status"],
-                    )
-                )
-            return sorted(rows, key=lambda r: r["created"], reverse=True)
+            return record_list(history())
 
         @routes.get("/jobs/{identifier}")
         async def detail(identifier: str):

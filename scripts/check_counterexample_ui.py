@@ -16,7 +16,7 @@ async def main():
   browser=await p.chromium.launch();page=await browser.new_page(viewport={'width':1480,'height':1080});page.set_default_timeout(20000)
   page.on('pageerror',lambda e:errors.append(str(e)))
   await page.goto(URL+'/static/verifyagent.html?ui=challenge-8');await page.locator('#va-service').filter(has_text='服务连接正常').wait_for()
-  await page.locator('#va-try-demo').click();await page.locator('#va-challenge-example').click();await page.locator('#va-setup-panel').wait_for(state='visible')
+  await page.locator('#va-demo-picker').wait_for(state='visible');await page.locator('#va-challenge-example').click();await page.locator('#va-setup-panel').wait_for(state='visible')
   await page.locator('#va-authorized').check();await page.locator('#va-draft').click();await page.locator('#va-review-panel').wait_for(state='visible')
   await page.locator('#va-confirm').check();await page.locator('#va-freeze').click();await page.locator('#va-execution-panel').wait_for(state='visible')
   async with page.expect_response(lambda r:r.url.endswith('/api/verify/runs') and r.request.method=='POST') as start:

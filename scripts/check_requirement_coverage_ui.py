@@ -38,7 +38,7 @@ async def main():
         try:
             await page.goto(URL+'/static/verifyagent.html?ui=coverage-9')
             await page.locator('#va-service').filter(has_text='服务连接正常').wait_for()
-            await page.locator('#va-try-demo').click()
+            await page.locator('#va-demo-picker').wait_for(state='visible')
             await page.locator('[data-example="persistence"]').click()
             await page.locator('#va-example-note').wait_for(state='visible')
             original=await page.locator('#va-requirements').input_value()

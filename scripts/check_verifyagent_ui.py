@@ -32,11 +32,11 @@ async def main():
         try:
             await page.goto(ORIGIN+'/static/verifyagent.html')
             await page.locator('#va-service').filter(has_text='服务连接正常').wait_for()
-            assert await page.locator('#va-welcome').is_visible()
-            assert not await page.locator('#va-workspace').is_visible()
+            assert await page.locator('#va-setup-panel').is_visible()
+            assert await page.locator('#va-workspace').is_visible()
             assert not await page.locator('#va-contract-editor').is_visible()
             assert not await page.locator('#va-result-panel').is_visible()
-            assert 'GitHub' in await page.locator('#va-welcome').inner_text()
+            assert 'GitHub' in await page.locator('.va-source-tabs').inner_text()
             await page.screenshot(path=str(OUTPUT/'verifyagent-start-desktop.png'),full_page=True,animations='disabled')
             await page.set_viewport_size({'width':390,'height':900})
             assert not await page.evaluate('document.documentElement.scrollWidth>innerWidth')
@@ -44,7 +44,7 @@ async def main():
             await page.set_viewport_size({'width':1480,'height':1080})
             # A new user can understand the required inputs, and receives a
             # real server-side explanation for a target outside the allowlist.
-            await page.locator('#va-own-project').click()
+            await page.locator('#va-url').wait_for(state='visible')
             await page.locator('#va-url').fill('http://127.0.0.1:59999/')
             await page.locator('#va-requirements').fill('可用库存不能为负数。')
             await page.locator('#va-authorized').check()
@@ -59,10 +59,10 @@ async def main():
             await page.locator('#va-connection[data-state=ready]').wait_for()
             assert not await page.locator('#va-review-panel').is_visible()
             await page.locator('#va-new').click()
-            assert await page.locator('#va-welcome').is_visible()
+            assert await page.locator('#va-setup-panel').is_visible()
             assert await page.locator('#va-url').input_value()==''
             # Entire example path works without opening a developer/JSON editor.
-            await page.locator('#va-try-demo').click()
+            await page.locator('#va-demo-picker').wait_for(state='visible')
             await page.locator('[data-example="persistence"]').click()
             await page.locator('#va-example-note').wait_for(state='visible')
             assert not await page.locator('#va-supplied').is_visible()
