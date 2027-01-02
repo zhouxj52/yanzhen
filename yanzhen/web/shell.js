@@ -348,6 +348,8 @@
     interrupted: "已中断",
     finalizing: "整理证据",
   };
+  const continuationLabel = (kind) =>
+    ({ business: "同版续验", reading: "复用原文", design: "复用设计" })[kind];
   const toRecord = ([path, group, url], r) => ({
     group,
     href: url(r),
@@ -361,8 +363,9 @@
       (r.planner ? "网站与接口 · " + r.planner : r.target) ||
       group,
     parent: r.parent,
+    family: r.family,
     url: r.url,
-    detail: r.parent ? "复验" : r.mode ? "初验" : "",
+    detail: continuationLabel(r.continuation) || (r.parent ? "复验" : r.mode ? "初验" : ""),
     id: r.id,
     title: [
       r.url ||
@@ -589,6 +592,7 @@
     reveal,
     cacheProjects,
     select,
+    continuationLabel,
     projectRecords,
     close,
     inspect,

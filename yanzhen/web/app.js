@@ -784,6 +784,10 @@ async function describeDelivery(record, rows, signal) {
       record.subject = repo.replace(/^https:\/\/(github|gitlab)\.com\//, "").replace(/\.git$/, "");
       record.context = "代码仓库";
       record.ref = job.automation?.provenance?.commit?.slice(0, 10) || job.input.ref;
+      if (job.journeys?.version === 7 && Array.isArray(job.journeys.tasks)) {
+        record.goals = job.journeys.tasks.length;
+        record.executions = job.journeys.tasks.reduce((sum, t) => sum + (t.attempts?.length || 0), 0);
+      }
     }
     if (
       job.status !== record.phase &&
@@ -985,7 +989,9 @@ function rowContents(r) {
   const counts = r.total
     ? `<span class="counts"><span>${r.pass} / ${r.total} 通过</span>
     ${r.fail ? `<small>${r.fail} 项不符</small>` : ""}</span>`
-    : `<span class="counts muted">${phaseFor(r) === "active" ? "执行中" : "—"}</span>`;
+    : r.goals != null
+      ? `<span class="counts"><span>${r.goals} 个目标</span><small class="muted">${r.executions} 次执行</small></span>`
+      : `<span class="counts muted">${phaseFor(r) === "active" ? "执行中" : "—"}</span>`;
   return `<div class="run-subject"><i>${icon(glyph)}</i><div><strong title="${escapeText(r.subject)}">${escapeText(r.subject)}</strong>
     <small>${escapeText(caption)}</small></div></div>
     <span class="round-name">${escapeText(r.detail || "—")}</span>
@@ -1006,18 +1012,20 @@ function previewRecord(i) {
   $$(".peek[aria-expanded]").forEach((el) => el.removeAttribute("aria-expanded"));
   source.setAttribute("aria-expanded", "true");
   const field = (key, value) => `<div><dt>${key}</dt><dd>${escapeText(value)}</dd></div>`;
+  const root = (row) => row.family || row.parent || row.id;
   const related = projectIndex.rows.filter(
-    (item) => item.group === r.group && item !== r && (item.parent || item.id) === (r.parent || r.id),
+    (item) => item.group === r.group && item !== r && root(item) === root(r),
   );
   const extra =
     r.group === "交付验收"
-      ? `<div class="peek-links"><a href="${escapeText(r.href)}&tab=findings">缺陷详情 ${icon("arrow-right")}</a><a href="${escapeText(r.href)}&tab=evidence">证据溯源 ${icon("arrow-right")}</a></div>`
+      ? `<div class="peek-links">${r.goals != null ? `<a href="${escapeText(r.href)}&tab=journeys">业务验收 ${icon("arrow-right")}</a>` : ""}<a href="${escapeText(r.href)}&tab=findings">缺陷详情 ${icon("arrow-right")}</a><a href="${escapeText(r.href)}&tab=evidence">证据溯源 ${icon("arrow-right")}</a></div>`
       : "";
   const body = `<div class="run-peek"><h2>${escapeText(r.subject)}</h2>${resultLabel(r)}
     <dl>${field("验收类型", [r.context || r.group, r.detail].filter(Boolean).join(" · "))}
     ${r.source ? field("验收对象", r.source) : ""}${r.ref ? field("版本", r.ref) : ""}
     ${field("创建时间", r.created ? dateText(r.created) : "未记录")}
     ${r.duration != null && r.duration >= 0 ? field("总耗时", (r.duration / 1000).toFixed(1) + " 秒") : ""}
+    ${r.goals != null ? field("业务验收", r.goals + " 个目标 · " + r.executions + " 次执行") : ""}
     ${r.total ? field("检查结果", r.pass + " 项通过 · " + r.fail + " 项不符" + (r.total > r.pass + r.fail ? " · " + (r.total - r.pass - r.fail) + " 项待核对" : "")) : ""}
     ${r.confirmed != null ? field("发现", r.confirmed + " 条已确认 · " + r.review + " 条待复核") : ""}
     ${r.proofs != null ? field("执行证据", r.proofs + " 份") : ""}

@@ -49,19 +49,21 @@ globalThis.ReportUI = (() => {
   const fold = (name, html) => `<details class="rp-fold"><summary>${esc(name)}</summary>${html}</details>`;
 
   function header(s, title, info) {
-    const family = s.input.parent || s.id;
+    const root = (e) => e.family || e.parent || e.id;
+    const family = root(entries.find((e) => e.id === s.id) || { id: s.id, parent: s.input.parent });
     const related = entries
-      .filter((e) => e.id === family || e.parent === family)
+      .filter((e) => root(e) === family)
       .sort((a, b) => a.created.localeCompare(b.created));
     const initial = related.find((e) => e.id === family);
     const versionName = (e, i) =>
-      !e.parent
+      WB.continuationLabel(e.continuation) ||
+      (!e.parent
         ? "初验"
         : s.experience && initial?.url && e.url
           ? e.url === initial.url
             ? "同版复现"
             : "修复版复验"
-          : "复验 " + i;
+          : "复验 " + i);
     const versions =
       related.length > 1 && related.some((e) => e.id === s.id)
         ? `<select aria-label="切换验收记录" id="rp-version">${related
@@ -514,7 +516,7 @@ globalThis.ReportUI = (() => {
         image: a.image, snapshot: a.snapshot, commitment: a.commitment,
         previous: a.previous, receipt: a.receipt };
       return '<section class="rp-criteria"><div class="rp-caption"><h3>' +
-        (n ? '修正 ' + n : '首次执行') + '</h3><span>' + esc(time(a.started)) + '</span></div>' +
+        (n ? (step?.tool === 'repair' ? '修正' : '执行') + ' · 第 ' + (n + 1) + ' 次' : '首次执行') + '</h3><span>' + esc(time(a.started)) + '</span></div>' +
         (step?.arguments?.reason ? '<p>' + esc(step.arguments.reason) + '</p>' : '') +
         '<p>实际读数</p>' + raw(a.observed?.value ?? a.observed?.error ?? "未取得读数") +
         taskAttempt(view) + (a.review ? fold("独立方法复核", raw(a.review)) : "") +

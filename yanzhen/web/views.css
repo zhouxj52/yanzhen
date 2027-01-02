@@ -340,6 +340,7 @@ svg.icon,.va-icon {fill:none;stroke:currentColor;stroke-width:1.65;stroke-linejo
 .run-subject strong {display:block;font-size:14px;font-weight:550;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
 .run-subject small,.counts small {margin-top:2px;font-size:12px}
 .counts small {color:var(--status-fail)}
+.counts small.muted {color:var(--text-secondary)}
 .round-name,.counts,.progress-text,.project-row time,.run-open {font-size:13px;color:var(--text-secondary)}
 .progress-text {display:inline-flex;align-items:center;gap:6px;line-height:20px;padding:2px 8px;font-size:12.5px;justify-self:start;background:var(--neutral-bg);border-radius:5px;width:fit-content}
 .progress-text::before {content:"";width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
